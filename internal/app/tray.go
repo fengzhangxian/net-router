@@ -79,11 +79,7 @@ func (a *App) syncStartupMenu() {
 		return
 	}
 	a.startupItem.SetChecked(a.startupEnabled)
-	label := "开机启动（已关闭）"
-	if a.startupEnabled {
-		label = "开机启动（已开启）"
-	}
-	a.startupItem.SetLabel(label)
+	a.startupItem.SetLabel("开机启动")
 	if a.tray != nil && a.trayMenu != nil {
 		a.tray.SetMenu(a.trayMenu)
 	}

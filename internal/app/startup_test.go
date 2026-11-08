@@ -100,16 +100,16 @@ func TestTrayStartupUsesActualStateAndRefreshesMenu(t *testing.T) {
 	a.newTrayMenu()
 	// Cached UI state is stale; the action must toggle the Windows state.
 	a.startupEnabled = false
-	a.toggleStartupFromTray()
-	if startup.enabled || startup.calls != 1 || a.startupItem.IsChecked() || a.startupItem.Label != "开机启动（已关闭）" {
+	a.startupItem.Click(a.startupItem, nil)
+	if startup.enabled || startup.calls != 1 || a.startupItem.IsChecked() || a.startupItem.Label != "开机启动" {
 		t.Fatalf("tray did not disable actual startup state: %s", a.status)
 	}
-	a.toggleStartupFromTray()
-	if !startup.enabled || !a.startupItem.IsChecked() || a.startupItem.Label != "开机启动（已开启）" {
+	a.startupItem.Click(a.startupItem, nil)
+	if !startup.enabled || !a.startupItem.IsChecked() || a.startupItem.Label != "开机启动" {
 		t.Fatalf("tray did not enable startup: %s", a.status)
 	}
 	startup.fail = true
-	a.toggleStartupFromTray()
+	a.startupItem.Click(a.startupItem, nil)
 	if !a.startupItem.IsChecked() || !strings.Contains(a.status, "失败") {
 		t.Fatal("failed tray action did not restore actual checked state")
 	}
