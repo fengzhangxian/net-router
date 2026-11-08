@@ -133,7 +133,11 @@ func TestAcceptanceSettingsPageShowsPersistedValues(t *testing.T) {
 	a.page = pageSettings
 	tester.Frame()
 	joined := strings.Join(tester.Texts(), "\n")
-	for _, want := range []string{"backups", "0.3.0", "MyGo"} {
+	for _, want := range []string{
+		"backups", "0.3.0", "MyGo",
+		"FlClash 程序路径", "自动应用时若 FlClash 未运行则自动启动",
+		"自动连接指定的无线网络", "开机自动连接的无线网络",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("settings page missing %q", want)
 		}

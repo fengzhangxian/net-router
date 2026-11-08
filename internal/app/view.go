@@ -499,6 +499,11 @@ func (a *App) settings(c *ui.Context) {
 				if wiredInput.Changed() || wifiInput.Changed() {
 					a.onAdapterLabelsChanged()
 				}
+				ui.Checkbox(c, &a.autoConnectWifi, "自动连接指定的无线网络")
+				wifiNameInput := ui.TextInput(c, &a.wifiAutoConnectSSID).Label("开机自动连接的无线网络").Placeholder("留空则不自动连接").Grow(1)
+				if wifiNameInput.Changed() && strings.TrimSpace(a.wifiAutoConnectSSID) != "" {
+					a.autoConnectWifi = true
+				}
 				if a.startupNote != "" {
 					ui.Text(c, a.startupNote).TextColor(warning)
 				}
@@ -514,6 +519,8 @@ func (a *App) settings(c *ui.Context) {
 				if a.controllerTest != "" {
 					ui.Text(c, a.controllerTest).FontSize(11).TextColor(muted)
 				}
+				ui.TextInput(c, &a.flClashExePath).Label("FlClash 程序路径").Placeholder("留空自动检测本机 FlClash").Grow(1)
+				ui.Checkbox(c, &a.autoStartFlClash, "自动应用时若 FlClash 未运行则自动启动")
 			})
 			card(c, "订阅与配置覆盖", "定时拉取订阅后，使用当前界面中的规则和下方覆盖内容重新生成运行配置。覆盖采用 YAML 合并：写入值可新增/修改，写入 null 可删除。", func() {
 				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.End).Children(func() {

@@ -98,6 +98,10 @@ type App struct {
 	autoUpdateSubscription bool
 	forceReloadUnchanged   bool
 	protectProxyEgress     bool
+	autoStartFlClash       bool
+	flClashExePath         string
+	autoConnectWifi        bool
+	wifiAutoConnectSSID    string
 	dnsSettings            DNSSettings
 	subscriptionInterval   string
 	profileOverrides       string
@@ -632,6 +636,10 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.autoUpdateSubscription = settings.AutoUpdateSubscription
 	a.forceReloadUnchanged = settings.ForceReloadUnchanged
 	a.protectProxyEgress = settings.ProtectProxyEgress
+	a.autoStartFlClash = settings.AutoStartFlClash
+	a.flClashExePath = settings.FlClashExePath
+	a.autoConnectWifi = settings.AutoConnectWifi
+	a.wifiAutoConnectSSID = settings.WifiAutoConnectSSID
 	a.subscriptionInterval = strconv.Itoa(settings.SubscriptionIntervalMinutes)
 	a.profileOverrides = settings.ProfileOverrides
 	a.dnsSettings = defaultDNSSettings()
@@ -758,6 +766,10 @@ func (a *App) saveAppSettings() {
 		AutoUpdateSubscription: a.autoUpdateSubscription, ForceReloadUnchanged: a.forceReloadUnchanged,
 		SubscriptionIntervalMinutes: interval,
 		ProtectProxyEgress:          a.protectProxyEgress,
+		AutoStartFlClash:            a.autoStartFlClash,
+		FlClashExePath:              a.flClashExePath,
+		AutoConnectWifi:             a.autoConnectWifi,
+		WifiAutoConnectSSID:         a.wifiAutoConnectSSID,
 		DNS:                         dns,
 		ProfileOverrides:            a.profileOverrides,
 	}
@@ -1225,6 +1237,7 @@ func (a *App) waitAndApplyScheme() {
 			if settingsErr != nil {
 				err = settingsErr
 			} else {
+					s = a.prepareStartupNetwork(effective, s, settings)
 				var fallbackReason string
 				effective.Mode, fallbackReason = resolveEffectiveMode(a.engine.Store.Root, effective, s, settings)
 				if fallbackReason != "" {
@@ -1288,6 +1301,42 @@ func (a *App) waitAndApplyScheme() {
 	a.setAutoStatus("启动自动应用等待超时：请连接有线和 Wi-Fi 后重试", false)
 }
 
+// prepareStartupNetwork brings the wireless line and the proxy client online
+// right after a login, so a fresh boot reaches the configured scheme instead
+// of falling back to the wired line.
+func (a *App) prepareStartupNetwork(scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings) network.Snapshot {
+	if scheme.Mode != "split" {
+		return snapshot
+	}
+	if ssid := strings.TrimSpace(settings.WifiAutoConnectSSID); settings.AutoConnectWifi && ssid != "" {
+		adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
+		if adapterErr != nil || !adapter.Up {
+			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用尝试连接无线网络："+ssid)
+			if err := connectWifiProfile(ssid); err != nil {
+				logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用连接无线网络失败："+err.Error())
+			} else if waitForWifiAdapter(scheme.WifiID, 45*time.Second) {
+				logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用：无线网络已连接")
+				if refreshed, err := a.engine.Net.Snapshot(); err == nil {
+					snapshot = refreshed
+				}
+			}
+		}
+	}
+	if settings.AutoStartFlClash {
+		path, err := ensureFlClashRunning(a.engine.Store.Root, flClashLaunchTimeout)
+		if err != nil {
+			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用启动 FlClash 失败："+err.Error())
+		} else if path != "" {
+			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用已启动 FlClash："+path)
+			waitForFlClashTunnel(20 * time.Second)
+			if refreshed, refreshErr := a.engine.Net.Snapshot(); refreshErr == nil {
+				snapshot = refreshed
+			}
+		}
+	}
+	return snapshot
+}
+
 func (a *App) startRouteWatch() {
 	a.routeWatchMu.Lock()
 	if a.routeWatch {
@@ -1301,6 +1350,7 @@ func (a *App) startRouteWatch() {
 		defer ticker.Stop()
 		lastHealthError := ""
 		nextSubscriptionAttempt := time.Time{}
+		nextWifiAttempt := time.Time{}
 		for range ticker.C {
 			func() {
 				a.syncMu.Lock()
@@ -1324,6 +1374,16 @@ func (a *App) startRouteWatch() {
 						return
 					}
 					desiredMode, fallbackReason := resolveEffectiveMode(a.engine.Store.Root, *scheme, snapshot, settings)
+					if scheme.Mode == "split" && fallbackReason != "" && settings.AutoConnectWifi &&
+						strings.TrimSpace(settings.WifiAutoConnectSSID) != "" && time.Now().After(nextWifiAttempt) {
+						adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
+						if adapterErr != nil || !adapter.Up {
+							nextWifiAttempt = time.Now().Add(60 * time.Second)
+							if err := connectWifiProfile(settings.WifiAutoConnectSSID); err != nil {
+								logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+err.Error())
+							}
+						}
+					}
 					if desiredMode != a.currentEffectiveMode() || managedRoutesMissing(a.engine.Store.Root, snapshot) {
 						result, syncErr := a.synchronizeSavedSchemeLocked(false, false)
 						err = syncErr

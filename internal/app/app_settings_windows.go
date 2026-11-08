@@ -13,6 +13,8 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
+const appSettingsVersion = 3
+
 type AppSettings struct {
 	Version                     int
 	WiredDisplayName            string
@@ -24,6 +26,10 @@ type AppSettings struct {
 	AutoUpdateSubscription      bool
 	ForceReloadUnchanged        bool
 	ProtectProxyEgress          bool
+	AutoStartFlClash            bool
+	FlClashExePath              string
+	AutoConnectWifi             bool
+	WifiAutoConnectSSID         string
 	SubscriptionIntervalMinutes int
 	ProfileOverrides            string
 	DNS                         *DNSSettings
@@ -41,8 +47,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	raw, err := os.ReadFile(s.Path())
 	if errors.Is(err, os.ErrNotExist) {
 		return AppSettings{
-			Version: 1, WiredDisplayName: "主线路", WifiDisplayName: "无线线路",
+			Version: appSettingsVersion, WiredDisplayName: "主线路", WifiDisplayName: "无线线路",
 			SubscriptionIntervalMinutes: 30,
+			AutoStartFlClash:            true,
 		}, nil
 	}
 	if err != nil {
@@ -52,9 +59,16 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	if err = json.Unmarshal(raw, &settings); err != nil {
 		return AppSettings{}, errors.New("应用设置文件损坏")
 	}
-	if settings.Version != 1 {
+	if settings.Version < 1 || settings.Version > appSettingsVersion {
 		return AppSettings{}, errors.New("应用设置版本不受支持")
 	}
+	if settings.Version < 2 {
+		settings.AutoStartFlClash = true
+	}
+	if settings.Version < 3 {
+		settings.AutoConnectWifi = true
+	}
+	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
 	if err != nil {
 		return AppSettings{}, err
@@ -63,7 +77,7 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 }
 
 func (s AppSettingsStore) Save(settings AppSettings) error {
-	settings.Version = 1
+	settings.Version = appSettingsVersion
 	settings, err := normalizeAppSettings(settings)
 	if err != nil {
 		return err
@@ -85,6 +99,8 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	settings.ControllerSecret = strings.TrimSpace(settings.ControllerSecret)
 	settings.DefaultProxyGroup = strings.TrimSpace(settings.DefaultProxyGroup)
 	settings.ProfileOverrides = strings.TrimSpace(settings.ProfileOverrides)
+	settings.FlClashExePath = strings.TrimSpace(settings.FlClashExePath)
+	settings.WifiAutoConnectSSID = strings.TrimSpace(settings.WifiAutoConnectSSID)
 	if len(settings.WiredDisplayName) > 80 || len(settings.WifiDisplayName) > 80 {
 		return AppSettings{}, errors.New("网卡显示名称不能超过 80 个字符")
 	}
@@ -96,6 +112,18 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	}
 	if len(settings.ProfileOverrides) > 1024*1024 {
 		return AppSettings{}, errors.New("配置覆盖内容超过 1 MB")
+	}
+	if len(settings.FlClashExePath) > 1024 {
+		return AppSettings{}, errors.New("FlClash 程序路径过长")
+	}
+	if len(settings.WifiAutoConnectSSID) > 80 {
+		return AppSettings{}, errors.New("无线网络名称过长")
+	}
+	if strings.ContainsAny(settings.WifiAutoConnectSSID, "\r\n") {
+		return AppSettings{}, errors.New("无线网络名称不能包含换行")
+	}
+	if settings.WifiAutoConnectSSID == "" {
+		settings.AutoConnectWifi = false
 	}
 	if settings.ControllerURL != "" {
 		normalized, err := validateControllerURL(settings.ControllerURL)
