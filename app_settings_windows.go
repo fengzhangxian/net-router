@@ -1,0 +1,142 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const appSettingsFileName = "app-settings.json"
+
+type AppSettings struct {
+	Version                     int
+	WiredDisplayName            string
+	WifiDisplayName             string
+	ControllerURL               string
+	ControllerSecret            string
+	DefaultProxyGroup           string
+	AutoFallback                bool
+	AutoUpdateSubscription      bool
+	ForceReloadUnchanged        bool
+	ProtectProxyEgress          bool
+	SubscriptionIntervalMinutes int
+	ProfileOverrides            string
+	DNS                         *DNSSettings
+}
+
+type AppSettingsStore struct {
+	Root string
+}
+
+func (s AppSettingsStore) Path() string {
+	return filepath.Join(s.Root, appSettingsFileName)
+}
+
+func (s AppSettingsStore) Load() (AppSettings, error) {
+	raw, err := os.ReadFile(s.Path())
+	if errors.Is(err, os.ErrNotExist) {
+		return AppSettings{
+			Version: 1, WiredDisplayName: "主线路", WifiDisplayName: "无线线路",
+			SubscriptionIntervalMinutes: 30,
+		}, nil
+	}
+	if err != nil {
+		return AppSettings{}, err
+	}
+	var settings AppSettings
+	if err = json.Unmarshal(raw, &settings); err != nil {
+		return AppSettings{}, errors.New("应用设置文件损坏")
+	}
+	if settings.Version != 1 {
+		return AppSettings{}, errors.New("应用设置版本不受支持")
+	}
+	settings, err = normalizeAppSettings(settings)
+	if err != nil {
+		return AppSettings{}, err
+	}
+	return settings, nil
+}
+
+func (s AppSettingsStore) Save(settings AppSettings) error {
+	settings.Version = 1
+	settings, err := normalizeAppSettings(settings)
+	if err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomic(s.Path(), raw)
+}
+
+func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
+	if err := migrateDNSSettings(&settings); err != nil {
+		return AppSettings{}, err
+	}
+	settings.WiredDisplayName = strings.TrimSpace(settings.WiredDisplayName)
+	settings.WifiDisplayName = strings.TrimSpace(settings.WifiDisplayName)
+	settings.ControllerURL = strings.TrimSpace(settings.ControllerURL)
+	settings.ControllerSecret = strings.TrimSpace(settings.ControllerSecret)
+	settings.DefaultProxyGroup = strings.TrimSpace(settings.DefaultProxyGroup)
+	settings.ProfileOverrides = strings.TrimSpace(settings.ProfileOverrides)
+	if len(settings.WiredDisplayName) > 80 || len(settings.WifiDisplayName) > 80 {
+		return AppSettings{}, errors.New("网卡显示名称不能超过 80 个字符")
+	}
+	if strings.ContainsAny(settings.WiredDisplayName+settings.WifiDisplayName, "\r\n") {
+		return AppSettings{}, errors.New("网卡显示名称不能包含换行")
+	}
+	if len(settings.DefaultProxyGroup) > 200 {
+		return AppSettings{}, errors.New("代理组名称不能超过 200 个字符")
+	}
+	if len(settings.ProfileOverrides) > 1024*1024 {
+		return AppSettings{}, errors.New("配置覆盖内容超过 1 MB")
+	}
+	if settings.ControllerURL != "" {
+		normalized, err := validateControllerURL(settings.ControllerURL)
+		if err != nil {
+			return AppSettings{}, err
+		}
+		settings.ControllerURL = normalized
+	}
+	if settings.SubscriptionIntervalMinutes < 5 {
+		settings.SubscriptionIntervalMinutes = 30
+	}
+	if settings.SubscriptionIntervalMinutes > 1440 {
+		return AppSettings{}, errors.New("订阅更新间隔不能超过 1440 分钟")
+	}
+	return settings, nil
+}
+
+func (s AppSettings) WiredLabel(actual string) string {
+	if name := strings.TrimSpace(s.WiredDisplayName); name != "" {
+		return name
+	}
+	return actual
+}
+
+func (s AppSettings) WifiLabel(actual string) string {
+	if name := strings.TrimSpace(s.WifiDisplayName); name != "" {
+		return name
+	}
+	return actual
+}
+
+func validateControllerURL(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return "", fmt.Errorf("控制地址格式无效")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("控制地址不能包含账号、查询参数或片段")
+	}
+	return strings.TrimRight(parsed.String(), "/"), nil
+}

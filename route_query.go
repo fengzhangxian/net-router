@@ -1,0 +1,296 @@
+package main
+
+import (
+	"fmt"
+	"net/netip"
+	"sort"
+	"strings"
+)
+
+type RouteDecision struct {
+	Target      string
+	Addresses   []string
+	MatchedRule string
+	Adapter     string
+	Gateway     string
+	Line        string
+	Reason      string
+	Prefix      string
+	Metric      uint32
+}
+
+type RouteQueryPolicy struct {
+	DomainRules []DomainRule
+	DirectDNS   string
+}
+
+func DecideRoute(snapshot Snapshot, target string, rules []RouteRule, proxyEndpoints []string, lookup DomainLookup) ([]RouteDecision, error) {
+	return DecideRouteWithPolicy(snapshot, target, rules, RouteQueryPolicy{}, proxyEndpoints, lookup)
+}
+
+func DecideRouteWithPolicy(snapshot Snapshot, target string, rules []RouteRule, policy RouteQueryPolicy, proxyEndpoints []string, lookup DomainLookup) ([]RouteDecision, error) {
+	target = normalizeRouteTarget(target)
+	if target == "" {
+		return nil, fmt.Errorf("请输入 IP 或域名")
+	}
+	addresses := []netip.Addr{}
+	if address, err := netip.ParseAddr(target); err == nil {
+		if !address.Is4() {
+			return nil, fmt.Errorf("当前只支持 IPv4")
+		}
+		addresses = append(addresses, address)
+	} else {
+		domain, err := normalizeDomainMatch(target)
+		if err != nil {
+			return nil, fmt.Errorf("请输入有效 IP 或域名")
+		}
+		target = domain
+		dns := ""
+		for _, rule := range rules {
+			if rule.Enabled && rule.Kind == "domain" && domainMatches(domain, rule.Match) && rule.DNS != "" {
+				dns = rule.DNS
+				break
+			}
+		}
+		if dns == "" {
+			if matched := matchingDomainRule(domain, netip.Addr{}, policy.DomainRules); matched != nil &&
+				matched.Kind == "domain" && matched.Mode == "direct" {
+				dns = strings.TrimSpace(policy.DirectDNS)
+			}
+		}
+		addresses, err = lookupDomain(lookup, domain, dns)
+		if err != nil {
+			return nil, fmt.Errorf("%s 无法解析：%w", domain, err)
+		}
+	}
+	addresses = uniqueIPv4(addresses)
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("%s 没有可用的 IPv4 地址", target)
+	}
+	decisions := make([]RouteDecision, 0, len(addresses))
+	for _, address := range addresses {
+		decisions = append(decisions, decideAddress(snapshot, target, address, rules, policy.DomainRules, proxyEndpoints))
+	}
+	return decisions, nil
+}
+
+func decideAddress(snapshot Snapshot, target string, address netip.Addr, rules []RouteRule, domainRules []DomainRule, proxyEndpoints []string) RouteDecision {
+	decision := RouteDecision{Target: target, Addresses: []string{address.String()}}
+	domainMatched := matchingDomainRule(target, address, domainRules)
+	var matched *RouteRule
+	if domainMatched != nil {
+		decision.MatchedRule = domainMatched.Target
+		if domainMatched.Mode == "proxy" {
+			decision.Line = "FlClash 代理"
+			if domainMatched.ProxyGroup != "" {
+				decision.Line += " → " + domainMatched.ProxyGroup
+			}
+			for _, adapter := range snapshot.Adapters {
+				if adapter.Kind == "Wi-Fi" && adapter.Up {
+					decision.Adapter = adapter.Name
+					decision.Line += " · " + adapter.Name
+					break
+				}
+			}
+		} else {
+			decision.Line = "直连"
+		}
+		decision.Reason = "匹配域名分流规则 " + domainMatched.Target
+	} else {
+		matched = matchingRule(address, target, rules)
+	}
+	if matched != nil {
+		decision.MatchedRule = matched.Match
+		if adapter, err := adapterByIDOrName(snapshot, matched.TargetID, matched.TargetName); err == nil {
+			decision.Adapter = adapter.Name
+			decision.Line = lineName(adapter)
+		}
+	}
+	if endpointContains(proxyEndpoints, address) {
+		for _, adapter := range snapshot.Adapters {
+			if adapter.Kind == "Wi-Fi" && adapter.Up {
+				decision.Adapter, decision.Line = adapter.Name, "代理节点出口"
+				break
+			}
+		}
+		decision.Reason = "匹配代理节点地址，绕过 TUN"
+	}
+	route, adapter, found := bestRouteForAddress(snapshot, address)
+	if found {
+		ruleAdapter := decision.Adapter
+		decision.Prefix = route.Prefix
+		decision.Gateway = route.NextHop
+		decision.Metric = route.Metric + adapter.Metric
+		if domainMatched == nil {
+			decision.Adapter = adapter.Name
+			decision.Line = lineName(adapter)
+			if strings.Contains(strings.ToLower(adapter.Name+" "+adapter.Description), "flclash") {
+				for _, physical := range snapshot.Adapters {
+					if physical.Kind == "Wi-Fi" && physical.Up {
+						decision.Line = "FlClash 物理出口 → " + physical.Name
+						break
+					}
+				}
+			}
+		} else if decision.Adapter == "" {
+			decision.Adapter = adapter.Name
+			decision.Line = lineName(adapter)
+		}
+		if matched != nil && ruleAdapter != "" && ruleAdapter != adapter.Name {
+			decision.Reason = fmt.Sprintf("规则目标为 %s，但当前最长前缀路由实际经过 %s", ruleAdapter, adapter.Name)
+		} else if decision.Reason == "" {
+			decision.Reason = fmt.Sprintf("Windows 最长前缀匹配 %s", route.Prefix)
+		} else if domainMatched != nil {
+			decision.Reason += fmt.Sprintf("；实际路由 %s 经 %s", route.Prefix, adapter.Name)
+		}
+	}
+	if matched != nil && !strings.Contains(decision.Reason, "实际经过") {
+		decision.Reason = "访问规则 " + matched.Match
+	}
+	if decision.Adapter == "" {
+		decision.Adapter = "未匹配"
+		decision.Line = "未知"
+		decision.Reason = "没有可用的 Windows 出口路由"
+	}
+	return decision
+}
+
+func matchingDomainRule(target string, address netip.Addr, rules []DomainRule) *DomainRule {
+	var domainMatch *DomainRule
+	bestDomainLength := -1
+	var ipMatch *DomainRule
+	bestBits := -1
+	for i := range rules {
+		rule := &rules[i]
+		if !rule.Enabled {
+			continue
+		}
+		switch rule.Kind {
+		case "domain":
+			if target != "" && domainMatches(target, rule.Target) && len(rule.Target) > bestDomainLength {
+				bestDomainLength = len(rule.Target)
+				domainMatch = rule
+			}
+		case "ip":
+			if !address.IsValid() {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(rule.Target)
+			if err == nil && prefix.Contains(address) && prefix.Bits() > bestBits {
+				bestBits, ipMatch = prefix.Bits(), rule
+			}
+		}
+	}
+	if domainMatch != nil {
+		return domainMatch
+	}
+	return ipMatch
+}
+
+func matchingRule(address netip.Addr, target string, rules []RouteRule) *RouteRule {
+	bestBits := -1
+	var best *RouteRule
+	for i := range rules {
+		rule := &rules[i]
+		if !rule.Enabled {
+			continue
+		}
+		matched := false
+		bits := 0
+		if rule.Kind == "ip" {
+			prefix, err := netip.ParsePrefix(rule.Match)
+			if err == nil && prefix.Contains(address) {
+				matched, bits = true, prefix.Bits()
+			}
+		} else if target != "" && domainMatches(target, rule.Match) {
+			matched = true
+		}
+		if matched && bits > bestBits {
+			bestBits, best = bits, rule
+		}
+	}
+	return best
+}
+
+func domainMatches(domain, suffix string) bool {
+	domain = strings.ToLower(strings.TrimSuffix(domain, "."))
+	suffix = strings.ToLower(strings.TrimSuffix(suffix, "."))
+	return domain == suffix || strings.HasSuffix(domain, "."+suffix)
+}
+
+func endpointContains(endpoints []string, address netip.Addr) bool {
+	modeAddress := address.Unmap()
+	for _, endpoint := range endpoints {
+		prefix, err := netip.ParsePrefix(endpoint)
+		if err == nil && prefix.Contains(modeAddress) && prefix.Bits() == 32 {
+			return true
+		}
+	}
+	return false
+}
+
+func bestRouteForAddress(snapshot Snapshot, address netip.Addr) (Route, Adapter, bool) {
+	candidates := []struct {
+		route   Route
+		adapter Adapter
+		bits    int
+		cost    uint32
+	}{}
+	for _, route := range snapshot.Routes {
+		prefix, err := netip.ParsePrefix(route.Prefix)
+		if err != nil || !prefix.Addr().Is4() || !prefix.Contains(address) {
+			continue
+		}
+		adapter, err := snapshot.Adapter(route.InterfaceID)
+		if err != nil || !adapter.Up {
+			continue
+		}
+		candidates = append(candidates, struct {
+			route   Route
+			adapter Adapter
+			bits    int
+			cost    uint32
+		}{route, adapter, prefix.Bits(), route.Metric + adapter.Metric})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].bits != candidates[j].bits {
+			return candidates[i].bits > candidates[j].bits
+		}
+		if candidates[i].cost != candidates[j].cost {
+			return candidates[i].cost < candidates[j].cost
+		}
+		return candidates[i].adapter.Index < candidates[j].adapter.Index
+	})
+	if len(candidates) == 0 {
+		return Route{}, Adapter{}, false
+	}
+	return candidates[0].route, candidates[0].adapter, true
+}
+
+func lineName(adapter Adapter) string {
+	switch adapter.Kind {
+	case "Wi-Fi":
+		return "备用无线 / 代理"
+	case "Ethernet":
+		return "主有线"
+	default:
+		if isVPN(adapter.Name + " " + adapter.Description) {
+			return "VPN / 代理虚拟线路"
+		}
+		return adapter.Kind
+	}
+}
+
+func uniqueIPv4(values []netip.Addr) []netip.Addr {
+	seen := make(map[netip.Addr]bool)
+	out := make([]netip.Addr, 0, len(values))
+	for _, value := range values {
+		value = value.Unmap()
+		if value.Is4() && !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Compare(out[j]) < 0 })
+	return out
+}

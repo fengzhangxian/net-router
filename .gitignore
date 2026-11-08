@@ -1,0 +1,20 @@
+# Source allowlist: local network data, subscription credentials, diagnostics,
+# toolchains and third-party checkouts must never enter the repository.
+/*
+!/.gitignore
+!/README.md
+!/CHANGELOG.md
+!/go.mod
+!/go.sum
+!/mygo.json
+!/*.go
+!/assets/
+/assets/*
+!/assets/icon.png
+!/assets/logo.svg
+!/assets/tray.png
+!/cmd/
+/cmd/*
+!/cmd/icon/
+/cmd/icon/*
+!/cmd/icon/main.go
