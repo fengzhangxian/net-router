@@ -2,119 +2,145 @@ package app
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 )
 
-func queryStartupTask() ([]byte, bool, error) {
-	script := `
-$ErrorActionPreference = 'Stop'
-$task = Get-ScheduledTask -TaskName '` + startupTaskName + `' -ErrorAction SilentlyContinue
-if ($null -eq $task) { exit 3 }
-$raw = Export-ScheduledTask -TaskName '` + startupTaskName + `' -ErrorAction Stop
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-[Console]::Out.Write($raw)
-`
-	var stderr bytes.Buffer
-	output, err := runStartupPowerShell(script, &stderr)
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
-			return nil, false, nil
-		}
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = err.Error()
-		}
-		return nil, false, fmt.Errorf("读取计划任务失败：%s", detail)
-	}
-	return output, true, nil
+// The Windows PowerShell module that wraps the Task Scheduler ships with
+// Windows PowerShell 5.1, which is an optional feature on modern Windows.
+// Net Router drives the in-box schtasks.exe instead, so the startup entry keeps
+// working on machines where 5.1 has been removed. Task definitions move
+// through a UTF-16 file rather than the console, which removes the code page
+// dependency the PowerShell path had.
+
+type schtasksOutput struct {
+	stdout []byte
+	stderr []byte
 }
 
-func registerStartupTask(xmlText string) error {
-	encodedXML := base64.StdEncoding.EncodeToString([]byte(xmlText))
-	script := `
-$ErrorActionPreference = 'Stop'
-$xml = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('` + encodedXML + `'))
-Register-ScheduledTask -TaskName '` + startupTaskName + `' -Xml $xml -Force | Out-Null
-`
-	if _, err := runStartupPowerShell(script, nil); err != nil {
-		return fmt.Errorf("创建计划任务失败：%w", err)
+func system32Path(name string) (string, error) {
+	windowsDir, err := windows.GetWindowsDirectory()
+	if err != nil {
+		return "", fmt.Errorf("读取 Windows 系统目录失败：%w", err)
+	}
+	return filepath.Join(windowsDir, "System32", name), nil
+}
+
+// runSchtasks invokes the scheduler CLI without showing a console window. The
+// messages it prints are localized, so callers act on the exit status and on
+// structural checks instead of matching text.
+func runSchtasks(args ...string) (schtasksOutput, error) {
+	var result schtasksOutput
+	path, err := system32Path("schtasks.exe")
+	if err != nil {
+		return result, err
+	}
+	command := exec.Command(path, args...)
+	command.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	runErr := command.Run()
+	result.stdout = stdout.Bytes()
+	result.stderr = stderr.Bytes()
+	return result, runErr
+}
+
+func schtasksDetail(result schtasksOutput, runErr error) string {
+	for _, raw := range [][]byte{result.stderr, result.stdout} {
+		if text := strings.TrimSpace(decodeWindowsConsoleText(raw)); text != "" {
+			return text
+		}
+	}
+	if runErr != nil {
+		return runErr.Error()
+	}
+	return "系统未返回详细原因"
+}
+
+// startupTaskRegistered checks the scheduler database directly. It separates
+// "task is missing" from "the command failed" because schtasks reports both
+// with the same exit status.
+func startupTaskRegistered() (bool, error) {
+	path, err := system32Path(filepath.Join("Tasks", startupTaskName))
+	if err != nil {
+		return false, err
+	}
+	if _, err = os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func containsTaskXML(raw []byte) bool {
+	text := decodeWindowsConsoleText(raw)
+	return strings.Contains(text, "<Task ") || strings.Contains(text, "<Task>")
+}
+
+func queryStartupTask() ([]byte, bool, error) {
+	result, runErr := runSchtasks("/Query", "/TN", startupTaskName, "/XML")
+	if runErr == nil && containsTaskXML(result.stdout) {
+		return result.stdout, true, nil
+	}
+	registered, checkErr := startupTaskRegistered()
+	if checkErr == nil && !registered {
+		return nil, false, nil
+	}
+	if checkErr != nil {
+		return nil, false, fmt.Errorf("读取计划任务失败：%s（状态检查：%v）", schtasksDetail(result, runErr), checkErr)
+	}
+	return nil, false, fmt.Errorf("读取计划任务失败：%s", schtasksDetail(result, runErr))
+}
+
+func registerStartupTask(dataDir, xmlText string) error {
+	path, err := writeTaskXMLFile(dataDir, xmlText)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(path)
+	result, runErr := runSchtasks("/Create", "/TN", startupTaskName, "/XML", path, "/F")
+	if runErr != nil {
+		return fmt.Errorf("创建计划任务失败：%s", schtasksDetail(result, runErr))
 	}
 	return nil
 }
 
 func deleteStartupTask() error {
-	script := `
-$ErrorActionPreference = 'Stop'
-$task = Get-ScheduledTask -TaskName '` + startupTaskName + `' -ErrorAction SilentlyContinue
-if ($null -ne $task) {
-    Unregister-ScheduledTask -TaskName '` + startupTaskName + `' -Confirm:$false -ErrorAction Stop
-}
-`
-	if _, err := runStartupPowerShell(script, nil); err != nil {
-		return fmt.Errorf("删除计划任务失败：%w", err)
+	result, runErr := runSchtasks("/Delete", "/TN", startupTaskName, "/F")
+	if runErr == nil {
+		return nil
 	}
-	return nil
+	registered, checkErr := startupTaskRegistered()
+	if checkErr == nil && !registered {
+		return nil
+	}
+	if checkErr != nil {
+		return fmt.Errorf("删除计划任务失败：%s（状态检查：%v）", schtasksDetail(result, runErr), checkErr)
+	}
+	return fmt.Errorf("删除计划任务失败：%s", schtasksDetail(result, runErr))
 }
 
 func setStartupTaskEnabled(enabled bool) error {
-	verb := "Disable-ScheduledTask"
+	verb := "/DISABLE"
 	if enabled {
-		verb = "Enable-ScheduledTask"
+		verb = "/ENABLE"
 	}
-	script := `
-$ErrorActionPreference = 'Stop'
-try {
-    ` + verb + ` -TaskName '` + startupTaskName + `' -ErrorAction Stop | Out-Null
-} catch {
-    [Console]::Error.Write($_.Exception.Message)
-    exit 4
-}
-`
-	var stderr bytes.Buffer
-	if _, err := runStartupPowerShell(script, &stderr); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail == "" {
-			detail = err.Error()
-		}
-		return fmt.Errorf("更新计划任务状态失败：%s", detail)
+	result, runErr := runSchtasks("/Change", "/TN", startupTaskName, verb)
+	if runErr != nil {
+		return fmt.Errorf("更新计划任务状态失败：%s", schtasksDetail(result, runErr))
 	}
 	return nil
-}
-
-func runStartupPowerShell(script string, stderr *bytes.Buffer) ([]byte, error) {
-	units := utf16.Encode([]rune(script))
-	raw := make([]byte, len(units)*2)
-	for i, unit := range units {
-		raw[i*2] = byte(unit)
-		raw[i*2+1] = byte(unit >> 8)
-	}
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	windowsDir, err := windows.GetWindowsDirectory()
-	if err != nil {
-		return nil, fmt.Errorf("读取 Windows 系统目录失败：%w", err)
-	}
-	cmd := exec.Command(
-		filepath.Join(windowsDir, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-		"-NoProfile",
-		"-NonInteractive",
-		"-EncodedCommand", encoded,
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NO_WINDOW,
-	}
-	if stderr != nil {
-		cmd.Stderr = stderr
-	}
-	return cmd.Output()
 }

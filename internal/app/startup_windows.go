@@ -118,7 +118,7 @@ func (s WindowsStartup) SetEnabled(enabled bool) error {
 	if err != nil {
 		return err
 	}
-	return registerStartupTask(content)
+	return registerStartupTask(s.DataDir, content)
 }
 
 func (s WindowsStartup) writeTaskXML() (string, error) {
@@ -126,7 +126,16 @@ func (s WindowsStartup) writeTaskXML() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	temp, err := os.CreateTemp(s.DataDir, ".net-router-task-*.xml")
+	return writeTaskXMLFile(s.DataDir, content)
+}
+
+// writeTaskXMLFile stores a task definition as UTF-16LE with a byte order mark.
+// That is the encoding the Task Scheduler expects for file-based registration.
+func writeTaskXMLFile(dataDir, content string) (string, error) {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return "", err
+	}
+	temp, err := os.CreateTemp(dataDir, ".net-router-task-*.xml")
 	if err != nil {
 		return "", err
 	}

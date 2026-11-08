@@ -11,6 +11,8 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
 
 	"net-router/internal/network"
 )
@@ -163,19 +165,57 @@ func relaxLocationPolicy() error {
 	return nil
 }
 
-// restartWirelessService restarts the WLAN auto configuration service so a
-// freshly granted permission takes effect without a reboot.
+// restartWirelessService restarts the services behind the wireless stack so a
+// freshly granted permission takes effect without a reboot. It uses the
+// Service Control Manager API directly and therefore needs no Windows
+// PowerShell 5.1.
 func restartWirelessService() {
+	manager, err := mgr.Connect()
+	if err != nil {
+		time.Sleep(2 * time.Second)
+		return
+	}
+	defer manager.Disconnect()
 	for _, name := range []string{"SensorService", "SensorDataService", "lfsvc", "WlanSvc"} {
-		command := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-			"Start-Service -Name '"+name+"' -ErrorAction SilentlyContinue; Restart-Service -Name '"+name+"' -Force -ErrorAction SilentlyContinue")
-		command.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow:    true,
-			CreationFlags: windows.CREATE_NO_WINDOW,
-		}
-		_ = command.Run()
+		restartWindowsService(manager, name)
 	}
 	time.Sleep(2 * time.Second)
+}
+
+func restartWindowsService(manager *mgr.Mgr, name string) {
+	service, err := manager.OpenService(name)
+	if err != nil {
+		return
+	}
+	defer service.Close()
+	status, err := service.Query()
+	if err != nil {
+		return
+	}
+	if status.State != svc.Running {
+		if err = service.Start(); err == nil {
+			waitForServiceState(service, svc.Running, 15*time.Second)
+		}
+		return
+	}
+	if _, err = service.Control(svc.Stop); err != nil {
+		return
+	}
+	waitForServiceState(service, svc.Stopped, 15*time.Second)
+	if err = service.Start(); err == nil {
+		waitForServiceState(service, svc.Running, 15*time.Second)
+	}
+}
+
+func waitForServiceState(service *mgr.Service, want svc.State, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		status, err := service.Query()
+		if err != nil || status.State == want {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // connectWifiProfile asks Windows to join a saved wireless profile. The
@@ -197,7 +237,7 @@ func connectWifiProfile(ssid string, interfaceGUID string) error {
 	}
 	output, err := command.CombinedOutput()
 	if err != nil {
-		message := strings.TrimSpace(string(output))
+		message := strings.TrimSpace(decodeWindowsConsoleText(output))
 		if message == "" {
 			message = err.Error()
 		}
@@ -228,7 +268,7 @@ func wifiLocationUsable() bool {
 	if err != nil {
 		return false
 	}
-	message := string(output)
+	message := decodeWindowsConsoleText(output)
 	return !strings.Contains(message, "location permission") &&
 		!strings.Contains(message, "位置权限") &&
 		!strings.Contains(message, "Access is denied") &&
