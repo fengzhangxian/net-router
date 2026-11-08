@@ -38,8 +38,11 @@ func TestStartupTaskChineseANSIOutput(t *testing.T) {
 }
 
 func TestInstalledStartupTaskXMLReadOnly(t *testing.T) {
-	raw, err := startupCommand("/Query", "/TN", startupTaskName, "/XML").CombinedOutput()
+	raw, exists, err := queryStartupTask()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
 		t.Skip("no installed startup task available")
 	}
 	enabled, err := startupTaskEnabledXML(raw)

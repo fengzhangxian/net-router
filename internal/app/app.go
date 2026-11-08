@@ -1134,6 +1134,17 @@ func (a *App) applyWiredMode() {
 	a.applyMode("wired")
 }
 
+func (a *App) wifiAdapterForMode(mode string) (network.Adapter, error) {
+	wifi, err := a.named(a.wifi)
+	if err == nil {
+		return wifi, nil
+	}
+	if mode == "wired" && a.scheme != nil && a.scheme.WifiID != "" {
+		return network.Adapter{ID: a.scheme.WifiID, Name: a.scheme.WifiName}, nil
+	}
+	return network.Adapter{}, err
+}
+
 func (a *App) applyMode(mode string) {
 	wired, err := a.named(a.wired)
 	if err != nil {
@@ -1143,10 +1154,9 @@ func (a *App) applyMode(mode string) {
 	if strings.TrimSpace(a.companyDNS) == "" {
 		a.companyDNS = firstIPv4DNS(wired)
 	}
-	wifi := network.Adapter{}
+	wifi, wifiErr := a.wifiAdapterForMode(mode)
 	if mode == "split" {
-		wifi, err = a.named(a.wifi)
-		if err != nil {
+		if wifiErr != nil {
 			a.status = "智能分流需要连接并选择备用无线网卡"
 			return
 		}

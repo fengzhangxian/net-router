@@ -34,23 +34,28 @@ func (s WindowsStartup) Command() string {
 }
 
 func (s WindowsStartup) Enabled() (bool, error) {
-	cmd := startupCommand("/Query", "/TN", startupTaskName, "/XML")
-	raw, err := cmd.CombinedOutput()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return false, nil
-		}
-		return false, fmt.Errorf("读取计划任务失败：%w", err)
+	raw, exists, err := s.readTaskXML()
+	if err != nil || !exists {
+		return false, err
 	}
-	return startupTaskEnabledXML(raw)
+	enabled, _, err := startupTaskStateXML(raw, s)
+	return enabled, err
+}
+
+func (s WindowsStartup) readTaskXML() ([]byte, bool, error) {
+	return queryStartupTask()
 }
 
 func startupTaskEnabledXML(raw []byte) (bool, error) {
+	enabled, _, err := startupTaskStateXML(raw, WindowsStartup{})
+	return enabled, err
+}
+
+func startupTaskStateXML(raw []byte, startup WindowsStartup) (bool, bool, error) {
 	if bytes.HasPrefix(raw, []byte{0xff, 0xfe}) || (len(raw) > 1 && raw[1] == 0) {
 		raw = bytes.TrimPrefix(raw, []byte{0xff, 0xfe})
 		if len(raw)%2 != 0 {
-			return false, errors.New("计划任务 XML 编码不完整")
+			return false, false, errors.New("计划任务 XML 编码不完整")
 		}
 		units := make([]uint16, len(raw)/2)
 		for i := range units {
@@ -67,11 +72,22 @@ func startupTaskEnabledXML(raw []byte) (bool, error) {
 	var task struct {
 		XMLName xml.Name `xml:"Task"`
 		Enabled *bool    `xml:"Settings>Enabled"`
+		Command string   `xml:"Actions>Exec>Command"`
+		Args    string   `xml:"Actions>Exec>Arguments"`
+		WorkDir string   `xml:"Actions>Exec>WorkingDirectory"`
 	}
 	if err := xml.Unmarshal(raw, &task); err != nil {
-		return false, fmt.Errorf("读取开机启动状态失败：%w", err)
+		return false, false, fmt.Errorf("读取开机启动状态失败：%w", err)
 	}
-	return task.Enabled == nil || *task.Enabled, nil
+	enabled := task.Enabled == nil || *task.Enabled
+	if startup.Executable == "" && startup.DataDir == "" {
+		return enabled, false, nil
+	}
+	matches := task.Command != "" &&
+		strings.EqualFold(filepath.Clean(task.Command), filepath.Clean(startup.Executable)) &&
+		task.Args == "--tray --auto-apply --data-dir "+windows.EscapeArg(startup.DataDir) &&
+		strings.EqualFold(filepath.Clean(task.WorkDir), filepath.Clean(filepath.Dir(startup.Executable)))
+	return enabled, matches, nil
 }
 
 func (s WindowsStartup) SetEnabled(enabled bool) error {
@@ -79,27 +95,32 @@ func (s WindowsStartup) SetEnabled(enabled bool) error {
 		return ErrElevationRequired
 	}
 	if !enabled {
-		cmd := startupCommand("/Delete", "/TN", startupTaskName, "/F")
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				return nil
-			}
-			return fmt.Errorf("删除计划任务失败：%s", strings.TrimSpace(string(output)))
-		}
-		return nil
+		return deleteStartupTask()
 	}
-	xmlPath, err := s.writeTaskXML()
+	raw, exists, err := s.readTaskXML()
 	if err != nil {
 		return err
 	}
-	defer os.Remove(xmlPath)
-	cmd := startupCommand("/Create", "/TN", startupTaskName, "/XML", xmlPath, "/F")
-	if output, runErr := cmd.CombinedOutput(); runErr != nil {
-		return fmt.Errorf("创建计划任务失败：%s", strings.TrimSpace(string(output)))
+	if exists {
+		currentlyEnabled, matches, parseErr := startupTaskStateXML(raw, s)
+		if parseErr != nil {
+			return parseErr
+		}
+		if matches {
+			if currentlyEnabled {
+				return nil
+			}
+			if err := setStartupTaskEnabled(true); err != nil {
+				return err
+			}
+			return nil
+		}
 	}
-	return nil
+	content, err := s.taskXMLContent()
+	if err != nil {
+		return err
+	}
+	return registerStartupTask(content)
 }
 
 func startupCommand(args ...string) *exec.Cmd {
@@ -112,6 +133,35 @@ func startupCommand(args ...string) *exec.Cmd {
 }
 
 func (s WindowsStartup) writeTaskXML() (string, error) {
+	content, err := s.taskXMLContent()
+	if err != nil {
+		return "", err
+	}
+	temp, err := os.CreateTemp(s.DataDir, ".net-router-task-*.xml")
+	if err != nil {
+		return "", err
+	}
+	path := temp.Name()
+	units := utf16.Encode([]rune(content))
+	raw := make([]byte, 2+len(units)*2)
+	binary.LittleEndian.PutUint16(raw[:2], 0xFEFF)
+	for i, unit := range units {
+		binary.LittleEndian.PutUint16(raw[2+i*2:], unit)
+	}
+	if _, err = temp.Write(raw); err == nil {
+		err = temp.Sync()
+	}
+	if closeErr := temp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+func (s WindowsStartup) taskXMLContent() (string, error) {
 	if err := os.MkdirAll(s.DataDir, 0700); err != nil {
 		return "", err
 	}
@@ -165,28 +215,7 @@ func (s WindowsStartup) writeTaskXML() (string, error) {
     </Exec>
   </Actions>
 </Task>`
-	units := utf16.Encode([]rune(content))
-	raw := make([]byte, 2+len(units)*2)
-	binary.LittleEndian.PutUint16(raw[:2], 0xFEFF)
-	for i, unit := range units {
-		binary.LittleEndian.PutUint16(raw[2+i*2:], unit)
-	}
-	temp, err := os.CreateTemp(s.DataDir, ".net-router-task-*.xml")
-	if err != nil {
-		return "", err
-	}
-	path := temp.Name()
-	if _, err = temp.Write(raw); err == nil {
-		err = temp.Sync()
-	}
-	if closeErr := temp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(path)
-		return "", err
-	}
-	return path, nil
+	return content, nil
 }
 
 func xmlText(value string) string {

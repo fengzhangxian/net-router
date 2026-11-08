@@ -74,7 +74,11 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			result.Warnings = append(result.Warnings, prepErr.Error())
 		}
 		if subscription.Path != "" {
-			splitOptions, splitErr := profileOptionsForMode(settings, scheme, snapshot, options, "split")
+			var splitOptions ProfileOptions
+			splitErr := fmt.Errorf("未配置备用无线网卡，已跳过智能分流配置")
+			if scheme.WifiID != "" && scheme.WifiName != "" {
+				splitOptions, splitErr = profileOptionsForMode(settings, scheme, snapshot, options, "split")
+			}
 			wiredOptions, wiredErr := profileOptionsForMode(settings, scheme, snapshot, options, "wired")
 			var splitSummary, wiredSummary ProfileSummary
 			var endpoints []string

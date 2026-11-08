@@ -57,6 +57,20 @@ func TestWiredOnlySchemeAllowsDisconnectedWifi(t *testing.T) {
 	}
 }
 
+func TestWiredModePreservesConfiguredWifiIdentity(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	a.snapshot = fixture()
+	a.wifi = "Missing Wi-Fi"
+	a.scheme = &DesktopScheme{WifiID: "wifi", WifiName: "WLAN"}
+	wifi, err := a.wifiAdapterForMode("wired")
+	if err != nil || wifi.ID != "wifi" || wifi.Name != "WLAN" {
+		t.Fatalf("wired mode lost Wi-Fi identity: adapter=%+v err=%v", wifi, err)
+	}
+	if _, err = a.wifiAdapterForMode("split"); err == nil {
+		t.Fatal("split mode must require a currently available Wi-Fi adapter")
+	}
+}
+
 func TestAppRestoresSavedProfileState(t *testing.T) {
 	a := newApp(Engine{Store: Store{Root: t.TempDir()}})
 	a.loadSchemeProfile(DesktopScheme{
