@@ -23,6 +23,7 @@ import (
 type App struct {
 	win                    *mygo.Window
 	tray                   *mygo.Tray
+	trayMenu               *mygo.Menu
 	startup                Startup
 	startupItem            *mygo.MenuItem
 	startupEnabled         bool
@@ -228,7 +229,7 @@ func (a *App) refresh() {
 			}
 			a.startupNote = strings.Join(loadNotes, "；")
 			if a.startupItem != nil {
-				a.startupItem.SetChecked(startupEnabled)
+				a.syncStartupMenu()
 			}
 			if err != nil {
 				a.status = "读取失败：" + err.Error()

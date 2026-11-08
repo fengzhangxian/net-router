@@ -32,22 +32,15 @@ func (a *App) quit() {
 }
 
 func (a *App) startTray() error {
-	a.startupItem = &mygo.MenuItem{Label: "开机启动", Type: mygo.MenuItemCheckbox, Checked: a.startupEnabled, Click: func(item *mygo.MenuItem, _ *mygo.Window) { a.setStartup(item.Checked) }}
-	menu := mygo.NewMenu([]*mygo.MenuItem{
-		{Label: "显示 Net Router", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
-		{Label: "刷新网络状态", Click: func(*mygo.MenuItem, *mygo.Window) { a.refresh() }},
-		{Type: mygo.MenuItemSeparator},
-		{Label: "切换为智能分流", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyAndSaveScheme() }},
-		{Label: "主线路优先", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyWiredMode() }},
-		{Type: mygo.MenuItemSeparator}, a.startupItem,
-		{Type: mygo.MenuItemSeparator},
-		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { a.quit() }},
-	})
+	menu := a.newTrayMenu()
 	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "net-router-main", Icon: trayPNG, ToolTip: "Net Router · 网络与路由管理", Menu: menu})
 	if err != nil {
 		return err
 	}
 	a.tray = tray
+	tray.OnClick(a.showWindow)
+	tray.OnRightClick(a.syncStartupMenu)
+	a.syncStartupMenu()
 	a.win.OnClose(func(event *mygo.CloseEvent) {
 		if !a.quitting && a.tray != nil {
 			event.PreventDefault()
@@ -65,7 +58,72 @@ func (a *App) startTray() error {
 	return nil
 }
 
+func (a *App) newTrayMenu() *mygo.Menu {
+	a.startupItem = &mygo.MenuItem{Label: "开机启动", Type: mygo.MenuItemCheckbox, Checked: a.startupEnabled, Click: func(*mygo.MenuItem, *mygo.Window) { a.toggleStartupFromTray() }}
+	menu := mygo.NewMenu([]*mygo.MenuItem{
+		{Label: "显示 Net Router", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
+		{Label: "刷新网络状态", Click: func(*mygo.MenuItem, *mygo.Window) { a.refresh() }},
+		{Type: mygo.MenuItemSeparator},
+		{Label: "切换为智能分流", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyAndSaveScheme() }},
+		{Label: "主线路优先", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyWiredMode() }},
+		{Type: mygo.MenuItemSeparator}, a.startupItem,
+		{Type: mygo.MenuItemSeparator},
+		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { a.quit() }},
+	})
+	a.trayMenu = menu
+	return menu
+}
+
+func (a *App) syncStartupMenu() {
+	if a.startupItem == nil {
+		return
+	}
+	a.startupItem.SetChecked(a.startupEnabled)
+	label := "开机启动（已关闭）"
+	if a.startupEnabled {
+		label = "开机启动（已开启）"
+	}
+	a.startupItem.SetLabel(label)
+	if a.tray != nil && a.trayMenu != nil {
+		a.tray.SetMenu(a.trayMenu)
+	}
+}
+
+func (a *App) toggleStartupFromTray() {
+	a.showWindow()
+	if a.startup == nil {
+		a.status = "开机启动服务未就绪"
+		return
+	}
+	current, err := a.startup.Enabled()
+	if err != nil {
+		a.status = "读取开机启动状态失败：" + err.Error()
+		a.syncStartupMenu()
+		if a.win != nil {
+			a.win.Invalidate()
+		}
+		return
+	}
+	a.startupEnabled = current
+	a.setStartup(!current)
+}
+
 func (a *App) setStartup(enabled bool) {
+	defer a.syncStartupMenu()
+	defer func() {
+		if a.win != nil {
+			a.win.Invalidate()
+		}
+	}()
+	if a.busy {
+		a.status = "正在处理其他任务，请完成后设置开机启动"
+		return
+	}
+	if !a.syncMu.TryLock() {
+		a.status = "后台正在同步网络，请稍后设置开机启动"
+		return
+	}
+	defer a.syncMu.Unlock()
 	if a.startup == nil {
 		return
 	}
@@ -96,6 +154,9 @@ func (a *App) setStartup(enabled bool) {
 	}
 	current, readErr := a.startup.Enabled()
 	a.startupEnabled = current
+	if readErr == nil {
+		a.autoApply = current
+	}
 	if a.startupItem != nil {
 		a.startupItem.SetChecked(current)
 	}

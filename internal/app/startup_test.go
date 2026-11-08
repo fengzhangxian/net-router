@@ -91,3 +91,26 @@ func TestStartupControlAndFailureReadback(t *testing.T) {
 		t.Fatal("failed startup write shown as success")
 	}
 }
+
+func TestTrayStartupUsesActualStateAndRefreshesMenu(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	startup := &fakeStartup{enabled: true}
+	a.startup = startup
+	a.scheme = &DesktopScheme{Enabled: true, WiredID: "wired", WifiID: "wifi"}
+	a.newTrayMenu()
+	// Cached UI state is stale; the action must toggle the Windows state.
+	a.startupEnabled = false
+	a.toggleStartupFromTray()
+	if startup.enabled || startup.calls != 1 || a.startupItem.IsChecked() || a.startupItem.Label != "开机启动（已关闭）" {
+		t.Fatalf("tray did not disable actual startup state: %s", a.status)
+	}
+	a.toggleStartupFromTray()
+	if !startup.enabled || !a.startupItem.IsChecked() || a.startupItem.Label != "开机启动（已开启）" {
+		t.Fatalf("tray did not enable startup: %s", a.status)
+	}
+	startup.fail = true
+	a.toggleStartupFromTray()
+	if !a.startupItem.IsChecked() || !strings.Contains(a.status, "失败") {
+		t.Fatal("failed tray action did not restore actual checked state")
+	}
+}
