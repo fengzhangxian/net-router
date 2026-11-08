@@ -36,6 +36,16 @@ func desktopLocationAccessEnabled() bool {
 	if !locationServiceEnabled() {
 		return false
 	}
+	if !locationConsentEnabled() {
+		return false
+	}
+	return true
+}
+
+// locationConsentEnabled reports whether the consent store allows desktop
+// applications to use the location service. The per-user value wins over the
+// machine-wide one, and a "Deny" on either side blocks the wireless stack.
+func locationConsentEnabled() bool {
 	if value, ok := readLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey); ok {
 		return strings.EqualFold(strings.TrimSpace(value), "Allow")
 	}
@@ -196,12 +206,33 @@ func connectWifiProfile(ssid string, interfaceGUID string) error {
 			if apiErr := wlanConnectProfile(interfaceGUID, ssid); apiErr == nil {
 				return nil
 			} else {
-				return fmt.Errorf("%w：%v", ErrDesktopLocationRequired, apiErr)
+				return fmt.Errorf("%w；原生无线接口连接失败：%v", ErrDesktopLocationRequired, apiErr)
 			}
 		}
 		return fmt.Errorf("连接无线网络 %s 失败：%s", ssid, message)
 	}
 	return nil
+}
+
+// wifiLocationUsable probes whether the operating system lets the network
+// shell read wireless information. The registry alone is not conclusive, so
+// the check asks Windows directly. This is the exact condition that blocks
+// joining a saved profile on machines where the location service is off.
+func wifiLocationUsable() bool {
+	command := exec.Command("netsh.exe", "wlan", "show", "networks")
+	command.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return false
+	}
+	message := string(output)
+	return !strings.Contains(message, "location permission") &&
+		!strings.Contains(message, "位置权限") &&
+		!strings.Contains(message, "Access is denied") &&
+		!strings.Contains(message, "拒绝访问")
 }
 
 // waitForWifiAdapter waits until the wireless adapter reports an active link.

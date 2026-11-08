@@ -56,16 +56,17 @@ func wlanConnectProfile(interfaceGUID string, ssid string) error {
 
 	negotiated := uint32(0)
 	opcodes := make([]uintptr, 64)
-	handle, _, callErr := procWlanOpenHandle.Call(
+	handleValue, _, callErr := procWlanOpenHandle.Call(
 		uintptr(wlanClientVersion2),
 		0,
 		uintptr(unsafe.Pointer(&opcodes[0])),
 		uintptr(unsafe.Pointer(&negotiated)),
 	)
+	handle := windows.Handle(uintptr(handleValue))
 	if handle == 0 {
 		return fmt.Errorf("无法打开无线接口：%v", callErr)
 	}
-	defer procWlanCloseHandle.Call(handle)
+	defer procWlanCloseHandle.Call(uintptr(handle))
 
 	ssidValue := dot11SSID{Length: uint32(len(ssid))}
 	copy(ssidValue.SSID[:], ssid)
@@ -75,7 +76,7 @@ func wlanConnectProfile(interfaceGUID string, ssid string) error {
 		BssType: dot11BssTypeAny,
 	}
 	result, _, connectErr := procWlanConnect.Call(
-		handle,
+		uintptr(handle),
 		uintptr(unsafe.Pointer(&guid)),
 		uintptr(unsafe.Pointer(&params)),
 		0,

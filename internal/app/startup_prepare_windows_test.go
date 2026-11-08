@@ -150,3 +150,12 @@ func TestLocationServiceEnabledReadsProtectedKey(t *testing.T) {
 		t.Fatal("the location service switch is off on this machine")
 	}
 }
+
+func TestWifiLocationUsableMatchesTheSystemState(t *testing.T) {
+	// The probe asks Windows directly, so it must agree with the registry
+	// view whenever the registry is readable.
+	usable := wifiLocationUsable()
+	if !usable && desktopLocationAccessEnabled() {
+		t.Fatal("the network shell refused wireless information although the consent store allows it")
+	}
+}

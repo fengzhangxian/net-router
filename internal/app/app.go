@@ -641,7 +641,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
 	a.wifiAutoConnectSSID = settings.WifiAutoConnectSSID
-	a.wifiLocationAllowed = desktopLocationAccessEnabled()
+	a.wifiLocationAllowed = wifiLocationUsable()
 	a.subscriptionInterval = strconv.Itoa(settings.SubscriptionIntervalMinutes)
 	a.profileOverrides = settings.ProfileOverrides
 	a.dnsSettings = defaultDNSSettings()
@@ -1239,7 +1239,7 @@ func (a *App) waitAndApplyScheme() {
 			if settingsErr != nil {
 				err = settingsErr
 			} else {
-					s = a.prepareStartupNetwork(effective, s, settings)
+				s = a.prepareStartupNetwork(effective, s, settings)
 				var fallbackReason string
 				effective.Mode, fallbackReason = resolveEffectiveMode(a.engine.Store.Root, effective, s, settings)
 				if fallbackReason != "" {
@@ -1318,9 +1318,9 @@ func (a *App) fixWifiLocationAccess() {
 		a.status = "修复无线网络权限失败：" + err.Error()
 		return
 	}
-	a.wifiLocationAllowed = desktopLocationAccessEnabled()
+	a.wifiLocationAllowed = wifiLocationUsable()
 	if !a.wifiLocationAllowed {
-		a.status = "已写入位置服务设置，系统位置总开关需要重启电脑后生效，请重启后自动连接无线网络"
+		a.status = "已写入位置服务设置；Windows 的位置开关需要重启后生效，请重启电脑再验证自动连接"
 		return
 	}
 	a.status = "已开启位置服务并重启无线服务，现在可以自动连接无线网络"
