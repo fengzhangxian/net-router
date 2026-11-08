@@ -13,7 +13,6 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf16"
-	"unicode/utf8"
 )
 
 const startupTaskName = "NetRouter-AutoApply"
@@ -59,15 +58,10 @@ func startupTaskEnabledXML(raw []byte) (bool, error) {
 		}
 		raw = []byte(string(utf16.Decode(units)))
 	}
-	if !utf8.Valid(raw) {
-		// schtasks emits the active Windows ANSI encoding when stdout is piped,
-		// even when the XML declaration says UTF-16.
-		decoded, err := decodeStartupANSI(raw, windows.GetACP())
-		if err != nil {
-			return false, err
-		}
-		raw = decoded
-	}
+	// Only XML structure and the ASCII Enabled value are used. schtasks can
+	// emit OEM/ANSI metadata despite a UTF-16 declaration; normalize invalid
+	// metadata bytes without guessing a process-dependent code page.
+	raw = bytes.ToValidUTF8(raw, []byte("�"))
 	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 	raw = bytes.ReplaceAll(raw, []byte("UTF-16"), []byte("UTF-8"))
 	var task struct {
@@ -78,21 +72,6 @@ func startupTaskEnabledXML(raw []byte) (bool, error) {
 		return false, fmt.Errorf("读取开机启动状态失败：%w", err)
 	}
 	return task.Enabled == nil || *task.Enabled, nil
-}
-
-func decodeStartupANSI(raw []byte, codePage uint32) ([]byte, error) {
-	if len(raw) == 0 {
-		return nil, errors.New("开机任务内容为空")
-	}
-	n, err := windows.MultiByteToWideChar(codePage, 0x00000008, &raw[0], int32(len(raw)), nil, 0)
-	if err != nil {
-		return nil, fmt.Errorf("解码开机任务失败：%w", err)
-	}
-	units := make([]uint16, n)
-	if _, err := windows.MultiByteToWideChar(codePage, 0x00000008, &raw[0], int32(len(raw)), &units[0], n); err != nil {
-		return nil, fmt.Errorf("解码开机任务失败：%w", err)
-	}
-	return []byte(string(utf16.Decode(units))), nil
 }
 
 func (s WindowsStartup) SetEnabled(enabled bool) error {

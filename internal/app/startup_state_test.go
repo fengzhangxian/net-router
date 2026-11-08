@@ -1,8 +1,8 @@
 package app
 
 import (
+	"bytes"
 	"encoding/binary"
-	"golang.org/x/sys/windows"
 	"testing"
 	"unicode/utf16"
 )
@@ -29,17 +29,11 @@ func TestStartupTaskChineseANSIOutput(t *testing.T) {
 	// GBK bytes for 中文, as returned by schtasks on Chinese Windows.
 	raw := append([]byte(`<?xml version="1.0" encoding="UTF-16"?><Task><RegistrationInfo><Description>`), 0xd6, 0xd0, 0xce, 0xc4)
 	raw = append(raw, []byte(`</Description></RegistrationInfo><Settings><Enabled>true</Enabled></Settings></Task>`)...)
-	decoded, err := decodeStartupANSI(raw, 936)
-	if err != nil {
-		t.Fatal(err)
+	if enabled, err := startupTaskEnabledXML(raw); err != nil || !enabled {
+		t.Fatalf("ANSI task: enabled=%v err=%v", enabled, err)
 	}
-	if enabled, err := startupTaskEnabledXML(decoded); err != nil || !enabled {
-		t.Fatalf("decoded task: enabled=%v err=%v", enabled, err)
-	}
-	if windows.GetACP() == 936 {
-		if enabled, err := startupTaskEnabledXML(raw); err != nil || !enabled {
-			t.Fatalf("ANSI task: enabled=%v err=%v", enabled, err)
-		}
+	if enabled, err := startupTaskEnabledXML(bytes.ReplaceAll(raw, []byte("true"), []byte("false"))); err != nil || enabled {
+		t.Fatalf("disabled ANSI task: enabled=%v err=%v", enabled, err)
 	}
 }
 
