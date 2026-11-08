@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"golang.org/x/sys/windows"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unicode/utf16"
 )
 
@@ -121,15 +119,6 @@ func (s WindowsStartup) SetEnabled(enabled bool) error {
 		return err
 	}
 	return registerStartupTask(content)
-}
-
-func startupCommand(args ...string) *exec.Cmd {
-	cmd := exec.Command("schtasks.exe", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NO_WINDOW,
-	}
-	return cmd
 }
 
 func (s WindowsStartup) writeTaskXML() (string, error) {

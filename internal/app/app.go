@@ -36,7 +36,6 @@ type App struct {
 	busy                   bool
 	status                 string
 	lastRefresh            string
-	showAllAdapters        bool
 	wired                  string
 	wifi                   string
 	wiredChoice            string
@@ -584,19 +583,6 @@ func (a *App) deleteSelectedProgramRule() {
 	a.applyRuleChanges()
 }
 
-func splitNonEmptyLines(value string) []string {
-	lines := strings.FieldsFunc(value, func(r rune) bool {
-		return r == '\r' || r == '\n'
-	})
-	out := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if item := strings.TrimSpace(line); item != "" {
-			out = append(out, item)
-		}
-	}
-	return out
-}
-
 func (a *App) loadSchemeProfile(scheme DesktopScheme) {
 	if scheme.SubscriptionURL != "" {
 		a.subscriptionURL = scheme.SubscriptionURL
@@ -1096,34 +1082,6 @@ func (a *App) adapterDisplayNames(kind string) []string {
 func (a *App) syncAdapterChoices() {
 	a.wiredChoice = a.displayWiredName()
 	a.wifiChoice = a.displayWifiName()
-}
-
-func (a *App) previewPriority() {
-	w, err := a.named(a.wired)
-	if err != nil {
-		a.status = err.Error()
-		return
-	}
-	f, err := a.named(a.wifi)
-	if err != nil {
-		a.status = err.Error()
-		return
-	}
-	p, err := network.MakePriorityPlan(a.snapshot, w.ID, f.ID)
-	if err != nil {
-		a.priority = nil
-		a.preview = err.Error()
-		a.status = "暂不能应用：" + err.Error()
-		return
-	}
-	a.priority = &p
-	a.agreed = false
-	auto := "手动"
-	if w.Automatic {
-		auto = "自动"
-	}
-	a.preview = fmt.Sprintf("有线：%s\nIPv4 跃点数：%s %d → 手动 %d\n有线默认路由总成本：%d → %d\nWi-Fi 默认路由总成本：%d（保持不变）\n\n配合导出的代理配置：海外节点绑定 %s；DIRECT 使用有线。\n现有 VPN、DNS、IPv6 和其他路由保持原设置。", a.displayAdapterName(w.Name), auto, w.Metric, p.Desired, w.Metric+p.WiredCost, p.Desired+p.WiredCost, f.Metric+p.WifiCost, a.displayAdapterName(f.Name))
-	a.status = "预览已生成，请核对后再应用"
 }
 
 func (a *App) applyAndSaveScheme() {
@@ -1662,23 +1620,6 @@ func (a *App) setAutoStatus(message string, refresh bool) {
 			a.refresh()
 		}
 	})
-}
-
-func (a *App) pickProfile() {
-	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.win, Title: "选择展开节点后的代理配置", Filters: []mygo.FileFilter{{Name: "YAML", Extensions: []string{"yaml", "yml"}}}})
-		a.win.Update(func() {
-			if err != nil {
-				a.status = err.Error()
-				return
-			}
-			if len(paths) > 0 {
-				a.source = paths[0]
-				a.profileReady = false
-				a.profileInfo = "配置已选择，尚未校验。"
-			}
-		})
-	}()
 }
 
 func (a *App) validateProfile() {

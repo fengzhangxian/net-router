@@ -122,7 +122,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	result.Warnings = uniqueStrings(append(result.Warnings, routeWarnings...))
 	result.ManagedRoutes = countManagedRoutes(dataRoot)
 	if routeErr != nil {
-		return result, fmt.Errorf("Windows 专用路由应用失败：%w", routeErr)
+		return result, fmt.Errorf("应用 Windows 专用路由失败：%w", routeErr)
 	}
 	if scheme.WiredID != "" {
 		profileSyncedAt := scheme.LastProfileSync

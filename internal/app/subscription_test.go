@@ -50,7 +50,7 @@ func TestSubscriptionRejectsInsecureRemoteURL(t *testing.T) {
 func TestChangedSubscriptionNeverReusesPreviousSourceCache(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/fail" {
-			http.Error(w, "offline", 503)
+			http.Error(w, "offline", http.StatusServiceUnavailable)
 			return
 		}
 		fmt.Fprintf(w, "proxies:\n  - {name: %s, type: direct}\n", strings.TrimPrefix(r.URL.Path, "/"))
