@@ -1,0 +1,445 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net-router/internal/network"
+	"net-router/internal/storage"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const routeRulesFileName = "route-rules.json"
+
+type RouteRule struct {
+	ID          string
+	Match       string
+	Kind        string
+	TargetID    string
+	TargetName  string
+	DNS         string
+	Enabled     bool
+	BuiltIn     bool
+	CreatedAt   string
+	UpdatedAt   string
+	LastAddress []string
+}
+
+type RouteRulesState struct {
+	Version int
+	Rules   []RouteRule
+}
+
+type RouteRuleStore struct {
+	Root string
+}
+
+func (s RouteRuleStore) Path() string {
+	return filepath.Join(s.Root, routeRulesFileName)
+}
+
+func (s RouteRuleStore) Load() ([]RouteRule, error) {
+	raw, err := os.ReadFile(s.Path())
+	if errors.Is(err, os.ErrNotExist) {
+		rules := defaultRouteRules()
+		return rules, s.Save(rules)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var state RouteRulesState
+	if err = json.Unmarshal(raw, &state); err != nil {
+		return nil, errors.New("访问规则文件损坏")
+	}
+	if state.Version != 1 {
+		return nil, errors.New("访问规则文件版本不受支持")
+	}
+	for i := range state.Rules {
+		state.Rules[i], err = normalizeRouteRule(state.Rules[i])
+		if err != nil {
+			return nil, fmt.Errorf("访问规则 %q 无效：%w", state.Rules[i].Match, err)
+		}
+	}
+	sort.SliceStable(state.Rules, func(i, j int) bool {
+		if state.Rules[i].BuiltIn != state.Rules[j].BuiltIn {
+			return state.Rules[i].BuiltIn
+		}
+		return state.Rules[i].CreatedAt < state.Rules[j].CreatedAt
+	})
+	return state.Rules, nil
+}
+
+func (s RouteRuleStore) Save(rules []RouteRule) error {
+	normalized := make([]RouteRule, 0, len(rules))
+	for _, rule := range rules {
+		next, err := normalizeRouteRule(rule)
+		if err != nil {
+			return err
+		}
+		normalized = append(normalized, next)
+	}
+	if err := validateUniqueRouteRules(normalized); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(RouteRulesState{Version: 1, Rules: normalized}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return storage.WritePrivateFileAtomic(s.Path(), raw)
+}
+
+func (s RouteRuleStore) Upsert(rule RouteRule) ([]RouteRule, error) {
+	rules, err := s.Load()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Format(time.RFC3339)
+	if rule.ID == "" {
+		rule.ID = newRouteRuleID()
+		rule.CreatedAt = now
+	}
+	rule.UpdatedAt = now
+	rule, err = normalizeRouteRule(rule)
+	if err != nil {
+		return nil, err
+	}
+	replaced := false
+	for i := range rules {
+		if rules[i].ID == rule.ID {
+			rule.CreatedAt = rules[i].CreatedAt
+			rule.BuiltIn = rules[i].BuiltIn
+			rules[i] = rule
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		rules = append(rules, rule)
+	}
+	if err = s.Save(rules); err != nil {
+		return nil, err
+	}
+	return s.Load()
+}
+
+func (s RouteRuleStore) Delete(id string) ([]RouteRule, error) {
+	rules, err := s.Load()
+	if err != nil {
+		return nil, err
+	}
+	next := make([]RouteRule, 0, len(rules))
+	found := false
+	for _, rule := range rules {
+		if rule.ID == id {
+			if rule.BuiltIn {
+				return nil, errors.New("预置网段不能删除，可以停用")
+			}
+			found = true
+			continue
+		}
+		next = append(next, rule)
+	}
+	if !found {
+		return nil, errors.New("未找到所选访问规则")
+	}
+	if err = s.Save(next); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+func (s RouteRuleStore) SetEnabled(id string, enabled bool) ([]RouteRule, error) {
+	rules, err := s.Load()
+	if err != nil {
+		return nil, err
+	}
+	for i := range rules {
+		if rules[i].ID == id {
+			rules[i].Enabled = enabled
+			rules[i].UpdatedAt = time.Now().Format(time.RFC3339)
+			if err = s.Save(rules); err != nil {
+				return nil, err
+			}
+			return s.Load()
+		}
+	}
+	return nil, errors.New("未找到所选访问规则")
+}
+
+func defaultRouteRules() []RouteRule {
+	return nil
+}
+
+func normalizeRouteRule(rule RouteRule) (RouteRule, error) {
+	rule.Match = normalizeRouteTarget(rule.Match)
+	if rule.Match == "" {
+		return RouteRule{}, errors.New("请输入域名或 IPv4")
+	}
+	if prefix, err := parseIPv4Target(rule.Match); err == nil {
+		rule.Match, rule.Kind = prefix, "ip"
+	} else {
+		domain, domainErr := normalizeDomainMatch(rule.Match)
+		if domainErr != nil {
+			return RouteRule{}, errors.New("请输入有效域名或 IPv4 网段")
+		}
+		rule.Match, rule.Kind = domain, "domain"
+	}
+	if strings.TrimSpace(rule.TargetName) == "" {
+		return RouteRule{}, errors.New("请选择目标网卡")
+	}
+	if rule.Kind == "domain" && rule.DNS != "" {
+		address, err := netip.ParseAddr(strings.TrimSpace(rule.DNS))
+		if err != nil || !address.Is4() || address.IsUnspecified() {
+			return RouteRule{}, errors.New("解析 DNS 必须是有效 IPv4 地址")
+		}
+		rule.DNS = address.String()
+	}
+	if rule.CreatedAt == "" {
+		rule.CreatedAt = time.Now().Format(time.RFC3339)
+	}
+	rule.UpdatedAt = time.Now().Format(time.RFC3339)
+	return rule, nil
+}
+
+func validateUniqueRouteRules(rules []RouteRule) error {
+	seen := make(map[string]bool)
+	for _, rule := range rules {
+		key := rule.Kind + "|" + rule.Match
+		if seen[key] {
+			return fmt.Errorf("%s 已存在，请直接编辑原规则", rule.Match)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+func normalizeRouteTarget(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.Contains(value, "://") {
+		if parsed, err := url.Parse(value); err == nil {
+			return parsed.Hostname()
+		}
+	}
+	if host, _, err := net.SplitHostPort(value); err == nil {
+		value = host
+	}
+	return strings.Trim(strings.TrimSpace(value), "[]")
+}
+
+func normalizeDomainMatch(value string) (string, error) {
+	value = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
+	value = strings.TrimPrefix(value, "*.")
+	if value == "" || strings.ContainsAny(value, " /\\@") {
+		return "", errors.New("invalid domain")
+	}
+	for i, label := range strings.Split(value, ".") {
+		if label == "" || len(label) > 63 {
+			return "", errors.New("invalid domain")
+		}
+		if i == len(strings.Split(value, "."))-1 {
+			for _, char := range label {
+				if (char < 'a' || char > 'z') && (char < '0' || char > '9') {
+					return "", errors.New("invalid domain")
+				}
+			}
+			continue
+		}
+		for _, char := range label {
+			if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' {
+				return "", errors.New("invalid domain")
+			}
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", errors.New("invalid domain")
+		}
+	}
+	return value, nil
+}
+
+func parseIPv4Target(value string) (string, error) {
+	if prefix, err := netip.ParsePrefix(value); err == nil {
+		if !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() {
+			return "", errors.New("invalid prefix")
+		}
+		return prefix.String(), nil
+	}
+	address, err := netip.ParseAddr(value)
+	if err != nil || !address.Is4() || address.IsUnspecified() || address.IsMulticast() {
+		return "", errors.New("invalid address")
+	}
+	return netip.PrefixFrom(address, 32).String(), nil
+}
+
+func autoCompleteRuleNetwork(value, configuredExclusions string, existing []RouteRule) (string, error) {
+	value = normalizeRouteTarget(value)
+	if strings.Contains(value, "/") {
+		return value, nil
+	}
+	address, err := netip.ParseAddr(value)
+	if err != nil || !address.Is4() || address.IsUnspecified() || address.IsMulticast() {
+		return value, nil
+	}
+	bestBits := -1
+	bestPrefix := ""
+	consider := func(raw string) {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() || !prefix.Contains(address) {
+			return
+		}
+		if prefix.Bits() > bestBits {
+			bestBits = prefix.Bits()
+			bestPrefix = prefix.String()
+		}
+	}
+	for _, line := range strings.Fields(configuredExclusions) {
+		consider(line)
+	}
+	for _, rule := range existing {
+		if rule.Kind == "ip" {
+			consider(rule.Match)
+		}
+	}
+	if bestPrefix != "" {
+		return bestPrefix, nil
+	}
+	octets := address.As4()
+	switch {
+	case octets[1] == 0 && octets[2] == 0 && octets[3] == 0:
+		return netip.PrefixFrom(address, 8).String(), nil
+	case octets[2] == 0 && octets[3] == 0:
+		return netip.PrefixFrom(address, 16).String(), nil
+	case octets[3] == 0:
+		return netip.PrefixFrom(address, 24).String(), nil
+	default:
+		return netip.PrefixFrom(address, 32).String(), nil
+	}
+}
+
+func newRouteRuleID() string {
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return fmt.Sprintf("rule-%d", time.Now().UnixNano())
+	}
+	return "rule-" + hex.EncodeToString(random[:])
+}
+
+type ResolvedRouteRule struct {
+	Rule     RouteRule
+	Prefixes []string
+}
+
+type DomainLookup func(context.Context, string, string) ([]netip.Addr, error)
+
+func ResolveRouteRules(snapshot network.Snapshot, rules []RouteRule, lookup DomainLookup) ([]ResolvedRouteRule, []string) {
+	resolved := make([]ResolvedRouteRule, 0, len(rules))
+	warnings := []string{}
+	for index := range rules {
+		rule := rules[index]
+		if !rule.Enabled {
+			continue
+		}
+		target, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
+		if err != nil || !target.Up {
+			warnings = append(warnings, fmt.Sprintf("%s：目标网卡 %s 未连接", rule.Match, rule.TargetName))
+			continue
+		}
+		prefixes := []string{}
+		if rule.Kind == "ip" {
+			prefixes = append(prefixes, rule.Match)
+		} else {
+			addresses, err := lookupDomain(lookup, rule.Match, rule.DNS)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("%s：解析失败", rule.Match))
+				continue
+			}
+			for _, address := range addresses {
+				if address.Unmap().Is4() && !address.IsUnspecified() && !address.IsLoopback() {
+					prefixes = append(prefixes, netip.PrefixFrom(address.Unmap(), 32).String())
+				}
+			}
+		}
+		prefixes = uniqueSortedPrefixes(prefixes)
+		if len(prefixes) == 0 {
+			warnings = append(warnings, fmt.Sprintf("%s：没有可用的 IPv4 地址", rule.Match))
+			continue
+		}
+		resolved = append(resolved, ResolvedRouteRule{Rule: rule, Prefixes: prefixes})
+		rules[index].LastAddress = prefixes
+	}
+	return resolved, uniqueStrings(warnings)
+}
+
+func lookupDomain(lookup DomainLookup, domain, dns string) ([]netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if lookup != nil {
+		return lookup(ctx, domain, dns)
+	}
+	resolver := net.DefaultResolver
+	if address, err := netip.ParseAddr(dns); err == nil && address.Is4() {
+		resolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				dialer := net.Dialer{Timeout: 2 * time.Second}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(address.String(), "53"))
+			},
+		}
+	}
+	return resolver.LookupNetIP(ctx, "ip4", domain)
+}
+
+func adapterByIDOrName(snapshot network.Snapshot, id, name string) (network.Adapter, error) {
+	for _, adapter := range snapshot.Adapters {
+		if (id != "" && adapter.ID == id) || (id == "" && adapter.Name == name) {
+			return adapter, nil
+		}
+	}
+	if name != "" {
+		for _, adapter := range snapshot.Adapters {
+			if adapter.Name == name {
+				return adapter, nil
+			}
+		}
+	}
+	return network.Adapter{}, errors.New("target adapter not found")
+}
+
+func uniqueSortedPrefixes(values []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || !prefix.Addr().Is4() {
+			continue
+		}
+		key := prefix.Masked().String()
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != "" && !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	return out
+}

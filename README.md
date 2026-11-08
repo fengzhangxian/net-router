@@ -33,12 +33,35 @@ Net Router 只管理自己的配置目录，通过公开 Controller 接口加载
 
 当前工具链：Go 1.27.3、MyGo 0.7.4。Windows amd64 为当前发行目标。
 
+应用入口为 `cmd/net-router/main.go`，MyGo 从 `mygo.json` 中的 `main` 字段读取该入口。
+
 ```powershell
 go test -count=1 ./...
 go run github.com/egoist/mygo/cmd/mygo vet .
 go run github.com/egoist/mygo/cmd/mygo build -o installer-dist .
 ```
 
+直接启动源码可使用 `go run ./cmd/net-router`；生成图标使用 `go run ./cmd/icon`，两者都从工程根目录执行。
+
 MyGo 构建会生成应用 EXE 和 NSIS 安装程序。发行附件附带 SHA-256 校验文件。
 
 自动化测试覆盖配置迁移、DNS、应用状态核验、订阅缓存隔离、路由与配置恢复等路径。真实重启、休眠唤醒和 UDP 长期压力场景需在目标环境验证。
+
+## 工程结构
+
+```text
+cmd/
+  net-router/        应用入口
+  icon/              图标生成工具
+internal/
+  app/               桌面界面、应用协调、配置与分流逻辑及相邻测试
+  network/           网卡/路由模型、规划与 Windows 网络 API
+  storage/           私有文件原子写入与 Windows 文件替换
+  logging/           运行日志与地址脱敏
+assets/              嵌入式图标、Logo、托盘资源
+docs/                架构说明
+mygo.json            应用标识与构建入口
+go.mod / go.sum      依赖定义
+```
+
+详细边界见 [架构说明](docs/architecture.md)。`data`、`diagnostics`、`work` 和构建输出仅留在本机，不进入仓库。

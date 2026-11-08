@@ -4,7 +4,9 @@
   "identifier": "local.netrouter.desktop",
   "version": "0.3.0",
   "icon": "assets/icon.png",
-  "main": ".",
+  "main": "./cmd/net-router",
   "out": "build",
-  "windows": {"displayName": "Net Router 网络与路由管理"}
+  "windows": {
+    "displayName": "Net Router 网络与路由管理"
+  }
 }
