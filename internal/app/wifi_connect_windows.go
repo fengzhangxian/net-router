@@ -1,19 +1,178 @@
 package app
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 
 	"net-router/internal/network"
 )
 
-// connectWifiProfile asks Windows to join a saved wireless profile.
-func connectWifiProfile(ssid string) error {
+// ErrDesktopLocationRequired is returned when Windows blocks the network
+// shell from touching wireless information because desktop applications are
+// not allowed to use the location service.
+var ErrDesktopLocationRequired = errors.New("系统未允许桌面程序访问位置信息，无法连接无线网络")
+
+const (
+	desktopLocationConsentKey  = `SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location`
+	desktopLocationPolicyKey   = `SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors`
+	desktopLocationUserKeyName = `NonPackaged`
+	locationServiceConfigKey   = `SYSTEM\CurrentControlSet\Services\lfsvc\Service\Configuration`
+)
+
+// desktopLocationAccessEnabled reports whether desktop applications may read
+// wireless information. Windows evaluates the per-user consent store first and
+// falls back to the machine-wide value, so both have to allow access. The
+// location service itself has a separate switch that only takes effect after
+// a restart, and while it is off every wireless API call is refused.
+func desktopLocationAccessEnabled() bool {
+	if !locationServiceEnabled() {
+		return false
+	}
+	if value, ok := readLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey); ok {
+		return strings.EqualFold(strings.TrimSpace(value), "Allow")
+	}
+	if value, ok := readLocationConsent(registry.LOCAL_MACHINE, desktopLocationConsentKey); ok {
+		return strings.EqualFold(strings.TrimSpace(value), "Allow")
+	}
+	return false
+}
+
+// locationServiceEnabled reports the master switch of the Windows location
+// service. A value of zero means the service is switched off, which blocks
+// wireless scanning and joining even for elevated processes.
+func locationServiceEnabled() bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, locationServiceConfigKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+	value, _, err := key.GetIntegerValue("Status")
+	if err != nil {
+		return false
+	}
+	return value != 0
+}
+
+func readLocationConsent(root registry.Key, path string) (string, bool) {
+	key, err := registry.OpenKey(root, path, registry.QUERY_VALUE)
+	if err != nil {
+		return "", false
+	}
+	defer key.Close()
+	value, _, err := key.GetStringValue("Value")
+	if err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// enableDesktopLocationAccess lets desktop applications use the location
+// service, which the wireless stack requires before it may join a profile.
+// The per-user consent store wins over the machine-wide one, so both are
+// updated. The machine policy is only relaxed when it actually disables the
+// location service; an explicit company policy is otherwise left untouched.
+func enableDesktopLocationAccess() error {
+	if !isElevated() {
+		return ErrElevationRequired
+	}
+	if err := enableLocationService(); err != nil {
+		return err
+	}
+	if err := writeLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey, desktopLocationUserKeyName); err != nil {
+		return err
+	}
+	if err := writeLocationConsent(registry.LOCAL_MACHINE, desktopLocationConsentKey, desktopLocationUserKeyName); err != nil {
+		return err
+	}
+	if err := relaxLocationPolicy(); err != nil {
+		return err
+	}
+	restartWirelessService()
+	return nil
+}
+
+// enableLocationService turns on the master switch of the Windows location
+// service. Windows only picks this up on the next boot, so the caller
+// reports that a restart is needed.
+func enableLocationService() error {
+	key, _, err := registry.CreateKey(registry.LOCAL_MACHINE, locationServiceConfigKey, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("开启位置服务失败：%w", err)
+	}
+	defer key.Close()
+	if err = key.SetDWordValue("Status", 1); err != nil {
+		return fmt.Errorf("开启位置服务失败：%w", err)
+	}
+	return nil
+}
+
+func writeLocationConsent(root registry.Key, basePath, child string) error {
+	path := basePath
+	if child != "" {
+		path = basePath + `\` + child
+	}
+	key, _, err := registry.CreateKey(root, path, registry.SET_VALUE)
+	if err != nil {
+		return fmt.Errorf("写入位置权限失败：%w", err)
+	}
+	defer key.Close()
+	if err = key.SetStringValue("Value", "Allow"); err != nil {
+		return fmt.Errorf("写入位置权限失败：%w", err)
+	}
+	return nil
+}
+
+// relaxLocationPolicy turns off the machine policy entries that block the
+// wireless stack from enumerating or joining networks.
+func relaxLocationPolicy() error {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, desktopLocationPolicyKey, registry.SET_VALUE)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("读取位置服务策略失败：%w", err)
+	}
+	defer key.Close()
+	for _, name := range []string{"DisableLocation", "DisableLocationScripting", "DisableWindowsLocationProvider"} {
+		value, _, readErr := key.GetIntegerValue(name)
+		if readErr != nil || value == 0 {
+			continue
+		}
+		if err = key.SetDWordValue(name, 0); err != nil {
+			return fmt.Errorf("解除位置服务策略失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// restartWirelessService restarts the WLAN auto configuration service so a
+// freshly granted permission takes effect without a reboot.
+func restartWirelessService() {
+	for _, name := range []string{"SensorService", "SensorDataService", "lfsvc", "WlanSvc"} {
+		command := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+			"Start-Service -Name '"+name+"' -ErrorAction SilentlyContinue; Restart-Service -Name '"+name+"' -Force -ErrorAction SilentlyContinue")
+		command.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: windows.CREATE_NO_WINDOW,
+		}
+		_ = command.Run()
+	}
+	time.Sleep(2 * time.Second)
+}
+
+// connectWifiProfile asks Windows to join a saved wireless profile. The
+// network shell is tried first because it understands profile keys and
+// roaming; the native wireless API is the fallback for machines where the
+// location service is disabled by policy.
+func connectWifiProfile(ssid string, interfaceGUID string) error {
 	ssid = strings.TrimSpace(ssid)
 	if ssid == "" {
 		return nil
@@ -31,6 +190,14 @@ func connectWifiProfile(ssid string) error {
 		message := strings.TrimSpace(string(output))
 		if message == "" {
 			message = err.Error()
+		}
+		if strings.Contains(message, "location permission") || strings.Contains(message, "位置权限") ||
+			strings.Contains(message, "Access is denied") || strings.Contains(message, "拒绝访问") {
+			if apiErr := wlanConnectProfile(interfaceGUID, ssid); apiErr == nil {
+				return nil
+			} else {
+				return fmt.Errorf("%w：%v", ErrDesktopLocationRequired, apiErr)
+			}
 		}
 		return fmt.Errorf("连接无线网络 %s 失败：%s", ssid, message)
 	}

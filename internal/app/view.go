@@ -504,6 +504,10 @@ func (a *App) settings(c *ui.Context) {
 				if wifiNameInput.Changed() && strings.TrimSpace(a.wifiAutoConnectSSID) != "" {
 					a.autoConnectWifi = true
 				}
+				if a.autoConnectWifi && strings.TrimSpace(a.wifiAutoConnectSSID) != "" && !a.wifiLocationAllowed {
+					ui.Text(c, "Windows 未开启位置服务，命令行方式连接无线网络会被系统拦截。").FontSize(11).TextColor(warning)
+					ui.Button(c, "开启位置服务并修复").OnClick(a.fixWifiLocationAccess)
+				}
 				if a.startupNote != "" {
 					ui.Text(c, a.startupNote).TextColor(warning)
 				}

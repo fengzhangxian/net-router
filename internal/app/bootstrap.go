@@ -28,8 +28,17 @@ func Run() {
 	installStartup := flag.Bool("install-startup", false, "安装最高权限开机任务")
 	removeStartup := flag.Bool("remove-startup", false, "删除最高权限开机任务")
 	_ = flag.Bool("elevated", false, "由 UAC 启动的窗口")
+	enableLocation := flag.Bool("enable-desktop-location", false, "允许桌面程序访问位置信息")
 	allowExisting := flag.Bool("allow-existing", false, "替换正在退出的普通权限实例")
 	flag.Parse()
+	if *enableLocation {
+		if err := enableDesktopLocationAccess(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("desktop location access enabled")
+		return
+	}
 	if *snapshotPath != "" {
 		s, err := (network.WindowsNetwork{}).Snapshot()
 		if err != nil {

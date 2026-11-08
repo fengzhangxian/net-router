@@ -102,6 +102,7 @@ type App struct {
 	flClashExePath         string
 	autoConnectWifi        bool
 	wifiAutoConnectSSID    string
+	wifiLocationAllowed    bool
 	dnsSettings            DNSSettings
 	subscriptionInterval   string
 	profileOverrides       string
@@ -640,6 +641,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
 	a.wifiAutoConnectSSID = settings.WifiAutoConnectSSID
+	a.wifiLocationAllowed = desktopLocationAccessEnabled()
 	a.subscriptionInterval = strconv.Itoa(settings.SubscriptionIntervalMinutes)
 	a.profileOverrides = settings.ProfileOverrides
 	a.dnsSettings = defaultDNSSettings()
@@ -1301,6 +1303,29 @@ func (a *App) waitAndApplyScheme() {
 	a.setAutoStatus("启动自动应用等待超时：请连接有线和 Wi-Fi 后重试", false)
 }
 
+// fixWifiLocationAccess grants desktop applications the location permission
+// that the network shell needs before it may join a wireless profile.
+func (a *App) fixWifiLocationAccess() {
+	if !isElevated() {
+		if err := requestElevationArgs("--enable-desktop-location", "--data-dir", a.engine.Store.Root); err != nil {
+			a.status = "修复无线网络权限失败：" + err.Error()
+			return
+		}
+		a.status = "已请求管理员权限，正在修复无线网络连接权限"
+		return
+	}
+	if err := enableDesktopLocationAccess(); err != nil {
+		a.status = "修复无线网络权限失败：" + err.Error()
+		return
+	}
+	a.wifiLocationAllowed = desktopLocationAccessEnabled()
+	if !a.wifiLocationAllowed {
+		a.status = "已写入位置服务设置，系统位置总开关需要重启电脑后生效，请重启后自动连接无线网络"
+		return
+	}
+	a.status = "已开启位置服务并重启无线服务，现在可以自动连接无线网络"
+}
+
 // prepareStartupNetwork brings the wireless line and the proxy client online
 // right after a login, so a fresh boot reaches the configured scheme instead
 // of falling back to the wired line.
@@ -1312,7 +1337,7 @@ func (a *App) prepareStartupNetwork(scheme DesktopScheme, snapshot network.Snaps
 		adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
 		if adapterErr != nil || !adapter.Up {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用尝试连接无线网络："+ssid)
-			if err := connectWifiProfile(ssid); err != nil {
+			if err := connectWifiProfile(ssid, scheme.WifiID); err != nil {
 				logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用连接无线网络失败："+err.Error())
 			} else if waitForWifiAdapter(scheme.WifiID, 45*time.Second) {
 				logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用：无线网络已连接")
@@ -1379,7 +1404,7 @@ func (a *App) startRouteWatch() {
 						adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
 						if adapterErr != nil || !adapter.Up {
 							nextWifiAttempt = time.Now().Add(60 * time.Second)
-							if err := connectWifiProfile(settings.WifiAutoConnectSSID); err != nil {
+							if err := connectWifiProfile(settings.WifiAutoConnectSSID, scheme.WifiID); err != nil {
 								logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+err.Error())
 							}
 						}
