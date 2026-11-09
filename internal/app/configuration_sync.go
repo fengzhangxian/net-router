@@ -51,6 +51,9 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	if err := protectConfiguredEgress(dataRoot, settings, scheme, snapshot); err != nil {
 		return result, err
 	}
+	if err := protectIPv6Egress(dataRoot, settings, result.EffectiveMode, scheme, snapshot); err != nil {
+		return result, err
+	}
 	options := ProfileOptions{
 		Mode:             result.EffectiveMode,
 		Wifi:             scheme.WifiName,

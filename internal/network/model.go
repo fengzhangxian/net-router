@@ -38,9 +38,10 @@ type Route struct {
 func (r Route) Key() string { return fmt.Sprintf("%s|%s|%s", r.InterfaceID, r.Prefix, r.NextHop) }
 
 type Snapshot struct {
-	Adapters []Adapter
-	Routes   []Route
-	Elevated bool
+	Adapters   []Adapter
+	Routes     []Route
+	IPv6Routes []Route
+	Elevated   bool
 }
 
 func (s Snapshot) Adapter(id string) (Adapter, error) {

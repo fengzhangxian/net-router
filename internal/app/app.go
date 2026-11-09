@@ -98,6 +98,7 @@ type App struct {
 	autoUpdateSubscription bool
 	forceReloadUnchanged   bool
 	protectProxyEgress     bool
+	blockIPv6Egress        bool
 	autoStartFlClash       bool
 	flClashExePath         string
 	autoConnectWifi        bool
@@ -637,6 +638,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.autoUpdateSubscription = settings.AutoUpdateSubscription
 	a.forceReloadUnchanged = settings.ForceReloadUnchanged
 	a.protectProxyEgress = settings.ProtectProxyEgress
+	a.blockIPv6Egress = settings.BlockIPv6Egress
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
@@ -768,6 +770,7 @@ func (a *App) saveAppSettings() {
 		AutoUpdateSubscription: a.autoUpdateSubscription, ForceReloadUnchanged: a.forceReloadUnchanged,
 		SubscriptionIntervalMinutes: interval,
 		ProtectProxyEgress:          a.protectProxyEgress,
+		BlockIPv6Egress:             a.blockIPv6Egress,
 		AutoStartFlClash:            a.autoStartFlClash,
 		FlClashExePath:              a.flClashExePath,
 		AutoConnectWifi:             a.autoConnectWifi,
@@ -1399,6 +1402,10 @@ func (a *App) startRouteWatch() {
 						return
 					}
 					desiredMode, fallbackReason := resolveEffectiveMode(a.engine.Store.Root, *scheme, snapshot, settings)
+					if guardErr := protectIPv6Egress(a.engine.Store.Root, settings, desiredMode, *scheme, snapshot); guardErr != nil {
+						a.setAutoStatus(guardErr.Error(), false)
+						return
+					}
 					if scheme.Mode == "split" && fallbackReason != "" && settings.AutoConnectWifi &&
 						strings.TrimSpace(settings.WifiAutoConnectSSID) != "" && time.Now().After(nextWifiAttempt) {
 						adapter, adapterErr := snapshot.Adapter(scheme.WifiID)

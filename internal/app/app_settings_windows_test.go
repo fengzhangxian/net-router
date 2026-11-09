@@ -1,6 +1,7 @@
 package app
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -29,6 +30,29 @@ func TestAppSettingsRoundTripAndLabels(t *testing.T) {
 		got.SubscriptionIntervalMinutes != 15 || got.WiredLabel("Ethernet") != "主线路" ||
 		got.WifiLabel("WLAN") != "备用线路" {
 		t.Fatalf("settings round trip failed: %+v", got)
+	}
+}
+
+func TestAppSettingsDefaultsIPv6EgressGuard(t *testing.T) {
+	store := AppSettingsStore{Root: t.TempDir()}
+	got, err := store.Load()
+	if err != nil || !got.BlockIPv6Egress {
+		t.Fatalf("new settings did not enable the IPv6 guard: %+v err=%v", got, err)
+	}
+	if err = os.WriteFile(store.Path(), []byte(`{"Version":3,"SubscriptionIntervalMinutes":30}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Load()
+	if err != nil || !got.BlockIPv6Egress {
+		t.Fatalf("legacy settings did not migrate the IPv6 guard: %+v err=%v", got, err)
+	}
+	got.BlockIPv6Egress = false
+	if err = store.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.Load()
+	if err != nil || reloaded.BlockIPv6Egress {
+		t.Fatalf("explicitly disabled IPv6 guard was not preserved: %+v err=%v", reloaded, err)
 	}
 }
 
