@@ -13,7 +13,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 3
+const appSettingsVersion = 4
 
 type AppSettings struct {
 	Version                     int
@@ -26,6 +26,7 @@ type AppSettings struct {
 	AutoUpdateSubscription      bool
 	ForceReloadUnchanged        bool
 	ProtectProxyEgress          bool
+	BlockIPv6Egress             bool
 	AutoStartFlClash            bool
 	FlClashExePath              string
 	AutoConnectWifi             bool
@@ -50,6 +51,7 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 			Version: appSettingsVersion, WiredDisplayName: "主线路", WifiDisplayName: "无线线路",
 			SubscriptionIntervalMinutes: 30,
 			AutoStartFlClash:            true,
+			BlockIPv6Egress:             true,
 		}, nil
 	}
 	if err != nil {
@@ -67,6 +69,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	}
 	if settings.Version < 3 {
 		settings.AutoConnectWifi = true
+	}
+	if settings.Version < 4 {
+		settings.BlockIPv6Egress = true
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)

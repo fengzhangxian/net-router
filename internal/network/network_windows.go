@@ -64,26 +64,42 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	for _, r := range routes {
-		a, ok := byLUID[r.InterfaceLUID]
-		if !ok {
-			continue
-		}
-		s.Routes = append(s.Routes, Route{InterfaceID: a.ID, InterfaceName: a.Name, LUID: uint64(r.InterfaceLUID), Prefix: r.DestinationPrefix.Prefix().String(), NextHop: r.NextHop.Addr().String(), Metric: r.Metric, Protocol: uint32(r.Protocol)})
+	s.Routes = snapshotRoutes(routes, byLUID)
+	routes6, err := winipcfg.GetIPForwardTable2(windows.AF_INET6)
+	if err != nil {
+		return s, err
 	}
+	s.IPv6Routes = snapshotRoutes(routes6, byLUID)
 	sort.Slice(s.Adapters, func(i, j int) bool {
 		if (s.Adapters[i].Kind == "Virtual") != (s.Adapters[j].Kind == "Virtual") {
 			return s.Adapters[i].Kind != "Virtual"
 		}
 		return s.Adapters[i].Index < s.Adapters[j].Index
 	})
-	sort.Slice(s.Routes, func(i, j int) bool {
-		if s.Routes[i].Key() == s.Routes[j].Key() {
-			return s.Routes[i].Metric < s.Routes[j].Metric
-		}
-		return s.Routes[i].Key() < s.Routes[j].Key()
-	})
+	sortRoutes(s.Routes)
+	sortRoutes(s.IPv6Routes)
 	return s, nil
+}
+
+func snapshotRoutes(rows []winipcfg.MibIPforwardRow2, byLUID map[winipcfg.LUID]Adapter) []Route {
+	routes := make([]Route, 0, len(rows))
+	for _, r := range rows {
+		a, ok := byLUID[r.InterfaceLUID]
+		if !ok {
+			continue
+		}
+		routes = append(routes, Route{InterfaceID: a.ID, InterfaceName: a.Name, LUID: uint64(r.InterfaceLUID), Prefix: r.DestinationPrefix.Prefix().String(), NextHop: r.NextHop.Addr().String(), Metric: r.Metric, Protocol: uint32(r.Protocol)})
+	}
+	return routes
+}
+
+func sortRoutes(routes []Route) {
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].Key() == routes[j].Key() {
+			return routes[i].Metric < routes[j].Metric
+		}
+		return routes[i].Key() < routes[j].Key()
+	})
 }
 
 func ResolveLUID(id string) (winipcfg.LUID, error) {

@@ -543,6 +543,8 @@ func (a *App) settings(c *ui.Context) {
 			card(c, "网络参数", "域名规则优先使用目标网卡 DNS，失败时使用下方回退 DNS。", func() {
 				ui.Checkbox(c, &a.protectProxyEgress, "保护有线代理出口：关闭该网卡 IPv4 转发")
 				ui.Text(c, "避免内核出站再次进入 TUN；关闭选项并保存会恢复原状态，不修改 VPN 或组网网卡。").FontSize(11).TextColor(muted)
+				ui.Checkbox(c, &a.blockIPv6Egress, "IPv6 出口保护：分流时移除物理网卡的 IPv6 默认路由")
+				ui.Text(c, "避免支持 IPv6 的程序绕过代理直连无线线路；关闭选项并保存会恢复原默认路由。").FontSize(11).TextColor(muted)
 				ui.TextInput(c, &a.companyDNS).Label("回退 DNS").Width(220)
 				ui.Row(c).Gap(8).Children(func() {
 					ui.Button(c, "高级设置").OnClick(func() { a.showAdvanced = !a.showAdvanced })
