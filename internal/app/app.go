@@ -99,6 +99,7 @@ type App struct {
 	capturingWindow        bool
 	appSettings            AppSettings
 	uiOpacity              float64
+	uiTheme                string
 	appearanceSaving       bool
 	wiredDisplayName       string
 	wifiDisplayName        string
@@ -200,6 +201,7 @@ func newApp(e Engine) *App {
 		mtuHost:        "www.baidu.com",
 		simulationKind: "自动",
 		uiOpacity:      defaultOverlayOpacity,
+		uiTheme:        defaultSkinID,
 	}
 }
 
@@ -720,9 +722,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	}
 	a.tunStack = settings.TunStack
 	a.uiOpacity = settings.UIOverlayOpacity
-	if a.uiOpacity <= 0 {
-		a.uiOpacity = defaultOverlayOpacity
-	}
+	a.uiTheme = skinByID(settings.UITheme).ID
 	a.dnsSettings = defaultDNSSettings()
 	if settings.DNS != nil {
 		a.dnsSettings = *settings.DNS
@@ -829,6 +829,7 @@ func replaceAdapterLabel(value, oldLabel, newLabel, actualName string) string {
 func (a *App) persistAppearance() {
 	settings := a.appSettings
 	settings.UIOverlayOpacity = a.uiOpacity
+	settings.UITheme = a.uiTheme
 	if err := a.appSettingsStore.Save(settings); err != nil {
 		a.status = "外观设置保存失败：" + err.Error()
 		return
@@ -883,6 +884,7 @@ func (a *App) saveAppSettings() {
 		DNS:                         dns,
 		ProfileOverrides:            a.profileOverrides,
 		UIOverlayOpacity:            a.uiOpacity,
+		UITheme:                     a.uiTheme,
 	}
 	a.operation("保存应用设置", func() error {
 		if err := a.appSettingsStore.Save(settings); err != nil {

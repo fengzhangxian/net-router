@@ -13,7 +13,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 5
+const appSettingsVersion = 6
 
 type AppSettings struct {
 	Version                     int
@@ -39,6 +39,8 @@ type AppSettings struct {
 	// UIOverlayOpacity 是内容区覆盖层的不透明度，1 为完全不透明；
 	// 越低，窗口的毛玻璃材质透出越多。
 	UIOverlayOpacity float64
+	// UITheme 是皮肤标识（见 skins），未知值回退默认皮肤。
+	UITheme string
 }
 
 type AppSettingsStore struct {
@@ -58,6 +60,7 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 			AutoStartFlClash:            true,
 			BlockIPv6Egress:             true,
 			UIOverlayOpacity:            defaultOverlayOpacity,
+			UITheme:                     defaultSkinID,
 		}, nil
 	}
 	if err != nil {
@@ -81,6 +84,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	}
 	if settings.Version < 5 {
 		settings.UIOverlayOpacity = defaultOverlayOpacity
+	}
+	if settings.Version < 6 {
+		settings.UITheme = defaultSkinID
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
@@ -115,6 +121,9 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	settings.ProfileOverrides = strings.TrimSpace(settings.ProfileOverrides)
 	settings.FlClashExePath = strings.TrimSpace(settings.FlClashExePath)
 	settings.WifiAutoConnectSSID = strings.TrimSpace(settings.WifiAutoConnectSSID)
+	if skinByID(settings.UITheme).ID != settings.UITheme {
+		settings.UITheme = defaultSkinID
+	}
 	if len(settings.WiredDisplayName) > 80 || len(settings.WifiDisplayName) > 80 {
 		return AppSettings{}, errors.New("网卡显示名称不能超过 80 个字符")
 	}

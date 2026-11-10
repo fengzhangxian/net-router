@@ -62,16 +62,17 @@ func TestAppSettingsOverlayOpacityMigratesAndPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := store.Load()
-	if err != nil || got.UIOverlayOpacity != defaultOverlayOpacity {
-		t.Fatalf("legacy settings did not get the default overlay opacity: %+v err=%v", got, err)
+	if err != nil || got.UIOverlayOpacity != defaultOverlayOpacity || got.UITheme != defaultSkinID {
+		t.Fatalf("legacy settings did not get the default appearance: %+v err=%v", got, err)
 	}
-	got.UIOverlayOpacity = 0.55
+	got.UIOverlayOpacity = 0
+	got.UITheme = "nebula"
 	if err = store.Save(got); err != nil {
 		t.Fatal(err)
 	}
 	reloaded, err := store.Load()
-	if err != nil || reloaded.UIOverlayOpacity != 0.55 {
-		t.Fatalf("overlay opacity was not preserved: %+v err=%v", reloaded, err)
+	if err != nil || reloaded.UIOverlayOpacity != 0 || reloaded.UITheme != "nebula" {
+		t.Fatalf("appearance was not preserved: %+v err=%v", reloaded, err)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 )
 
 func (a *App) view(c *ui.Context) {
+	applySkin(skinByID(a.uiTheme))
 	c.SetTheme(appTheme())
 	a.bindShortcuts(c)
 	if c.Vibrancy() {
@@ -32,23 +33,23 @@ func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
 	alpha := a.overlayAlpha()
 	if c.Vibrancy() {
 		side.LinearGradient(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-			{Color: ui.RGBA(9, 17, 24, alpha*0.98), At: 0},
-			{Color: ui.RGBA(6, 12, 17, alpha*0.92), At: 1},
+			{Color: sidebarTop.Alpha(alpha * 0.98), At: 0},
+			{Color: sidebarBottom.Alpha(alpha * 0.92), At: 1},
 		}})
 	} else {
-		side.Background(ui.RGBA(10, 20, 27, alpha))
+		side.Background(sidebarBottom.Alpha(alpha))
 	}
 	side.Draw(func(p *ui.Painter, r ui.Rect) {
 		p.Line(r.X+r.W-1, r.Y, r.X+r.W-1, r.Y+r.H, 1, line)
 		p.FillRadialGradient(ui.Rect{X: r.X - 140, Y: r.Y + r.H - 400, W: 420, H: 420},
-			ui.RadialGradient{Stops: []ui.GradientStop{{Color: ui.RGBA(63, 232, 180, 0.08), At: 0}, {Color: ui.Transparent, At: 1}}}, 0)
+			ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.08), At: 0}, {Color: ui.Transparent, At: 1}}}, 0)
 	})
 	side.Children(func() {
 		ui.Row(c).Height(barHeight).Shrink(0).Padding(0, 16, 0, 16+bar.Left).Gap(11).
 			AlignItems(ui.Center).DragWindow().Children(func() {
 			ui.Box(c).Size(32, 32).Radius(10).Center().
 				LinearGradient(ui.LinearGradient{Angle: 135, From: teal, To: blue}).
-				Shadow(0, 4, 18, 0, ui.RGBA(63, 232, 180, 0.35)).Children(func() {
+				Shadow(0, 4, 18, 0, teal.Alpha(0.35)).Children(func() {
 				ui.Image(c, logo).Width(22).Height(22)
 			})
 			ui.Column(c).Gap(0).Children(func() {
@@ -65,8 +66,6 @@ func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
 		ui.Column(c).Grow(1)
 		ui.Column(c).Shrink(0).Padding(0, 14, 0, 14).Gap(8).Children(func() {
 			a.modeCard(c)
-			ui.Button(c, "收起到托盘").FillWidth().Height(34).Radius(9).
-				Disabled(a.tray == nil).OnClick(func() { a.win.Hide() })
 			ui.Text(c, "Net Router "+Version).FontSize(10).TextColor(muted)
 		})
 	})
@@ -83,7 +82,7 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 			AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Width(3).Height(24).Radius(2).
 				LinearGradient(ui.LinearGradient{Angle: 90, From: teal, To: cyan}).
-				Shadow(0, 0, 12, 0, ui.RGBA(63, 232, 180, 0.45))
+				Shadow(0, 0, 12, 0, teal.Alpha(0.45))
 			ui.Column(c).Gap(2).Grow(1).Children(func() {
 				ui.Text(c, pageTitles[a.page]).FontSize(23).Bold()
 				ui.Text(c, pageSubtitle(a.page)).FontSize(12).TextColor(muted).SingleLine()
@@ -121,7 +120,7 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 		Padding(0, 12+bar.Right, 0, pagePadding).Gap(8).Children(func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).DragWindow().Children(func() {
 			ui.Text(c, "NET ROUTER").FontSize(9.5).Bold().LetterSpacing(1.8).
-				TextColor(ui.RGBA(120, 220, 210, 0.75))
+				TextColor(teal.Alpha(0.78))
 			ui.Text(c, "/").FontSize(10).TextColor(ui.RGBA(140, 170, 185, 0.6))
 			ui.Text(c, pageTitles[a.page]).FontSize(11).TextColor(muted)
 		})
@@ -130,7 +129,7 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 		connectionPill(c, "无线", a.adapterUp(a.wifi))
 		if a.snapshot.Elevated {
 			ui.Row(c).Shrink(0).Gap(6).Padding(5, 10).Radius(10).AlignItems(ui.Center).
-				Background(ui.RGBA(63, 232, 180, 0.10)).Border(1, ui.RGBA(63, 232, 180, 0.28)).Children(func() {
+				Background(teal.Alpha(0.10)).Border(1, teal.Alpha(0.28)).Children(func() {
 				statusLed(c, teal, 5)
 				ui.Text(c, "管理员").FontSize(11).TextColor(teal)
 			})
@@ -151,7 +150,7 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 func (a *App) statusBar(c *ui.Context) {
 	ui.Row(c).FillWidth().Shrink(0).Padding(10, pagePadding, 14, pagePadding).Children(func() {
 		ui.Row(c).FillWidth().Padding(9, 14).Gap(10).Radius(10).AlignItems(ui.Center).
-			Background(ui.RGBA(9, 18, 24, 0.72)).Border(1, ui.RGBA(120, 190, 214, 0.12)).Children(func() {
+			Background(panel).Border(1, line).Children(func() {
 			color := teal
 			text := strings.TrimSpace(a.status)
 			switch {
@@ -178,9 +177,9 @@ func card(c *ui.Context, title, subtitle string, body func()) ui.Element {
 		Background(panel).Border(1, line).
 		Shadow(0, 18, 44, -16, ui.RGBA(0, 0, 0, 0.55))
 	panelCard.BorderLinearGradient(ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
-		{Color: ui.RGBA(120, 232, 220, 0.24), At: 0},
-		{Color: ui.RGBA(120, 190, 220, 0.08), At: 0.5},
-		{Color: ui.RGBA(80, 140, 220, 0.18), At: 1},
+		{Color: teal.Alpha(0.24), At: 0},
+		{Color: line, At: 0.5},
+		{Color: blue.Alpha(0.18), At: 1},
 	}})
 	panelCard.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -198,7 +197,7 @@ func card(c *ui.Context, title, subtitle string, body func()) ui.Element {
 // metric 是指标卡：顶部强调线、状态灯、数值与说明。
 func metric(c *ui.Context, title, value, detail string, color ui.Color) {
 	ui.Column(c).Grow(1).Padding(14).Gap(5).Radius(12).
-		Background(ui.RGBA(18, 32, 42, 0.70)).Border(1, ui.RGBA(120, 190, 214, 0.12)).
+		Background(raised).Border(1, line).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			p.FillGradient(ui.Rect{X: r.X + 14, Y: r.Y, W: 46, H: 2},
 				ui.LinearGradient{Angle: 90, From: color, To: ui.Transparent}, 1)

@@ -14,37 +14,138 @@ const (
 	pagePadding = 26
 )
 
-// 调色板：深色玻璃底 + 青绿霓虹强调色，保持整套界面的科技感一致。
+// skin 是一套界面皮肤：强调色、文字色与背景层次。
+type skin struct {
+	ID, Name string
+
+	Ink, Muted                                     ui.Color
+	Accent, AccentHover, AccentPressed, AccentText ui.Color
+	Accent2                                        ui.Color
+	Blue, Warning, Danger                          ui.Color
+	Deep                                           ui.Color
+	AmbientTop, AmbientMid, AmbientBottom          ui.Color
+	Panel, Raised                                  ui.Color
+	SidebarTop, SidebarBottom                      ui.Color
+}
+
+// skins 是内置皮肤，顺序即设置页中的显示顺序。
+var skins = []skin{
+	{
+		ID: "aurora", Name: "青碧",
+		Ink: ui.Hex("#e8f4fa"), Muted: ui.Hex("#8aa2b3"),
+		Accent: ui.Hex("#3fe8b4"), AccentHover: ui.Hex("#6cf2cb"), AccentPressed: ui.Hex("#28c99a"), AccentText: ui.Hex("#04211a"),
+		Accent2: ui.Hex("#4cb0ff"), Blue: ui.Hex("#4cb0ff"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff7d8d"),
+		Deep:       ui.Hex("#070d13"),
+		AmbientTop: ui.Hex("#0b151d"), AmbientMid: ui.Hex("#080f15"), AmbientBottom: ui.Hex("#060a0f"),
+		Panel: ui.RGBA(13, 24, 32, 0.66), Raised: ui.RGBA(23, 39, 50, 0.78),
+		SidebarTop: ui.Hex("#091118"), SidebarBottom: ui.Hex("#060c11"),
+	},
+	{
+		ID: "ocean", Name: "幽蓝",
+		Ink: ui.Hex("#e6f1ff"), Muted: ui.Hex("#89a0bd"),
+		Accent: ui.Hex("#4c9dff"), AccentHover: ui.Hex("#74b4ff"), AccentPressed: ui.Hex("#2f7fe0"), AccentText: ui.Hex("#041526"),
+		Accent2: ui.Hex("#38d9e8"), Blue: ui.Hex("#38d9e8"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff7d8d"),
+		Deep:       ui.Hex("#050a12"),
+		AmbientTop: ui.Hex("#0a1320"), AmbientMid: ui.Hex("#070e18"), AmbientBottom: ui.Hex("#050911"),
+		Panel: ui.RGBA(12, 20, 33, 0.66), Raised: ui.RGBA(20, 32, 50, 0.78),
+		SidebarTop: ui.Hex("#070d16"), SidebarBottom: ui.Hex("#050910"),
+	},
+	{
+		ID: "nebula", Name: "紫夜",
+		Ink: ui.Hex("#efeaff"), Muted: ui.Hex("#a49cc4"),
+		Accent: ui.Hex("#a78bfa"), AccentHover: ui.Hex("#bfa8ff"), AccentPressed: ui.Hex("#8b6cf0"), AccentText: ui.Hex("#170a33"),
+		Accent2: ui.Hex("#f472b6"), Blue: ui.Hex("#7aa2ff"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff7d8d"),
+		Deep:       ui.Hex("#0a0713"),
+		AmbientTop: ui.Hex("#130f22"), AmbientMid: ui.Hex("#0c0918"), AmbientBottom: ui.Hex("#08050f"),
+		Panel: ui.RGBA(22, 16, 36, 0.66), Raised: ui.RGBA(33, 25, 52, 0.78),
+		SidebarTop: ui.Hex("#0e0a18"), SidebarBottom: ui.Hex("#090610"),
+	},
+	{
+		ID: "ember", Name: "琥珀",
+		Ink: ui.Hex("#fdf0e4"), Muted: ui.Hex("#b39a86"),
+		Accent: ui.Hex("#ffb547"), AccentHover: ui.Hex("#ffc66f"), AccentPressed: ui.Hex("#e89a2a"), AccentText: ui.Hex("#2a1602"),
+		Accent2: ui.Hex("#ff7d5c"), Blue: ui.Hex("#ff9e6b"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff6b6b"),
+		Deep:       ui.Hex("#0f0a06"),
+		AmbientTop: ui.Hex("#1a120b"), AmbientMid: ui.Hex("#100b07"), AmbientBottom: ui.Hex("#0a0705"),
+		Panel: ui.RGBA(30, 20, 13, 0.66), Raised: ui.RGBA(45, 31, 20, 0.78),
+		SidebarTop: ui.Hex("#140e09"), SidebarBottom: ui.Hex("#0d0906"),
+	},
+}
+
+const defaultSkinID = "aurora"
+
+// defaultSkinName 是旧配置迁移时使用的皮肤显示名。
+var defaultSkinName = skins[0].Name
+
+// 当前皮肤解析出的颜色；页面与绘制函数直接读取这些变量。
 var (
-	ink     = ui.Hex("#e8f4fa")
-	muted   = ui.Hex("#8aa2b3")
-	teal    = ui.Hex("#3fe8b4")
-	cyan    = ui.Hex("#38d9e8")
-	blue    = ui.Hex("#4cb0ff")
-	warning = ui.Hex("#f7c862")
-	danger  = ui.Hex("#ff7d8d")
-	deep    = ui.Hex("#070d13")
+	ink     ui.Color
+	muted   ui.Color
+	teal    ui.Color
+	cyan    ui.Color
+	blue    ui.Color
+	warning ui.Color
+	danger  ui.Color
+	deep    ui.Color
 
-	line   = ui.RGBA(120, 190, 214, 0.14)
-	panel  = ui.RGBA(13, 24, 32, 0.66)
-	raised = ui.RGBA(23, 39, 50, 0.78)
+	accentHover   ui.Color
+	accentPressed ui.Color
+	accentText    ui.Color
 
-	glassHover = ui.RGBA(120, 220, 210, 0.07)
-	glassTint  = ui.RGBA(63, 232, 180, 0.13)
-	gridTint   = ui.RGBA(120, 200, 220, 0.035)
+	line   ui.Color
+	panel  ui.Color
+	raised ui.Color
+
+	glassHover ui.Color
+	glassTint  ui.Color
+	gridTint   ui.Color
+
+	ambientTop    ui.Color
+	ambientMid    ui.Color
+	ambientBottom ui.Color
+
+	sidebarTop    ui.Color
+	sidebarBottom ui.Color
 )
 
-// appTheme 返回 Windows 暗色主题的青绿定制版本。
+func init() { applySkin(skins[0]) }
+
+// skinByID 返回标识对应的皮肤，未知标识退回默认皮肤。
+func skinByID(id string) skin {
+	for _, item := range skins {
+		if item.ID == id {
+			return item
+		}
+	}
+	return skins[0]
+}
+
+// applySkin 把皮肤颜色写入包级变量，供本帧的视图与绘制使用。
+func applySkin(item skin) {
+	ink, muted = item.Ink, item.Muted
+	teal, cyan, blue = item.Accent, item.Accent2, item.Blue
+	warning, danger, deep = item.Warning, item.Danger, item.Deep
+	accentHover, accentPressed, accentText = item.AccentHover, item.AccentPressed, item.AccentText
+	line = item.Accent2.Alpha(0.14)
+	panel, raised = item.Panel, item.Raised
+	glassHover = item.Accent2.Alpha(0.07)
+	glassTint = item.Accent.Alpha(0.13)
+	gridTint = item.Accent2.Alpha(0.035)
+	ambientTop, ambientMid, ambientBottom = item.AmbientTop, item.AmbientMid, item.AmbientBottom
+	sidebarTop, sidebarBottom = item.SidebarTop, item.SidebarBottom
+}
+
+// appTheme 返回当前皮肤对应的 MyGo 主题。
 func appTheme() *ui.Theme {
 	theme := *ui.DarkTheme()
 	theme.Accent = teal
-	theme.AccentHover = ui.Hex("#6cf2cb")
-	theme.AccentPressed = ui.Hex("#28c99a")
-	theme.AccentText = ui.Hex("#04211a")
+	theme.AccentHover = accentHover
+	theme.AccentPressed = accentPressed
+	theme.AccentText = accentText
 	theme.Focus = cyan
 	theme.Surface = raised
-	theme.SurfaceHover = ui.RGBA(38, 60, 74, 0.86)
-	theme.SurfacePressed = ui.RGBA(48, 75, 92, 0.92)
+	theme.SurfaceHover = raised.Mix(ink, 0.10)
+	theme.SurfacePressed = raised.Mix(ink, 0.20)
 	theme.Border = line
 	theme.TextMuted = muted
 	theme.Text = ink
@@ -52,10 +153,10 @@ func appTheme() *ui.Theme {
 	theme.Danger = danger
 	theme.Warning = warning
 	theme.Success = teal
-	theme.Selection = ui.RGBA(63, 232, 180, 0.28)
+	theme.Selection = teal.Alpha(0.28)
 	theme.Inverse = ui.Hex("#0b141b")
 	theme.InverseText = ink
-	theme.Scrollbar = ui.RGBA(140, 200, 220, 0.35)
+	theme.Scrollbar = cyan.Alpha(0.35)
 	theme.ScrollbarWidth = 8
 	theme.Radius = 10
 	theme.FontSize = 14
@@ -88,14 +189,12 @@ var navIcons = []*ui.SVG{
 // 让 Windows 11 的 Acrylic 材质在内容后仍然可见。
 const defaultOverlayOpacity = 0.78
 
-// overlayAlpha 返回当前内容覆盖层的透明度，范围 0.4 到 1。
+// overlayAlpha 返回当前内容覆盖层的透明度，范围 0 到 1。
+// 0 表示完全透出窗口材质与桌面，是否可读由用户自行权衡。
 func (a *App) overlayAlpha() float32 {
 	alpha := float32(a.uiOpacity)
-	if alpha <= 0 {
-		alpha = defaultOverlayOpacity
-	}
-	if alpha < 0.4 {
-		alpha = 0.4
+	if alpha < 0 {
+		alpha = 0
 	}
 	if alpha > 1 {
 		alpha = 1
@@ -121,18 +220,20 @@ func (a *App) scheduleAppearanceSave() {
 	})
 }
 
-// appearanceCard 提供毛玻璃透明度调节。
+// appearanceCard 提供皮肤切换与毛玻璃透明度调节。
 func (a *App) appearanceCard(c *ui.Context) {
 	vibrant := c.Vibrancy()
-	card(c, "外观", "拖动滑块调整内容区覆盖层的透明度：数值越低，窗口背后的桌面与程序透出越多。", func() {
+	card(c, "外观", "选择皮肤，并拖动滑块调整内容区覆盖层的透明度：0% 完全透出桌面，100% 为纯色背景。", func() {
+		a.skinChips(c)
 		ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
-			slider := ui.Slider(c, &a.uiOpacity, 0.4, 1).Width(360)
+			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Width(360)
 			if slider.Changed() {
 				a.scheduleAppearanceSave()
 			}
 			ui.Text(c, fmt.Sprintf("%d%%", int(a.uiOpacity*100+0.5))).Width(54).Bold().TextColor(teal)
 			ui.Button(c, "恢复默认").OnClick(func() {
 				a.uiOpacity = defaultOverlayOpacity
+				a.uiTheme = defaultSkinID
 				a.persistAppearance()
 			})
 		})
@@ -141,6 +242,49 @@ func (a *App) appearanceCard(c *ui.Context) {
 			note = "当前系统未启用毛玻璃材质，透明度只调整背景的深浅层次。"
 		}
 		ui.Text(c, note).FontSize(11).TextColor(muted)
+		if a.uiOpacity < 0.4 {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				statusLed(c, warning, 5)
+				ui.Text(c, "透明度过低时，浅色桌面或亮色窗口下文字可能难以辨认。").FontSize(11).TextColor(warning)
+			})
+		}
+	})
+}
+
+// skinChips 是皮肤选择：色块预览 + 名称，点击立即应用。
+func (a *App) skinChips(c *ui.Context) {
+	ui.Row(c).FillWidth().Shrink(0).Gap(8).Children(func() {
+		for _, item := range skins {
+			item := item
+			active := a.uiTheme == item.ID
+			chip := ui.Row(c).Shrink(0).Gap(8).Padding(6, 12).Radius(10).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			hovered := chip.Hovered()
+			bg := ui.Transparent
+			switch {
+			case active:
+				bg = item.Accent.Alpha(0.16)
+			case hovered:
+				bg = item.Accent.Alpha(0.07)
+			}
+			chip.Background(bg)
+			if active {
+				chip.Border(1, item.Accent.Alpha(0.45))
+			}
+			chip.OnClick(func() {
+				a.uiTheme = item.ID
+				a.scheduleAppearanceSave()
+			})
+			chip.Children(func() {
+				ui.Box(c).Size(12, 12).Radius(6).
+					LinearGradient(ui.LinearGradient{Angle: 135, From: item.Accent, To: item.Accent2})
+				color := muted
+				if active {
+					color = item.Accent
+				}
+				ui.Text(c, item.Name).FontSize(12).TextColor(color)
+			})
+		}
 	})
 }
 
@@ -217,7 +361,7 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 	}
 	item.Background(item.AnimateColor("nav-bg", bg, ui.Animation{Duration: 150 * time.Millisecond}))
 	if active {
-		item.Border(1, ui.RGBA(63, 232, 180, 0.28)).Shadow(0, 0, 20, 0, ui.RGBA(63, 232, 180, 0.10))
+		item.Border(1, teal.Alpha(0.28)).Shadow(0, 0, 20, 0, teal.Alpha(0.10))
 	}
 	item.Tooltip(fmt.Sprintf("Ctrl+%d", index+1))
 	item.OnClick(func() { a.switchPage(index) })
@@ -245,7 +389,7 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 		ui.Column(c).Grow(1)
 		if active {
 			ui.Box(c).Size(5, 5).Radius(3).Background(teal).
-				Shadow(0, 0, 8, 0, ui.RGBA(63, 232, 180, 0.8))
+				Shadow(0, 0, 8, 0, teal.Alpha(0.8))
 		}
 	})
 }
@@ -263,7 +407,7 @@ func connectionPill(c *ui.Context, label string, up bool) {
 		color = teal
 	}
 	ui.Row(c).Shrink(0).Gap(7).Padding(5, 11).Radius(11).AlignItems(ui.Center).
-		Background(ui.RGBA(10, 19, 25, 0.62)).Border(1, ui.RGBA(120, 190, 214, 0.14)).
+		Background(panel).Border(1, line).
 		Tooltip(label + "：" + connectionText(up)).Children(func() {
 		statusLed(c, color, 6)
 		ui.Text(c, label).FontSize(11).TextColor(muted).SingleLine()
@@ -274,7 +418,7 @@ func connectionPill(c *ui.Context, label string, up bool) {
 func (a *App) modeCard(c *ui.Context) {
 	mode, color := a.modeStatus()
 	ui.Column(c).FillWidth().Shrink(0).Padding(12, 14).Gap(6).Radius(12).
-		Background(ui.RGBA(14, 27, 35, 0.72)).Border(1, ui.RGBA(120, 190, 214, 0.16)).
+		Background(panel).Border(1, line).
 		Cursor(ui.CursorPointer).Tooltip("前往双线路设置").OnClick(func() { a.switchPage(pageDualNetwork) }).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			p.FillRadialGradient(ui.Rect{X: r.X - 40, Y: r.Y - 60, W: 200, H: 200}, ui.RadialGradient{
@@ -294,9 +438,9 @@ func (a *App) modeCard(c *ui.Context) {
 // drawAmbient 绘制工作区背景：深色渐变、青绿与蓝色光晕和细网格。
 func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
 	base := ui.LinearGradient{Angle: 165, Stops: []ui.GradientStop{
-		{Color: ui.Hex("#0b151d"), At: 0},
-		{Color: ui.Hex("#080f15"), At: 0.55},
-		{Color: ui.Hex("#060a0f"), At: 1},
+		{Color: ambientTop, At: 0},
+		{Color: ambientMid, At: 0.55},
+		{Color: ambientBottom, At: 1},
 	}}
 	if vibrant {
 		top := alpha * 0.95
@@ -307,17 +451,17 @@ func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
 		}
 	} else {
 		base.Stops = []ui.GradientStop{
-			{Color: ui.RGBA(11, 21, 29, alpha), At: 0},
-			{Color: ui.RGBA(8, 15, 21, min32(alpha+0.1, 1)), At: 0.55},
-			{Color: ui.RGBA(6, 10, 15, 1), At: 1},
+			{Color: ambientTop.Alpha(alpha), At: 0},
+			{Color: ambientMid.Alpha(min32(alpha+0.1, 1)), At: 0.55},
+			{Color: ambientBottom, At: 1},
 		}
 	}
 	p.FillGradient(r, base, 0)
 
 	p.FillRadialGradient(ui.Rect{X: r.X + r.W*0.42, Y: r.Y - r.H*0.38, W: r.W * 0.95, H: r.H * 0.95},
-		ui.RadialGradient{Stops: []ui.GradientStop{{Color: ui.RGBA(63, 232, 180, 0.085), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
+		ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.085), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
 	p.FillRadialGradient(ui.Rect{X: r.X - r.W*0.28, Y: r.Y + r.H*0.52, W: r.W * 0.8, H: r.H * 0.8},
-		ui.RadialGradient{Stops: []ui.GradientStop{{Color: ui.RGBA(76, 176, 255, 0.07), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
+		ui.RadialGradient{Stops: []ui.GradientStop{{Color: blue.Alpha(0.07), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
 
 	for x := r.X + 24; x < r.X+r.W; x += 48 {
 		p.Line(x, r.Y, x, r.Y+r.H, 1, gridTint)
