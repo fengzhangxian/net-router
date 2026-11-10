@@ -594,7 +594,7 @@ func (a *App) settings(c *ui.Context) {
 			card(c, "网络参数", "域名规则优先使用目标网卡 DNS，失败时使用下方回退 DNS。回退 DNS 默认跟随当前承载流量的线路，更换网络无需手工修改。", func() {
 				ui.Checkbox(c, &a.protectProxyEgress, "保护有线代理出口：关闭该网卡 IPv4 转发")
 				ui.Text(c, "避免内核出站再次进入 TUN；关闭选项并保存会恢复原状态，不修改 VPN 或组网网卡。").FontSize(11).TextColor(muted)
-				ui.Checkbox(c, &a.blockIPv6Egress, "IPv6 出口保护：分流时阻止物理网卡自动获得 IPv6 默认路由")
+				ui.Checkbox(c, &a.blockIPv6Egress, "IPv6 出口保护：分流时关闭物理网卡的 IPv6 路由发现")
 				ui.Text(c, "避免支持 IPv6 的程序绕过代理直连无线线路；关闭选项并保存会恢复原默认路由和网卡设置。").FontSize(11).TextColor(muted)
 				ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
 				if a.companyDNSManual {

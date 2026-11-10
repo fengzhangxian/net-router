@@ -403,17 +403,17 @@ func plannedGuards(dataRoot string, scheme DesktopScheme, snapshot network.Snaps
 		// 保护会阻止路由器通告重新安装默认路由；即使当前没有默认路由，
 		// 也是一次可见的网卡设置变更，预览必须列出。
 		defaults := ipv6DefaultRoutes(snapshot.IPv6Routes, []string{scheme.WiredID, scheme.WifiID})
-		detail := "阻止路由器通告安装"
+		detail := "关闭网卡 IPv6 路由发现"
 		if len(defaults) > 0 {
 			detail += fmt.Sprintf("，移除 %d 条现有默认路由", len(defaults))
 		}
-		actions = append(actions, PlannedGuardAction{Name: "IPv6 出口保护", Enabled: true, Action: "禁止自动安装 IPv6 默认路由", Detail: detail})
+		actions = append(actions, PlannedGuardAction{Name: "IPv6 出口保护", Enabled: true, Action: "关闭 IPv6 路由发现", Detail: detail})
 	} else if ipv6Exists {
 		detail := "网卡设置"
 		if len(ipv6State.Routes) > 0 {
 			detail = fmt.Sprintf("%d 条默认路由", len(ipv6State.Routes))
 		}
-		actions = append(actions, PlannedGuardAction{Name: "IPv6 出口保护", Enabled: false, Action: "恢复 IPv6 默认路由设置", Detail: detail})
+		actions = append(actions, PlannedGuardAction{Name: "IPv6 出口保护", Enabled: false, Action: "恢复 IPv6 路由发现与默认路由", Detail: detail})
 	}
 	return actions
 }

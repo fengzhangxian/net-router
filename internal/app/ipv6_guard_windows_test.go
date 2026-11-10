@@ -9,13 +9,15 @@ import (
 	"net-router/internal/network"
 )
 
-// fakeIPv6Routes 模拟路由表和网卡 IgnoreDefaultRoutes 标志。flags 中没有的
-// 网卡视为不存在；setErr 中的网卡写入标志失败。
+// fakeIPv6Routes 模拟路由表和网卡 IPv6 设置。maps 中没有的网卡视为不存在；
+// setErr/rdSetErr 中的网卡写入失败；advertise 模拟路由器通告。
 type fakeIPv6Routes struct {
-	routes []network.Route
-	flags  map[string]bool
-	setErr map[string]error
-	sets   int
+	routes  []network.Route
+	flags   map[string]bool
+	rd      map[string]int
+	setErr  map[string]error
+	rdSetEr map[string]error
+	sets    int
 }
 
 func (f *fakeIPv6Routes) readFlag(id string) (bool, error) {
@@ -38,9 +40,35 @@ func (f *fakeIPv6Routes) setFlag(id string, value bool) error {
 	return nil
 }
 
-// advertise 模拟路由器通告：标志为 false 的网卡重新安装默认路由。
+func (f *fakeIPv6Routes) readRD(id string) (int, error) {
+	value, ok := f.rd[id]
+	if !ok {
+		return 0, network.ErrIPv6InterfaceNotFound
+	}
+	return value, nil
+}
+
+func (f *fakeIPv6Routes) setRD(id string, value int) error {
+	if err := f.rdSetEr[id]; err != nil {
+		return err
+	}
+	if _, ok := f.rd[id]; !ok {
+		return network.ErrIPv6InterfaceNotFound
+	}
+	f.rd[id] = value
+	return nil
+}
+
+// advertise 模拟路由器通告：路由发现关闭的网卡不处理通告。这里故意不看
+// IgnoreDefaultRoutes，复现实测中该开关开启后系统仍安装默认路由的情况。
 func (f *fakeIPv6Routes) advertise(route network.Route) bool {
-	if ignore, ok := f.flags[route.InterfaceID]; !ok || ignore || f.has(route.InterfaceID, route.Prefix, route.NextHop) {
+	if _, ok := f.flags[route.InterfaceID]; !ok {
+		return false
+	}
+	if f.rd[route.InterfaceID] == network.IPv6RouterDiscoveryDisabled {
+		return false
+	}
+	if f.has(route.InterfaceID, route.Prefix, route.NextHop) {
 		return false
 	}
 	f.routes = append(f.routes, route)
@@ -69,7 +97,8 @@ func (f *fakeIPv6Routes) delete(route network.Route) error {
 
 func (f *fakeIPv6Routes) ops() ipv6EgressGuardOps {
 	return ipv6EgressGuardOps{List: f.list, Add: f.add, Delete: f.delete,
-		ReadIgnoreDefaultRoutes: f.readFlag, SetIgnoreDefaultRoutes: f.setFlag}
+		ReadIgnoreDefaultRoutes: f.readFlag, SetIgnoreDefaultRoutes: f.setFlag,
+		ReadRouterDiscovery: f.readRD, SetRouterDiscovery: f.setRD}
 }
 
 func (f *fakeIPv6Routes) has(interfaceID, prefix, nextHop string) bool {
@@ -89,7 +118,7 @@ func ipv6GuardFixture() *fakeIPv6Routes {
 		{InterfaceID: "vpn", Prefix: "::/0", NextHop: "fe80::3", Metric: 50},
 		{InterfaceID: "wifi", Prefix: "2001:db8::/64", NextHop: "::", Metric: 256},
 		{InterfaceID: "wired", Prefix: "0.0.0.0/0", NextHop: "192.168.30.1", Metric: 0},
-	}, flags: map[string]bool{"wired": false, "wifi": false, "vpn": false}, setErr: map[string]error{}}
+	}, flags: map[string]bool{"wired": false, "wifi": false, "vpn": false}, rd: map[string]int{"wired": network.IPv6RouterDiscoveryEnabled, "wifi": network.IPv6RouterDiscoveryEnabled, "vpn": network.IPv6RouterDiscoveryEnabled}, setErr: map[string]error{}, rdSetEr: map[string]error{}}
 }
 
 func readIPv6GuardState(t *testing.T, root string) (ipv6EgressGuardState, bool) {
@@ -296,7 +325,7 @@ func TestIPv6EgressGuardBlocksRouterAdvertisementReinstall(t *testing.T) {
 
 func TestIPv6EgressGuardEnablesWithoutInitialDefaultRoute(t *testing.T) {
 	root := t.TempDir()
-	fake := &fakeIPv6Routes{flags: map[string]bool{"wired": false, "wifi": false}, setErr: map[string]error{}}
+	fake := &fakeIPv6Routes{flags: map[string]bool{"wired": false, "wifi": false}, rd: map[string]int{"wired": network.IPv6RouterDiscoveryEnabled, "wifi": network.IPv6RouterDiscoveryEnabled}, setErr: map[string]error{}, rdSetEr: map[string]error{}}
 	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +512,7 @@ func TestIPv6EgressGuardUpgradesLegacyRecord(t *testing.T) {
 	if err := os.WriteFile(path, legacy, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeIPv6Routes{flags: map[string]bool{"wired": false, "wifi": false}, setErr: map[string]error{}}
+	fake := &fakeIPv6Routes{flags: map[string]bool{"wired": false, "wifi": false}, rd: map[string]int{"wired": network.IPv6RouterDiscoveryEnabled, "wifi": network.IPv6RouterDiscoveryEnabled}, setErr: map[string]error{}, rdSetEr: map[string]error{}}
 	// 旧版保护期间 RA 重新安装的默认路由不能补录为原始路由。
 	fake.routes = []network.Route{{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::9", Metric: 256}}
 	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
@@ -501,6 +530,66 @@ func TestIPv6EgressGuardUpgradesLegacyRecord(t *testing.T) {
 	}
 	if fake.flags["wifi"] || !fake.has("wifi", "::/0", "fe80::2") {
 		t.Fatal("升级记录关闭后未恢复")
+	}
+}
+
+// 复现实测：IgnoreDefaultRoutes 开启后系统仍会按路由器通告安装默认路由，
+// 必须关闭路由发现才能真正阻断；关闭保护后恢复原设置。
+func TestIPv6EgressGuardDisablesRouterDiscoveryAndRestoresIt(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	fake.rd["wired"] = network.IPv6RouterDiscoveryDHCP
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.rd["wired"] != network.IPv6RouterDiscoveryDisabled || fake.rd["wifi"] != network.IPv6RouterDiscoveryDisabled {
+		t.Fatalf("路由发现未关闭：%v", fake.rd)
+	}
+	if fake.rd["vpn"] != network.IPv6RouterDiscoveryEnabled {
+		t.Fatal("未选择的网卡路由发现被修改")
+	}
+	// 即使 IgnoreDefaultRoutes 被系统重置，通告也无法再安装默认路由。
+	fake.flags["wifi"] = false
+	if fake.advertise(network.Route{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::9"}) {
+		t.Fatal("关闭路由发现后仍接受了路由器通告")
+	}
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.rd["wired"] != network.IPv6RouterDiscoveryDHCP || fake.rd["wifi"] != network.IPv6RouterDiscoveryEnabled {
+		t.Fatalf("路由发现原值未恢复：%v", fake.rd)
+	}
+}
+
+func TestIPv6EgressGuardUpgradesVersion2RouterDiscovery(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ipv6EgressGuardFileName)
+	legacy := []byte(`{"Version":2,"AdapterIDs":["wifi","wired"],"Routes":[{"InterfaceID":"wifi","Prefix":"::/0","NextHop":"fe80::2","Metric":256}],"Flags":[{"InterfaceID":"wifi","Original":false},{"InterfaceID":"wired","Original":true}]}`)
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeIPv6Routes{flags: map[string]bool{"wired": true, "wifi": true}, rd: map[string]int{"wired": network.IPv6RouterDiscoveryDHCP, "wifi": network.IPv6RouterDiscoveryEnabled}, setErr: map[string]error{}, rdSetEr: map[string]error{}}
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := readIPv6GuardState(t, root)
+	for _, id := range []string{"wired", "wifi"} {
+		flag, ok := findIPv6GuardFlag(state.Flags, id)
+		if !ok || flag.RouterDiscovery == nil {
+			t.Fatalf("%s 的路由发现原值未补录：%+v", id, state.Flags)
+		}
+	}
+	if flag, _ := findIPv6GuardFlag(state.Flags, "wifi"); flag.Original {
+		t.Fatal("版本 2 的 IgnoreDefaultRoutes 原值被覆盖")
+	}
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.rd["wired"] != network.IPv6RouterDiscoveryDHCP || fake.rd["wifi"] != network.IPv6RouterDiscoveryEnabled {
+		t.Fatalf("升级记录关闭后未恢复路由发现：%v", fake.rd)
+	}
+	if !fake.flags["wired"] || fake.flags["wifi"] {
+		t.Fatalf("升级记录关闭后未恢复 IgnoreDefaultRoutes：%v", fake.flags)
 	}
 }
 

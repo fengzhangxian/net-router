@@ -151,6 +151,38 @@ func ipv6InterfaceRow(id string) (*winipcfg.MibIPInterfaceRow, error) {
 	return row, err
 }
 
+// IPv6 路由发现行为（RFC 2461 / NL_ROUTER_DISCOVERY_BEHAVIOR）。
+const (
+	IPv6RouterDiscoveryDisabled = 0
+	IPv6RouterDiscoveryEnabled  = 1
+	IPv6RouterDiscoveryDHCP     = 2
+)
+
+// IPv6RouterDiscovery 读取网卡的 IPv6 路由发现设置。
+func (WindowsNetwork) IPv6RouterDiscovery(id string) (int, error) {
+	row, err := ipv6InterfaceRow(id)
+	if err != nil {
+		return 0, err
+	}
+	return int(row.RouterDiscoveryBehavior), nil
+}
+
+// SetIPv6RouterDiscovery 设置网卡的 IPv6 路由发现行为。设为 Disabled 后网卡
+// 不再处理路由器通告，系统也不会再安装收到的 IPv6 默认路由。这是 IgnoreDefaultRoutes
+// 之上的必要措施：实测该开关在某些 Windows/驱动组合下仍会被通告覆盖。
+func (WindowsNetwork) SetIPv6RouterDiscovery(id string, behavior int) error {
+	row, err := ipv6InterfaceRow(id)
+	if err != nil {
+		return err
+	}
+	desired := winipcfg.RouterDiscoveryBehavior(behavior)
+	if row.RouterDiscoveryBehavior == desired {
+		return nil
+	}
+	row.RouterDiscoveryBehavior = desired
+	return row.Set()
+}
+
 // IPv6IgnoreDefaultRoutes 读取网卡 IPv6 接口的 DisableDefaultRoutes，
 // 即 Get-NetIPInterface 显示的 IgnoreDefaultRoutes。
 func (WindowsNetwork) IPv6IgnoreDefaultRoutes(id string) (bool, error) {

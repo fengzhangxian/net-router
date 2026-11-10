@@ -85,7 +85,7 @@ func TestBuildApplyPlanWifiTemporaryModePreviewsWifiOnly(t *testing.T) {
 	}
 	ipv6Guarded := false
 	for _, guard := range plan.Guards {
-		if guard.Name == "IPv6 出口保护" && guard.Enabled && guard.Action == "禁止自动安装 IPv6 默认路由" {
+		if guard.Name == "IPv6 出口保护" && guard.Enabled && guard.Action == "关闭 IPv6 路由发现" {
 			ipv6Guarded = true
 		}
 	}
