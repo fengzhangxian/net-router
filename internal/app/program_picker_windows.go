@@ -83,6 +83,7 @@ func (a *App) selectProgramFile() {
 func (a *App) setProgramSelection(program WindowProgram) {
 	a.programProcess, a.programPath = program.Process, program.Path
 	a.programSHA256, a.programPublisher = "", ""
+	a.ruleFormNotice = ""
 	if program.Path == "" {
 		a.status = fmt.Sprintf("已选择 %s：按程序名称匹配所有同名进程", program.Process)
 	} else {

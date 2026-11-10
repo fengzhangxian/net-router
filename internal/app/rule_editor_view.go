@@ -144,6 +144,12 @@ func (a *App) toggleRuleForm(c *ui.Context) {
 	a.ruleFormTouched = true
 }
 
+// 短窗口展开编辑表单时，列表让位给表单；收起表单后恢复列表。
+func (a *App) ruleEditorTakesPriority(c *ui.Context) bool {
+	_, height := c.Size()
+	return height < 700 && a.ruleFormVisible(c)
+}
+
 // ruleFormSection 让列表页保持固定高度：高窗口默认展开编辑表单，
 // 小窗口默认收起，把空间留给可内部滚动的规则表格。
 func (a *App) ruleFormSection(c *ui.Context, title, subtitle string, body func()) {
@@ -182,6 +188,7 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 			a.ruleActionResult(0, a.DiscardRuleDraft())
 			a.ruleEditingID = ""
 			a.ruleEditingLabel = ""
+			a.ruleFormNotice = ""
 			a.rulePreviewOpen = false
 		})
 		if state.Draft.PendingCount == 0 {
@@ -198,6 +205,9 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 	})
 	if a.ruleFormError != "" {
 		ui.Text(c, a.ruleFormError).TextColor(danger).Selectable()
+	}
+	if a.ruleFormNotice != "" {
+		ui.Text(c, a.ruleFormNotice).FontSize(11).TextColor(warning)
 	}
 	if !a.rulePreviewOpen {
 		return
@@ -238,6 +248,7 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 func (a *App) editRuleForm(kind RuleKind, id string) {
 	a.ruleEditingKind, a.ruleEditingID = kind, id
 	a.ruleFormError = ""
+	a.ruleFormNotice = ""
 	a.ruleFormTouched, a.ruleFormOpen = true, true
 	switch kind {
 	case RuleKindDomain:
@@ -253,6 +264,9 @@ func (a *App) editRuleForm(kind RuleKind, id string) {
 			if r.ID == id {
 				a.programProcess, a.programPath, a.programMode, a.programProxyGroup = r.Process, r.Path, r.Mode, r.ProxyGroup
 				a.programSHA256, a.programPublisher = r.SHA256, r.Publisher
+				if r.SHA256 != "" || r.Publisher != "" {
+					a.ruleFormNotice = "该规则包含旧版哈希或签名校验；保存修改后会移除这两项条件。"
+				}
 				a.ruleEditingLabel = r.Process
 				return
 			}
@@ -273,6 +287,7 @@ func (a *App) editRuleForm(kind RuleKind, id string) {
 
 func (a *App) saveRuleForm(kind RuleKind) {
 	a.ruleFormError = ""
+	a.ruleFormNotice = ""
 	if a.ruleEditingID == "" || a.ruleEditingKind != kind {
 		switch kind {
 		case RuleKindDomain:
@@ -286,6 +301,7 @@ func (a *App) saveRuleForm(kind RuleKind) {
 				a.ruleFormError = "请先填写程序名称，或从运行中的程序选择"
 				return
 			}
+			a.programSHA256, a.programPublisher = "", ""
 			a.addProgramRule()
 		case RuleKindAccess:
 			if strings.TrimSpace(a.ruleMatch) == "" {
@@ -314,7 +330,8 @@ func (a *App) saveRuleForm(kind RuleKind) {
 	case RuleKindProgram:
 		for _, r := range a.programs {
 			if r.ID == id {
-				r.Process, r.Path, r.SHA256, r.Publisher = a.programProcess, a.programPath, a.programSHA256, a.programPublisher
+				r.Process, r.Path = a.programProcess, a.programPath
+				r.SHA256, r.Publisher = "", ""
 				r.Mode, r.ProxyGroup = a.programMode, a.programProxyGroup
 				err = a.UpdateProgramRuleDraft(id, r)
 				break
@@ -341,6 +358,7 @@ func (a *App) saveRuleForm(kind RuleKind) {
 	}
 	a.ruleEditingID = ""
 	a.ruleEditingLabel = ""
+	a.ruleFormNotice = ""
 	a.status = "编辑已保存为草稿，预览后统一应用"
 }
 
@@ -352,7 +370,12 @@ func (a *App) ruleSaveButtons(c *ui.Context, kind RuleKind) {
 	}
 	primaryButton(c, title).MinWidth(120).Disabled(a.busy).OnClick(func() { a.saveRuleForm(kind) })
 	if editing {
-		ui.Button(c, "取消编辑").OnClick(func() { a.ruleEditingID = ""; a.ruleEditingLabel = ""; a.ruleFormError = "" })
+		ui.Button(c, "取消编辑").OnClick(func() {
+			a.ruleEditingID = ""
+			a.ruleEditingLabel = ""
+			a.ruleFormError = ""
+			a.ruleFormNotice = ""
+		})
 	}
 }
 
@@ -376,15 +399,10 @@ func (a *App) programsPage(c *ui.Context) {
 				if a.programMode == "proxy" {
 					formSelect(c, &a.programProxyGroup, "代理组", a.proxyGroups, 190)
 				}
-				a.ruleSaveButtons(c, RuleKindProgram)
 			})
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 				formInput(c, &a.programPath, "完整路径（可选）", `C:\Program Files\App\app.exe`, 0)
 				ui.Button(c, "浏览程序…").Disabled(a.busy).OnClick(a.selectProgramFile)
-			})
-			ui.Row(c).FillWidth().Gap(8).Children(func() {
-				formInput(c, &a.programSHA256, "SHA-256（可选）", "留空不校验哈希", 0)
-				formInput(c, &a.programPublisher, "签名发布者（可选）", "证书 CN 或组织全名", 0)
 			})
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 				formSelect(c, &a.windowChoice, "运行中的程序", a.windowChoices, 0)
@@ -398,7 +416,15 @@ func (a *App) programsPage(c *ui.Context) {
 			case len(a.windowChoices) == 0:
 				ui.Text(c, "未读取到程序，点击“刷新程序”重试；也可以直接填写程序名或浏览可执行文件。").FontSize(11).TextColor(warning)
 			}
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Grow(1)
+				a.ruleSaveButtons(c, RuleKindProgram)
+			})
 		})
+		if a.ruleEditorTakesPriority(c) {
+			a.ruleDraftBar(c)
+			return
+		}
 		ui.TextInput(c, &a.programFilter).Placeholder("筛选程序、路径、线路或代理组…").FillWidth()
 		rules := a.filteredPrograms()
 		ids := make([]string, len(rules))
@@ -407,6 +433,10 @@ func (a *App) programsPage(c *ui.Context) {
 		}
 		a.ruleBatchBar(c, RuleKindProgram, ids)
 		a.ruleDraftBar(c)
+		if len(rules) == 0 && a.ruleFormVisible(c) {
+			ui.Text(c, "还没有程序规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
+			return
+		}
 		compact := compactChrome(c)
 		var columns []ui.TableColumn
 		if compact {
@@ -452,9 +482,16 @@ func (a *App) domainRulesPage(c *ui.Context) {
 				if a.domainMode == "proxy" {
 					formSelect(c, &a.domainProxyGroup, "代理组", a.proxyGroups, 180)
 				}
+			})
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Grow(1)
 				a.ruleSaveButtons(c, RuleKindDomain)
 			})
 		})
+		if a.ruleEditorTakesPriority(c) {
+			a.ruleDraftBar(c)
+			return
+		}
 		ui.TextInput(c, &a.domainFilter).Placeholder("筛选域名、IP、线路或代理组…").FillWidth()
 		rules := a.filteredDomainRules()
 		ids := make([]string, len(rules))
@@ -463,6 +500,10 @@ func (a *App) domainRulesPage(c *ui.Context) {
 		}
 		a.ruleBatchBar(c, RuleKindDomain, ids)
 		a.ruleDraftBar(c)
+		if len(rules) == 0 && a.ruleFormVisible(c) {
+			ui.Text(c, "还没有域名规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
+			return
+		}
 		compact := compactChrome(c)
 		var columns []ui.TableColumn
 		if compact {
@@ -506,10 +547,17 @@ func (a *App) rulesPage(c *ui.Context) {
 				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", 240)
 				formSelect(c, &a.ruleTarget, "出口网卡", a.routeTargetNames(), 180)
 				formInput(c, &a.ruleDNS, "解析 DNS（可选）", "留空自动选择", 160)
+			})
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Grow(1)
 				a.ruleSaveButtons(c, RuleKindAccess)
 			})
 			ui.Checkbox(c, &a.ruleAutoNetwork, "添加单个 IPv4 时自动补全网络位")
 		})
+		if a.ruleEditorTakesPriority(c) {
+			a.ruleDraftBar(c)
+			return
+		}
 		ui.TextInput(c, &a.ruleFilter).Placeholder("筛选目标或出口网卡…").FillWidth()
 		rules := a.filteredRules()
 		ids := make([]string, len(rules))
@@ -518,6 +566,10 @@ func (a *App) rulesPage(c *ui.Context) {
 		}
 		a.ruleBatchBar(c, RuleKindAccess, ids)
 		a.ruleDraftBar(c)
+		if len(rules) == 0 && a.ruleFormVisible(c) {
+			ui.Text(c, "还没有访问规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
+			return
+		}
 		compact := compactChrome(c)
 		var columns []ui.TableColumn
 		if compact {

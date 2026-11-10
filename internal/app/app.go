@@ -103,6 +103,7 @@ type App struct {
 	ruleFormOpen                bool
 	ruleFormTouched             bool
 	ruleFormError               string
+	ruleFormNotice              string
 	windowPrograms              []WindowProgram
 	windowChoices               []string
 	windowChoice                string
