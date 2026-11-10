@@ -378,7 +378,7 @@ func pageSubtitle(page int) string {
 	case pageDualNetwork:
 		return "选择主有线和备用无线，管理订阅源并应用方案。"
 	case pagePrograms:
-		return "按进程决定直连或走代理，支持完整路径与签名校验。"
+		return "按进程决定直连或走代理，可填写完整路径精确匹配。"
 	case pageDomainRouting:
 		return "域名、IP 与网段按规则进入直连或指定代理组。"
 	case pageRules:

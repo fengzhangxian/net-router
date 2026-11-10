@@ -114,7 +114,10 @@ func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 		})
 	}
 	if kind == RuleKindAccess {
-		ui.Button(c, "将上方出口网卡用于所选草稿").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetAccessTarget(ids, a.ruleTarget)) })
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "批量修改所选规则的出口网卡：").FontSize(11).TextColor(muted)
+			ui.Button(c, "使用上方网卡").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetAccessTarget(ids, a.ruleTarget)) })
+		})
 	}
 }
 
@@ -129,6 +132,12 @@ func ruleChangeActionLabel(action string) string {
 	default:
 		return action
 	}
+}
+
+// 宽窗口把字段和操作压成两行，给下方列表留出更多高度。
+func wideRuleForm(c *ui.Context) bool {
+	width, _ := c.Size()
+	return width >= 1180
 }
 
 func (a *App) ruleFormVisible(c *ui.Context) bool {
@@ -391,38 +400,58 @@ func ruleCell(c *ui.Context, text string) { ui.Text(c, text).SingleLine().Toolti
 
 func (a *App) programsPage(c *ui.Context) {
 	a.ensureRunningPrograms()
+	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.ruleFormSection(c, "添加或编辑程序分流", "填写完整路径时仅匹配该路径；路径留空时匹配所有同名进程。", func() {
-			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				formInput(c, &a.programProcess, "程序名称", "例如 app.exe", 200)
-				formSelect(c, &a.programMode, "线路", []string{"direct", "proxy"}, 110)
-				if a.programMode == "proxy" {
-					formSelect(c, &a.programProxyGroup, "代理组", a.proxyGroups, 190)
-				}
-			})
-			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				formInput(c, &a.programPath, "完整路径（可选）", `C:\Program Files\App\app.exe`, 0)
-				ui.Button(c, "浏览程序…").Disabled(a.busy).OnClick(a.selectProgramFile)
-			})
-			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				formSelect(c, &a.windowChoice, "运行中的程序", a.windowChoices, 0)
-				ui.Button(c, "使用所选").Disabled(a.windowChoice == "").OnClick(a.useSelectedWindowProgram)
-				ui.Button(c, "刷新程序").Disabled(a.programsLoading).OnClick(a.refreshWindowPrograms)
-				ui.Button(c, "3 秒后捕获").Disabled(a.busy || a.capturingWindow).OnClick(a.captureForegroundProgram)
-			})
+			if wide {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+					formInput(c, &a.programProcess, "程序名称", "例如 app.exe", 170)
+					formSelect(c, &a.programMode, "线路", []string{"direct", "proxy"}, 100)
+					if a.programMode == "proxy" {
+						formSelect(c, &a.programProxyGroup, "代理组", a.proxyGroups, 170)
+					}
+					formSelect(c, &a.windowChoice, "运行中的程序", a.windowChoices, 0)
+					ui.Button(c, "使用所选").Disabled(a.windowChoice == "").OnClick(a.useSelectedWindowProgram)
+				})
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+					formInput(c, &a.programPath, "完整路径（可选）", `C:\Program Files\App\app.exe`, 0)
+					ui.Button(c, "浏览程序…").Disabled(a.busy).OnClick(a.selectProgramFile)
+					ui.Button(c, "刷新程序").Disabled(a.programsLoading).OnClick(a.refreshWindowPrograms)
+					ui.Button(c, "3 秒后捕获").Disabled(a.busy || a.capturingWindow).OnClick(a.captureForegroundProgram)
+					a.ruleSaveButtons(c, RuleKindProgram)
+				})
+			} else {
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
+					formInput(c, &a.programProcess, "程序名称", "例如 app.exe", 200)
+					formSelect(c, &a.programMode, "线路", []string{"direct", "proxy"}, 110)
+					if a.programMode == "proxy" {
+						formSelect(c, &a.programProxyGroup, "代理组", a.proxyGroups, 190)
+					}
+				})
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
+					formInput(c, &a.programPath, "完整路径（可选）", `C:\Program Files\App\app.exe`, 0)
+					ui.Button(c, "浏览程序…").Disabled(a.busy).OnClick(a.selectProgramFile)
+				})
+				ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
+					formSelect(c, &a.windowChoice, "运行中的程序", a.windowChoices, 0)
+					ui.Button(c, "使用所选").Disabled(a.windowChoice == "").OnClick(a.useSelectedWindowProgram)
+					ui.Button(c, "刷新程序").Disabled(a.programsLoading).OnClick(a.refreshWindowPrograms)
+					ui.Button(c, "3 秒后捕获").Disabled(a.busy || a.capturingWindow).OnClick(a.captureForegroundProgram)
+				})
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1)
+					a.ruleSaveButtons(c, RuleKindProgram)
+				})
+			}
 			switch {
 			case a.programsLoading:
 				ui.Text(c, "正在读取运行中的程序…").FontSize(11).TextColor(muted)
 			case len(a.windowChoices) == 0:
 				ui.Text(c, "未读取到程序，点击“刷新程序”重试；也可以直接填写程序名或浏览可执行文件。").FontSize(11).TextColor(warning)
 			}
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Grow(1)
-				a.ruleSaveButtons(c, RuleKindProgram)
-			})
 		})
 		if a.ruleEditorTakesPriority(c) {
-			a.ruleDraftBar(c)
+			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
 			return
 		}
 		ui.TextInput(c, &a.programFilter).Placeholder("筛选程序、路径、线路或代理组…").FillWidth()
@@ -474,6 +503,7 @@ func (a *App) programsPage(c *ui.Context) {
 }
 
 func (a *App) domainRulesPage(c *ui.Context) {
+	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.ruleFormSection(c, "添加或编辑域名分流", "域名包含其子域名；支持粘贴完整网址、单个 IPv4 或 CIDR。", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
@@ -482,14 +512,20 @@ func (a *App) domainRulesPage(c *ui.Context) {
 				if a.domainMode == "proxy" {
 					formSelect(c, &a.domainProxyGroup, "代理组", a.proxyGroups, 180)
 				}
+				if wide {
+					ui.Column(c).Grow(1)
+					a.ruleSaveButtons(c, RuleKindDomain)
+				}
 			})
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Grow(1)
-				a.ruleSaveButtons(c, RuleKindDomain)
-			})
+			if !wide {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1)
+					a.ruleSaveButtons(c, RuleKindDomain)
+				})
+			}
 		})
 		if a.ruleEditorTakesPriority(c) {
-			a.ruleDraftBar(c)
+			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
 			return
 		}
 		ui.TextInput(c, &a.domainFilter).Placeholder("筛选域名、IP、线路或代理组…").FillWidth()
@@ -541,21 +577,28 @@ func (a *App) domainRulesPage(c *ui.Context) {
 }
 
 func (a *App) rulesPage(c *ui.Context) {
+	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.ruleFormSection(c, "添加或编辑访问规则", "指定目标流量的出口网卡。预置网段可停用，不能删除。", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", 240)
 				formSelect(c, &a.ruleTarget, "出口网卡", a.routeTargetNames(), 180)
 				formInput(c, &a.ruleDNS, "解析 DNS（可选）", "留空自动选择", 160)
+				if wide {
+					ui.Column(c).Grow(1)
+					a.ruleSaveButtons(c, RuleKindAccess)
+				}
 			})
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Grow(1)
-				a.ruleSaveButtons(c, RuleKindAccess)
-			})
+			if !wide {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Grow(1)
+					a.ruleSaveButtons(c, RuleKindAccess)
+				})
+			}
 			ui.Checkbox(c, &a.ruleAutoNetwork, "添加单个 IPv4 时自动补全网络位")
 		})
 		if a.ruleEditorTakesPriority(c) {
-			a.ruleDraftBar(c)
+			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
 			return
 		}
 		ui.TextInput(c, &a.ruleFilter).Placeholder("筛选目标或出口网卡…").FillWidth()

@@ -456,7 +456,7 @@ func (a *App) addProgramRule() {
 	rule = normalized[0]
 	if rule.Path != "" {
 		a.busy = true
-		a.status = "正在校验程序文件与签名…"
+		a.status = "正在校验程序文件…"
 		go func() {
 			verifyErr := verifyProgramRule(rule)
 			a.win.Update(func() {
