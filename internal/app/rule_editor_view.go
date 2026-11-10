@@ -8,6 +8,14 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// sizeFormField 给字段主体设置宽度：固定宽度用显式值，避免百分比宽度按整行剩余空间解析而溢出到相邻控件。
+func sizeFormField(field ui.Element, width float32) ui.Element {
+	if width > 0 {
+		return field.Width(width)
+	}
+	return field.FillWidth()
+}
+
 // formInput 的标题始终可见，输入提示不会替代字段名称。
 func formInput(c *ui.Context, value *string, label, example string, width float32) ui.Element {
 	var input ui.Element
@@ -19,7 +27,7 @@ func formInput(c *ui.Context, value *string, label, example string, width float3
 	}
 	box.Children(func() {
 		ui.Text(c, label).FontSize(11).TextColor(muted)
-		input = ui.TextInput(c, value).Label(label).Placeholder(example).FillWidth()
+		input = sizeFormField(ui.TextInput(c, value).Label(label).Placeholder(example), width)
 	})
 	return input
 }
@@ -33,7 +41,7 @@ func formSelect(c *ui.Context, value *string, label string, options []string, wi
 	}
 	box.Children(func() {
 		ui.Text(c, label).FontSize(11).TextColor(muted)
-		ui.Select(c, value, options).Label(label).FillWidth()
+		sizeFormField(ui.Select(c, value, options).Label(label), width)
 	})
 }
 
@@ -527,16 +535,13 @@ func (a *App) domainRulesPage(c *ui.Context) {
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.ruleFormSection(c, "添加或编辑域名分流", "域名包含其子域名；支持粘贴完整网址、单个 IPv4 或 CIDR。", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				targetWidth := float32(280)
-				if wide {
-					targetWidth = 0
-				}
-				formInput(c, &a.domainTarget, "域名、网址或 IP", "api.example.com 或粘贴完整网址", targetWidth)
+				formInput(c, &a.domainTarget, "域名、网址或 IP", "api.example.com 或粘贴完整网址", 280)
 				formSelect(c, &a.domainMode, "线路", []string{"direct", "proxy"}, 110)
 				if a.domainMode == "proxy" {
 					formSelect(c, &a.domainProxyGroup, "代理组", a.proxyGroups, 180)
 				}
 				if wide {
+					ui.Column(c).Grow(1)
 					a.ruleSaveButtons(c, RuleKindDomain)
 				}
 			})
@@ -603,14 +608,11 @@ func (a *App) rulesPage(c *ui.Context) {
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.ruleFormSection(c, "添加或编辑访问规则", "指定目标流量的出口网卡。预置网段可停用，不能删除。", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				targetWidth := float32(240)
-				if wide {
-					targetWidth = 0
-				}
-				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", targetWidth)
+				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", 240)
 				formSelect(c, &a.ruleTarget, "出口网卡", a.routeTargetNames(), 180)
 				formInput(c, &a.ruleDNS, "解析 DNS（可选）", "留空自动选择", 160)
 				if wide {
+					ui.Column(c).Grow(1)
 					a.ruleSaveButtons(c, RuleKindAccess)
 				}
 			})
