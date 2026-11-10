@@ -6,6 +6,11 @@ import (
 
 func (a *App) applyStatusBar(c *ui.Context) {
 	state := a.ApplyStatusSnapshot()
+	// 列表页已有“待应用”操作栏，避免重复提示占用表格高度；
+	// 仅在应用进行中或失败需要重试时显示全局状态。
+	if fixedListPage(a.page) && !state.Running && state.Error == "" {
+		return
+	}
 	if state.Label == "" && a.RulePendingChanges() == 0 {
 		return
 	}

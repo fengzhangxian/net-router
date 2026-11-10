@@ -90,7 +90,7 @@ func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 		ui.Text(c, fmt.Sprintf("选中 %d 项（含筛选外）", len(ids))).FontSize(11).TextColor(muted)
 		ui.Button(c, "启用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, true)) })
 		ui.Button(c, "停用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, false)) })
-		ui.Button(c, "删除").Disabled(a.busy || len(ids) == 0).OnClick(func() {
+		ui.Button(c, "删除").TextColor(danger).Disabled(a.busy || len(ids) == 0).OnClick(func() {
 			n, err := a.BatchDeleteRules(kind, ids)
 			a.ruleActionResult(n, err)
 			if err == nil {
@@ -181,7 +181,10 @@ func (a *App) ruleFormSection(c *ui.Context, title, subtitle string, body func()
 func (a *App) ruleDraftBar(c *ui.Context) {
 	state := a.RuleEditorSnapshot()
 	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-		text := fmt.Sprintf("待应用 %d 项", state.Draft.PendingCount)
+		text := fmt.Sprintf("待应用 %d 项（全部规则与订阅）", state.Draft.PendingCount)
+		if state.Draft.PendingCount == 0 {
+			text = "没有待应用的规则变更"
+		}
 		if state.Status.Applying {
 			text = "正在应用配置…"
 		} else if state.Status.LastError != "" {

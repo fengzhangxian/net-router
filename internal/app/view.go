@@ -89,6 +89,9 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 				ui.Text(c, pageTitles[a.page]).FontSize(23).Bold()
 				ui.Text(c, pageSubtitle(a.page)).FontSize(12).TextColor(muted).SingleLine()
 			})
+			if a.page == pageSettings {
+				primaryButton(c, "保存应用设置").Disabled(a.busy).OnClick(a.saveAppSettings)
+			}
 		})
 		a.applyStatusBar(c)
 		if fixedListPage(a.page) {
@@ -302,7 +305,7 @@ func (a *App) dualNetwork(c *ui.Context) {
 						ui.Button(c, "编辑").Disabled(a.busy).OnClick(func() { a.editSubscriptionSource(index) })
 						ui.Button(c, "上移").Disabled(a.busy || index == 0).OnClick(func() { a.moveSubscriptionSource(index, -1) })
 						ui.Button(c, "下移").Disabled(a.busy || index == len(a.subscriptions)-1).OnClick(func() { a.moveSubscriptionSource(index, 1) })
-						ui.Button(c, "删除").Disabled(a.busy).OnClick(func() { a.removeSubscriptionSource(index) })
+						ui.Button(c, "删除").TextColor(danger).Disabled(a.busy).OnClick(func() { a.removeSubscriptionSource(index) })
 					})
 					ui.Text(c, detail).FontSize(10).TextColor(muted).SingleLine().Tooltip(detail).Selectable()
 				}
