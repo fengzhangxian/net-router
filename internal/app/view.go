@@ -188,9 +188,9 @@ func (a *App) statusBar(c *ui.Context) {
 	})
 }
 
-// card 是页面中的玻璃面板：半透明底、渐变描边与柔和投影。
-func card(c *ui.Context, title, subtitle string, body func()) ui.Element {
-	panelCard := ui.Column(c).FillWidth().Padding(18).Gap(12).Radius(14).
+// cardPanel 是玻璃面板的外观，供普通卡片和紧凑表单卡片共用。
+func cardPanel(c *ui.Context, padding, gap float32) ui.Element {
+	panelCard := ui.Column(c).FillWidth().Padding(padding).Gap(gap).Radius(14).
 		Background(panel).Border(1, line).
 		Shadow(0, 18, 44, -16, ui.RGBA(0, 0, 0, 0.55))
 	panelCard.BorderLinearGradient(ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
@@ -198,6 +198,12 @@ func card(c *ui.Context, title, subtitle string, body func()) ui.Element {
 		{Color: line, At: 0.5},
 		{Color: blue.Alpha(0.18), At: 1},
 	}})
+	return panelCard
+}
+
+// card 是页面中的玻璃面板：半透明底、渐变描边与柔和投影。
+func card(c *ui.Context, title, subtitle string, body func()) ui.Element {
+	panelCard := cardPanel(c, 18, 12)
 	panelCard.Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Width(3).Height(14).Radius(2).Background(teal)

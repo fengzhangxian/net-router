@@ -74,7 +74,7 @@ func (a *App) ruleActionResult(n int, err error) {
 
 func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 	ids := a.selectedRuleIDs(kind)
-	ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 		ui.Button(c, "全选筛选结果").Disabled(a.busy || len(visible) == 0).OnClick(func() {
 			if a.ruleSelection == nil {
 				a.ruleSelection = map[RuleKind]map[string]bool{}
@@ -100,25 +100,38 @@ func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 		if kind != RuleKindSubscription {
 			ui.Button(c, "编辑").Disabled(a.busy || len(ids) != 1).OnClick(func() { a.editRuleForm(kind, ids[0]) })
 		}
-	})
-	if kind == RuleKindDomain || kind == RuleKindProgram {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "批量线路取上方表单所选线路及代理组").FontSize(11).TextColor(muted)
-			ui.Button(c, "应用线路到所选草稿").Disabled(a.busy || len(ids) == 0).OnClick(func() {
+		if kind == RuleKindDomain || kind == RuleKindProgram {
+			ui.Button(c, "应用线路到所选草稿").Tooltip("使用编辑表单所选的线路及代理组").Disabled(a.busy || len(ids) == 0).OnClick(func() {
 				mode, group := a.domainMode, a.domainProxyGroup
 				if kind == RuleKindProgram {
 					mode, group = a.programMode, a.programProxyGroup
 				}
 				a.ruleActionResult(a.BatchSetRuleMode(kind, ids, mode, group))
 			})
+		}
+		if kind == RuleKindAccess {
+			ui.Button(c, "使用上方网卡").Tooltip("将所选规则的出口网卡改为编辑表单所选网卡").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetAccessTarget(ids, a.ruleTarget)) })
+		}
+	})
+}
+
+// 宽窗口把筛选与批量操作并排，窄窗口让批量按钮自然换行。
+func (a *App) ruleListTools(c *ui.Context, kind RuleKind, filter *string, placeholder string, ids []string) {
+	if wideRuleTools(c) {
+		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.TextInput(c, filter).Placeholder(placeholder).Width(260)
+			ui.Column(c).Grow(1).MinWidth(0).Children(func() { a.ruleBatchBar(c, kind, ids) })
 		})
+		return
 	}
-	if kind == RuleKindAccess {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "批量修改所选规则的出口网卡：").FontSize(11).TextColor(muted)
-			ui.Button(c, "使用上方网卡").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetAccessTarget(ids, a.ruleTarget)) })
-		})
-	}
+	ui.TextInput(c, filter).Placeholder(placeholder).FillWidth()
+	a.ruleBatchBar(c, kind, ids)
+}
+
+// 并排需要容纳筛选框和整行批量按钮，窄窗口改为上下两行避免半截换行。
+func wideRuleTools(c *ui.Context) bool {
+	width, _ := c.Size()
+	return width >= 1320
 }
 
 func ruleChangeActionLabel(action string) string {
@@ -163,19 +176,24 @@ func (a *App) ruleEditorTakesPriority(c *ui.Context) bool {
 // 小窗口默认收起，把空间留给可内部滚动的规则表格。
 func (a *App) ruleFormSection(c *ui.Context, title, subtitle string, body func()) {
 	open := a.ruleFormVisible(c)
-	ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-		label := "添加或编辑规则"
+	cardPanel(c, 10, 8).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			label := "添加或编辑规则"
+			if open {
+				label = "收起编辑表单"
+			}
+			ui.Text(c, title).Bold().FontSize(14).SingleLine()
+			detail := subtitle
+			if a.ruleEditingID != "" {
+				detail = "正在编辑：" + a.ruleEditingLabel
+			}
+			ui.Text(c, detail).Grow(1).MinWidth(0).FontSize(11).TextColor(muted).SingleLine().Tooltip(detail)
+			ui.Button(c, label).OnClick(func() { a.toggleRuleForm(c) })
+		})
 		if open {
-			label = "收起编辑表单"
-		}
-		ui.Button(c, label).OnClick(func() { a.toggleRuleForm(c) })
-		if a.ruleEditingID != "" {
-			ui.Text(c, "正在编辑："+a.ruleEditingLabel).FontSize(11).TextColor(muted).SingleLine().Tooltip(a.ruleEditingLabel)
+			body()
 		}
 	})
-	if open {
-		card(c, title, subtitle, body)
-	}
 }
 
 func (a *App) ruleDraftBar(c *ui.Context) {
@@ -457,13 +475,12 @@ func (a *App) programsPage(c *ui.Context) {
 			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
 			return
 		}
-		ui.TextInput(c, &a.programFilter).Placeholder("筛选程序、路径、线路或代理组…").FillWidth()
 		rules := a.filteredPrograms()
 		ids := make([]string, len(rules))
 		for i, r := range rules {
 			ids[i] = r.ID
 		}
-		a.ruleBatchBar(c, RuleKindProgram, ids)
+		a.ruleListTools(c, RuleKindProgram, &a.programFilter, "筛选程序、路径、线路或代理组…", ids)
 		a.ruleDraftBar(c)
 		if len(rules) == 0 && a.ruleFormVisible(c) {
 			ui.Text(c, "还没有程序规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
@@ -510,13 +527,16 @@ func (a *App) domainRulesPage(c *ui.Context) {
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.ruleFormSection(c, "添加或编辑域名分流", "域名包含其子域名；支持粘贴完整网址、单个 IPv4 或 CIDR。", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				formInput(c, &a.domainTarget, "域名、网址或 IP", "api.example.com 或粘贴完整网址", 280)
+				targetWidth := float32(280)
+				if wide {
+					targetWidth = 0
+				}
+				formInput(c, &a.domainTarget, "域名、网址或 IP", "api.example.com 或粘贴完整网址", targetWidth)
 				formSelect(c, &a.domainMode, "线路", []string{"direct", "proxy"}, 110)
 				if a.domainMode == "proxy" {
 					formSelect(c, &a.domainProxyGroup, "代理组", a.proxyGroups, 180)
 				}
 				if wide {
-					ui.Column(c).Grow(1)
 					a.ruleSaveButtons(c, RuleKindDomain)
 				}
 			})
@@ -531,13 +551,12 @@ func (a *App) domainRulesPage(c *ui.Context) {
 			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
 			return
 		}
-		ui.TextInput(c, &a.domainFilter).Placeholder("筛选域名、IP、线路或代理组…").FillWidth()
 		rules := a.filteredDomainRules()
 		ids := make([]string, len(rules))
 		for i, r := range rules {
 			ids[i] = r.ID
 		}
-		a.ruleBatchBar(c, RuleKindDomain, ids)
+		a.ruleListTools(c, RuleKindDomain, &a.domainFilter, "筛选域名、IP、线路或代理组…", ids)
 		a.ruleDraftBar(c)
 		if len(rules) == 0 && a.ruleFormVisible(c) {
 			ui.Text(c, "还没有域名规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
@@ -584,11 +603,14 @@ func (a *App) rulesPage(c *ui.Context) {
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.ruleFormSection(c, "添加或编辑访问规则", "指定目标流量的出口网卡。预置网段可停用，不能删除。", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", 240)
+				targetWidth := float32(240)
+				if wide {
+					targetWidth = 0
+				}
+				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", targetWidth)
 				formSelect(c, &a.ruleTarget, "出口网卡", a.routeTargetNames(), 180)
 				formInput(c, &a.ruleDNS, "解析 DNS（可选）", "留空自动选择", 160)
 				if wide {
-					ui.Column(c).Grow(1)
 					a.ruleSaveButtons(c, RuleKindAccess)
 				}
 			})
@@ -604,13 +626,12 @@ func (a *App) rulesPage(c *ui.Context) {
 			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
 			return
 		}
-		ui.TextInput(c, &a.ruleFilter).Placeholder("筛选目标或出口网卡…").FillWidth()
 		rules := a.filteredRules()
 		ids := make([]string, len(rules))
 		for i, r := range rules {
 			ids[i] = r.ID
 		}
-		a.ruleBatchBar(c, RuleKindAccess, ids)
+		a.ruleListTools(c, RuleKindAccess, &a.ruleFilter, "筛选目标或出口网卡…", ids)
 		a.ruleDraftBar(c)
 		if len(rules) == 0 && a.ruleFormVisible(c) {
 			ui.Text(c, "还没有访问规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
