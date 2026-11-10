@@ -53,7 +53,7 @@ func createConfigurationBundle(root string) ([]byte, error) {
 		Format:     configurationBundleFormat,
 		Version:    configurationBundleVersion,
 		CreatedAt:  time.Now().Format(time.RFC3339),
-		AppVersion: "0.3.0",
+		AppVersion: Version,
 	}
 	for _, name := range configurationBundleFiles {
 		raw, err := os.ReadFile(filepath.Join(root, name))

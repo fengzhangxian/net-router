@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net-router/internal/logging"
 	"net-router/internal/network"
 	"net-router/internal/storage"
 	"net/netip"
@@ -20,6 +21,7 @@ type ManagedNetworkRoute struct {
 	Prefix         string
 	NextHop        string
 	InterfaceID    string
+	InterfaceName  string
 	InterfaceIndex uint32
 }
 
@@ -72,11 +74,16 @@ func desiredRoutes(snapshot network.Snapshot, interfaceName, scope string, endpo
 		}
 		seen[key] = true
 		routes = append(routes, ManagedNetworkRoute{
-			Scope: scope, Prefix: key, NextHop: gateway, InterfaceID: adapter.ID, InterfaceIndex: adapter.Index,
+			Scope: scope, Prefix: key, NextHop: gateway, InterfaceID: adapter.ID, InterfaceName: adapter.Name, InterfaceIndex: adapter.Index,
 		})
 	}
 	sort.Slice(routes, func(i, j int) bool { return routes[i].Prefix < routes[j].Prefix })
 	return routes, nil
+}
+
+func sameManagedRoute(left, right ManagedNetworkRoute) bool {
+	return left.Scope == right.Scope && left.Prefix == right.Prefix && left.NextHop == right.NextHop &&
+		left.InterfaceID == right.InterfaceID && left.InterfaceIndex == right.InterfaceIndex
 }
 
 func desiredProxyRoutes(snapshot network.Snapshot, wifi string, endpoints []string) ([]ManagedNetworkRoute, error) {
@@ -109,12 +116,12 @@ func ReconcileNetworkRoutes(dataRoot string, snapshot network.Snapshot, wifi, wi
 		return err
 	}
 	resolved, _ := ResolveRouteRules(snapshot, rules, nil)
-	_, err = ReconcileManagedRoutes(dataRoot, snapshot, wifi, wired, proxyEndpoints, resolved, true)
+	_, err = ReconcileManagedRoutes(dataRoot, snapshot, "split", wifi, wired, proxyEndpoints, resolved, true)
 	return err
 }
 
-func ReconcileManagedRoutes(dataRoot string, snapshot network.Snapshot, wifi, wired string, proxyEndpoints []string, resolvedRules []ResolvedRouteRule, preserveProxyRoutes bool) ([]string, error) {
-	return reconcileManagedRoutesWithOperator(dataRoot, snapshot, wifi, wired, proxyEndpoints, resolvedRules, preserveProxyRoutes, windowsManagedRouteOperator{})
+func ReconcileManagedRoutes(dataRoot string, snapshot network.Snapshot, mode, wifi, wired string, proxyEndpoints []string, resolvedRules []ResolvedRouteRule, preserveProxyRoutes bool) ([]string, error) {
+	return reconcileManagedRoutesWithOperator(dataRoot, snapshot, mode, wifi, wired, proxyEndpoints, resolvedRules, preserveProxyRoutes, windowsManagedRouteOperator{})
 }
 
 type managedRouteOperator interface {
@@ -140,21 +147,13 @@ func (windowsManagedRouteOperator) ForceDelete(snapshot network.Snapshot, route 
 	return forceDeleteManagedRoute(snapshot, route)
 }
 
-func reconcileManagedRoutesWithOperator(
-	dataRoot string,
-	snapshot network.Snapshot,
-	wifi, wired string,
-	proxyEndpoints []string,
-	resolvedRules []ResolvedRouteRule,
-	preserveProxyRoutes bool,
-	operator managedRouteOperator,
-) ([]string, error) {
-	if !snapshot.Elevated {
-		return nil, ErrElevationRequired
+func desiredManagedRoutes(snapshot network.Snapshot, mode, wifi, wired string, proxyEndpoints []string, resolvedRules []ResolvedRouteRule) ([]ManagedNetworkRoute, []string, error) {
+	if mode == "wifi" {
+		return desiredWifiManagedRoutes(snapshot, wifi, wired, proxyEndpoints, resolvedRules)
 	}
 	direct, err := desiredDirectRoutes(snapshot, wired)
 	if err != nil && len(resolvedRules) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	desired := append([]ManagedNetworkRoute{}, direct...)
 	ruleRoutes, warnings := desiredRuleRoutes(snapshot, resolvedRules)
@@ -166,6 +165,77 @@ func reconcileManagedRoutesWithOperator(
 		} else {
 			desired = append(desired, proxy...)
 		}
+	}
+	return desired, warnings, nil
+}
+
+// desiredWifiManagedRoutes builds routes for the temporary wireless mode. The
+// wireless line becomes the physical egress, so OpenVPN endpoints and proxy
+// nodes are reached through Wi-Fi. Rules bound to the missing wired adapter
+// are skipped instead of failing, while rules bound to other adapters (a VPN,
+// for example) stay in place: leaving the office must not drop them.
+func desiredWifiManagedRoutes(snapshot network.Snapshot, wifi, wired string, proxyEndpoints []string, resolvedRules []ResolvedRouteRule) ([]ManagedNetworkRoute, []string, error) {
+	desired := []ManagedNetworkRoute{}
+	warnings := []string{}
+	direct, err := desiredDirectRoutes(snapshot, wifi)
+	if err != nil {
+		warnings = append(warnings, err.Error())
+	} else {
+		desired = append(desired, direct...)
+	}
+	ruleRoutes, ruleWarnings := desiredRuleRoutes(snapshot, wifiRouteRules(snapshot, wired, resolvedRules))
+	desired = append(desired, ruleRoutes...)
+	warnings = append(warnings, ruleWarnings...)
+	if len(proxyEndpoints) > 0 {
+		proxy, proxyErr := desiredProxyRoutes(snapshot, wifi, proxyEndpoints)
+		if proxyErr != nil {
+			warnings = append(warnings, proxyErr.Error())
+		} else {
+			desired = append(desired, proxy...)
+		}
+	}
+	return desired, warnings, nil
+}
+
+// wifiRouteRules drops rules whose target is the wired adapter. Those targets
+// are unreachable while the wireless line carries traffic; other targets such
+// as VPN adapters remain valid.
+func wifiRouteRules(snapshot network.Snapshot, wired string, rules []ResolvedRouteRule) []ResolvedRouteRule {
+	wiredAdapter, wiredErr := adapterByIDOrName(snapshot, "", wired)
+	kept := make([]ResolvedRouteRule, 0, len(rules))
+	for _, resolved := range rules {
+		targetID := resolved.Rule.TargetID
+		if targetID == "" && resolved.Rule.TargetName != "" {
+			if adapter, err := adapterByIDOrName(snapshot, "", resolved.Rule.TargetName); err == nil {
+				targetID = adapter.ID
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(resolved.Rule.TargetName), strings.TrimSpace(wired)) && wired != "" {
+			continue
+		}
+		if wiredErr == nil && targetID == wiredAdapter.ID {
+			continue
+		}
+		kept = append(kept, resolved)
+	}
+	return kept
+}
+
+func reconcileManagedRoutesWithOperator(
+	dataRoot string,
+	snapshot network.Snapshot,
+	mode, wifi, wired string,
+	proxyEndpoints []string,
+	resolvedRules []ResolvedRouteRule,
+	preserveProxyRoutes bool,
+	operator managedRouteOperator,
+) ([]string, error) {
+	if !snapshot.Elevated {
+		return nil, ErrElevationRequired
+	}
+	desired, warnings, err := desiredManagedRoutes(snapshot, mode, wifi, wired, proxyEndpoints, resolvedRules)
+	if err != nil {
+		return nil, err
 	}
 	statePath := filepath.Join(dataRoot, proxyRoutesFileName)
 	previous := loadProxyRouteState(statePath)
@@ -214,7 +284,7 @@ func reconcileManagedRoutesWithOperator(
 			scope = "proxy"
 		}
 		key := scope + "|" + route.Prefix
-		if current, ok := desiredByKey[key]; ok && current == route {
+		if current, ok := desiredByKey[key]; ok && sameManagedRoute(current, route) {
 			continue
 		}
 		existed := routeInSnapshot(snapshot, route)
@@ -230,7 +300,7 @@ func reconcileManagedRoutesWithOperator(
 	}
 	managed := make([]ManagedNetworkRoute, 0, len(desired))
 	for _, route := range desired {
-		if previousByKey[route.Scope+"|"+route.Prefix] == route && routeInSnapshot(snapshot, route) {
+		if previous, ok := previousByKey[route.Scope+"|"+route.Prefix]; ok && sameManagedRoute(previous, route) && routeInSnapshot(snapshot, route) {
 			managed = append(managed, route)
 			continue
 		}
@@ -277,6 +347,21 @@ func EnsureManagedRoutes(dataRoot string, snapshot network.Snapshot) (int, error
 	return repaired, errors.Join(repairErrors...)
 }
 
+// peekProxyRouteState reads the managed route list without quarantining it.
+// Diagnostics, previews, route queries and rollback snapshots must use this:
+// renaming the list would forget routes that are still in the routing table.
+func peekProxyRouteState(path string) proxyRouteState {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return proxyRouteState{Version: 1}
+	}
+	var state proxyRouteState
+	if json.Unmarshal(raw, &state) != nil || state.Version != 1 {
+		return proxyRouteState{Version: 1}
+	}
+	return state
+}
+
 func loadProxyRouteState(path string) proxyRouteState {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -284,6 +369,9 @@ func loadProxyRouteState(path string) proxyRouteState {
 	}
 	var state proxyRouteState
 	if json.Unmarshal(raw, &state) != nil || state.Version != 1 {
+		if _, quarantineErr := quarantineStateFile(path); quarantineErr == nil {
+			logging.AppendRuntimeLog(filepath.Dir(path), "专用路由状态损坏，已隔离并重建")
+		}
 		return proxyRouteState{Version: 1}
 	}
 	return state

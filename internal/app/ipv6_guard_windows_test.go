@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,8 +9,42 @@ import (
 	"net-router/internal/network"
 )
 
+// fakeIPv6Routes 模拟路由表和网卡 IgnoreDefaultRoutes 标志。flags 中没有的
+// 网卡视为不存在；setErr 中的网卡写入标志失败。
 type fakeIPv6Routes struct {
 	routes []network.Route
+	flags  map[string]bool
+	setErr map[string]error
+	sets   int
+}
+
+func (f *fakeIPv6Routes) readFlag(id string) (bool, error) {
+	value, ok := f.flags[id]
+	if !ok {
+		return false, network.ErrIPv6InterfaceNotFound
+	}
+	return value, nil
+}
+
+func (f *fakeIPv6Routes) setFlag(id string, value bool) error {
+	if err := f.setErr[id]; err != nil {
+		return err
+	}
+	if _, ok := f.flags[id]; !ok {
+		return network.ErrIPv6InterfaceNotFound
+	}
+	f.sets++
+	f.flags[id] = value
+	return nil
+}
+
+// advertise 模拟路由器通告：标志为 false 的网卡重新安装默认路由。
+func (f *fakeIPv6Routes) advertise(route network.Route) bool {
+	if ignore, ok := f.flags[route.InterfaceID]; !ok || ignore || f.has(route.InterfaceID, route.Prefix, route.NextHop) {
+		return false
+	}
+	f.routes = append(f.routes, route)
+	return true
 }
 
 func (f *fakeIPv6Routes) list() ([]network.Route, error) {
@@ -33,7 +68,8 @@ func (f *fakeIPv6Routes) delete(route network.Route) error {
 }
 
 func (f *fakeIPv6Routes) ops() ipv6EgressGuardOps {
-	return ipv6EgressGuardOps{List: f.list, Add: f.add, Delete: f.delete}
+	return ipv6EgressGuardOps{List: f.list, Add: f.add, Delete: f.delete,
+		ReadIgnoreDefaultRoutes: f.readFlag, SetIgnoreDefaultRoutes: f.setFlag}
 }
 
 func (f *fakeIPv6Routes) has(interfaceID, prefix, nextHop string) bool {
@@ -53,7 +89,7 @@ func ipv6GuardFixture() *fakeIPv6Routes {
 		{InterfaceID: "vpn", Prefix: "::/0", NextHop: "fe80::3", Metric: 50},
 		{InterfaceID: "wifi", Prefix: "2001:db8::/64", NextHop: "::", Metric: 256},
 		{InterfaceID: "wired", Prefix: "0.0.0.0/0", NextHop: "192.168.30.1", Metric: 0},
-	}}
+	}, flags: map[string]bool{"wired": false, "wifi": false, "vpn": false}, setErr: map[string]error{}}
 }
 
 func readIPv6GuardState(t *testing.T, root string) (ipv6EgressGuardState, bool) {
@@ -82,7 +118,7 @@ func TestIPv6EgressGuardRemovesAndRestoresSelectedDefaults(t *testing.T) {
 		t.Fatal("non-default or IPv4 route was removed")
 	}
 	state, exists := readIPv6GuardState(t, root)
-	if !exists || state.Version != 1 || len(state.AdapterIDs) != 2 || len(state.Routes) != 2 {
+	if !exists || state.Version != ipv6EgressGuardStateVersion || len(state.AdapterIDs) != 2 || len(state.Routes) != 2 || len(state.Flags) != 2 {
 		t.Fatalf("guard state = %+v", state)
 	}
 
@@ -167,8 +203,12 @@ func TestIPv6EgressGuardRejectsCorruptState(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconcileIPv6EgressGuard(root, false, nil, ipv6GuardFixture().ops()); err == nil {
-		t.Fatal("corrupt guard state was accepted")
+	if err := reconcileIPv6EgressGuard(root, false, nil, ipv6GuardFixture().ops()); err != nil {
+		t.Fatalf("quarantined state blocked reconciliation: %v", err)
+	}
+	matches, _ := filepath.Glob(path + ".corrupt-*")
+	if len(matches) != 1 {
+		t.Fatal("corrupt guard state was not quarantined")
 	}
 	if err := os.WriteFile(path, []byte(`{"Version":1,"AdapterIDs":["wifi"],"Routes":[{"InterfaceID":"wifi","Prefix":"2001:db8::/64"}]}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -189,6 +229,28 @@ func TestIPv6EgressGuardRequiresSelectedAdapters(t *testing.T) {
 	}
 }
 
+func TestIPv6GuardRequiredFollowsEffectivePolicy(t *testing.T) {
+	scheme := DesktopScheme{WiredID: "wired", WifiID: "wifi", SubscriptionURL: "https://sub.example/config"}
+	settings := AppSettings{BlockIPv6Egress: true}
+	cases := []struct {
+		mode, persisted string
+		want            bool
+	}{
+		{mode: "split", persisted: "split", want: true},
+		{mode: "wifi", persisted: "split", want: true},
+		{mode: "wifi", persisted: "wired", want: false},
+		{mode: "wired", persisted: "wired", want: false},
+	}
+	for _, tc := range cases {
+		if got := ipv6GuardRequired(settings, tc.mode, tc.persisted, scheme); got != tc.want {
+			t.Fatalf("mode=%s persisted=%s required=%t want %t", tc.mode, tc.persisted, got, tc.want)
+		}
+	}
+	if ipv6GuardRequired(AppSettings{}, "split", "split", scheme) {
+		t.Fatal("disabled setting still required the guard")
+	}
+}
+
 func TestIPv6EgressGuardLeavesRoutesWhenDisabledWithoutState(t *testing.T) {
 	root := t.TempDir()
 	fake := ipv6GuardFixture()
@@ -200,5 +262,275 @@ func TestIPv6EgressGuardLeavesRoutesWhenDisabledWithoutState(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, ipv6EgressGuardFileName)); !os.IsNotExist(err) {
 		t.Fatal("disabled guard created a state file")
+	}
+}
+
+// 复现本机缺陷：只删路由时，RA 在巡检间隙重新安装默认路由。启用保护后
+// 标志为 true，RA 不再生效；关闭保护后恢复原标志和路由。
+func TestIPv6EgressGuardBlocksRouterAdvertisementReinstall(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if !fake.flags["wifi"] || !fake.flags["wired"] {
+		t.Fatalf("IgnoreDefaultRoutes 未启用：%v", fake.flags)
+	}
+	if fake.flags["vpn"] {
+		t.Fatal("未选择的网卡标志被修改")
+	}
+	ra := network.Route{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::2", Metric: 256}
+	if fake.advertise(ra) {
+		t.Fatal("保护期间 RA 仍能重新安装默认路由")
+	}
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.flags["wifi"] || fake.flags["wired"] {
+		t.Fatalf("关闭保护后标志未恢复：%v", fake.flags)
+	}
+	if !fake.has("wifi", "::/0", "fe80::2") || !fake.has("wired", "::/0", "fe80::1") {
+		t.Fatal("关闭保护后默认路由未恢复")
+	}
+}
+
+func TestIPv6EgressGuardEnablesWithoutInitialDefaultRoute(t *testing.T) {
+	root := t.TempDir()
+	fake := &fakeIPv6Routes{flags: map[string]bool{"wired": false, "wifi": false}, setErr: map[string]error{}}
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	state, exists := readIPv6GuardState(t, root)
+	if !exists || len(state.Flags) != 2 || len(state.Routes) != 0 {
+		t.Fatalf("无默认路由时未启用保护：%+v", state)
+	}
+	if !fake.flags["wifi"] || fake.advertise(network.Route{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::2"}) {
+		t.Fatal("无初始默认路由时 RA 仍能安装默认路由")
+	}
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.flags["wifi"] || fake.flags["wired"] || len(fake.routes) != 0 {
+		t.Fatalf("关闭后状态 flags=%v routes=%v", fake.flags, fake.routes)
+	}
+	if _, err := os.Stat(filepath.Join(root, ipv6EgressGuardFileName)); !os.IsNotExist(err) {
+		t.Fatal("记录文件未删除")
+	}
+}
+
+func TestIPv6EgressGuardKeepsOriginalTrueFlag(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	fake.flags["wired"] = true
+	for i := 0; i < 3; i++ {
+		if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, _ := readIPv6GuardState(t, root)
+	if flag, _ := findIPv6GuardFlag(state.Flags, "wifi"); flag.Original {
+		t.Fatal("反复巡检把本程序写入的 true 覆盖成了原值")
+	}
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if !fake.flags["wired"] || fake.flags["wifi"] {
+		t.Fatalf("原值未按记录恢复：%v", fake.flags)
+	}
+}
+
+func TestIPv6EgressGuardPartialSetFailureRetriesAndDisables(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	fake.setErr["wifi"] = errors.New("拒绝访问")
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err == nil {
+		t.Fatal("标志设置失败未报告")
+	}
+	state, exists := readIPv6GuardState(t, root)
+	if !exists || len(state.Flags) != 2 {
+		t.Fatalf("设置失败时原值未保留：%+v", state)
+	}
+	if fake.has("wifi", "::/0", "fe80::2") || !fake.flags["wired"] {
+		t.Fatal("部分失败时未尽量保护其余部分")
+	}
+	delete(fake.setErr, "wifi")
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if !fake.flags["wifi"] {
+		t.Fatal("重试未启用标志")
+	}
+	// 关闭时恢复失败：记录必须保留，再次关闭可完成恢复。
+	fake.setErr["wired"] = errors.New("拒绝访问")
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err == nil {
+		t.Fatal("恢复失败未报告")
+	}
+	if state, exists = readIPv6GuardState(t, root); !exists || len(state.Flags) != 2 || len(state.Routes) != 2 {
+		t.Fatalf("恢复失败后记录丢失：%+v", state)
+	}
+	delete(fake.setErr, "wired")
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.flags["wired"] || fake.flags["wifi"] || !fake.has("wifi", "::/0", "fe80::2") {
+		t.Fatalf("重试关闭未恢复：%v", fake.flags)
+	}
+	if _, err := os.Stat(filepath.Join(root, ipv6EgressGuardFileName)); !os.IsNotExist(err) {
+		t.Fatal("恢复完成后记录未删除")
+	}
+}
+
+func TestIPv6EgressGuardSaveFailureLeavesAdapterUntouched(t *testing.T) {
+	// 以普通文件占位数据目录，使记录无法写入。
+	root := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(root, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := ipv6GuardFixture()
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err == nil {
+		t.Fatal("记录无法写入时未报错")
+	}
+	if fake.sets != 0 || !fake.has("wifi", "::/0", "fe80::2") {
+		t.Fatal("原值未落盘就修改了网卡")
+	}
+}
+
+func TestIPv6EgressGuardAdapterChangeAndDisappearance(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "vpn"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.flags["wifi"] || !fake.flags["vpn"] || !fake.flags["wired"] {
+		t.Fatalf("换网卡后标志 %v", fake.flags)
+	}
+	state, _ := readIPv6GuardState(t, root)
+	if flag, _ := findIPv6GuardFlag(state.Flags, "wired"); flag.Original {
+		t.Fatal("换网卡后有线网卡原值被覆盖")
+	}
+	// vpn 网卡拔出后关闭保护：原值进入待恢复项，网卡回来后恢复。
+	delete(fake.flags, "vpn")
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	state, exists := readIPv6GuardState(t, root)
+	if !exists || state.active() || len(state.Pending) != 1 || state.Pending[0].InterfaceID != "vpn" {
+		t.Fatalf("消失网卡的原值未保留：%+v", state)
+	}
+	fake.flags["vpn"] = true
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.flags["vpn"] {
+		t.Fatal("网卡重新出现后标志未恢复")
+	}
+	if _, err := os.Stat(filepath.Join(root, ipv6EgressGuardFileName)); !os.IsNotExist(err) {
+		t.Fatal("待恢复项完成后记录未删除")
+	}
+}
+
+func TestIPv6EgressGuardSkipsMissingAdapterUntilItReturns(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	delete(fake.flags, "wifi")
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatalf("缺失网卡阻断了保护：%v", err)
+	}
+	state, _ := readIPv6GuardState(t, root)
+	if len(state.Flags) != 1 {
+		t.Fatalf("缺失网卡被记录了原值：%+v", state)
+	}
+	fake.flags["wifi"] = false
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ = readIPv6GuardState(t, root); len(state.Flags) != 2 || !fake.flags["wifi"] {
+		t.Fatalf("网卡出现后未接管：%+v", state)
+	}
+}
+
+func TestIPv6EgressGuardPendingReusedWhenReselected(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	// 关闭时无线网卡暂时不在；回来时仍为本程序写入的 true，恢复又暂时失败。
+	delete(fake.flags, "wifi")
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	fake.flags["wifi"] = true
+	fake.setErr["wifi"] = errors.New("暂时失败")
+	_ = reconcileIPv6EgressGuard(root, false, nil, fake.ops())
+	delete(fake.setErr, "wifi")
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := readIPv6GuardState(t, root)
+	if flag, ok := findIPv6GuardFlag(state.Flags, "wifi"); !ok || flag.Original || len(state.Pending) != 0 {
+		t.Fatalf("重新选中时未沿用待恢复原值：%+v", state)
+	}
+}
+
+func TestIPv6EgressGuardUpgradesLegacyRecord(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ipv6EgressGuardFileName)
+	legacy := []byte(`{"Version":1,"AdapterIDs":["wifi","wired"],"Routes":[{"InterfaceID":"wifi","Prefix":"::/0","NextHop":"fe80::2","Metric":256}]}`)
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeIPv6Routes{flags: map[string]bool{"wired": false, "wifi": false}, setErr: map[string]error{}}
+	// 旧版保护期间 RA 重新安装的默认路由不能补录为原始路由。
+	fake.routes = []network.Route{{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::9", Metric: 256}}
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := readIPv6GuardState(t, root)
+	if state.Version != ipv6EgressGuardStateVersion || len(state.Flags) != 2 || len(state.Routes) != 1 || state.Routes[0].NextHop != "fe80::2" {
+		t.Fatalf("旧记录升级结果：%+v", state)
+	}
+	if !fake.flags["wifi"] || fake.has("wifi", "::/0", "fe80::9") {
+		t.Fatal("旧记录升级后未启用标志或未删除重装路由")
+	}
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.flags["wifi"] || !fake.has("wifi", "::/0", "fe80::2") {
+		t.Fatal("升级记录关闭后未恢复")
+	}
+}
+
+func TestIPv6RollbackRestoresFlagsRecordedByFailedSync(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	// 同步前未启用保护，本次同步启用后失败；事务回滚已删除记录文件。
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired", "wifi"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	applied, _ := readIPv6GuardState(t, root)
+	if err := os.Remove(filepath.Join(root, ipv6EgressGuardFileName)); err != nil {
+		t.Fatal(err)
+	}
+	ctx := applyRollbackContext{root: root, appliedIPv6: applied}
+	fake.setErr["wifi"] = errors.New("拒绝访问")
+	if err := ctx.restoreIPv6With(fake.ops()); err == nil {
+		t.Fatal("回滚恢复失败未报告")
+	}
+	if state, exists := readIPv6GuardState(t, root); !exists || len(state.Pending) != 1 || state.Pending[0].InterfaceID != "wifi" {
+		t.Fatalf("回滚失败后原值丢失：%+v", state)
+	}
+	delete(fake.setErr, "wifi")
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.flags["wifi"] || fake.flags["wired"] {
+		t.Fatalf("回滚后标志未恢复：%v", fake.flags)
+	}
+	if !fake.has("wifi", "::/0", "fe80::2") || !fake.has("wired", "::/0", "fe80::1") {
+		t.Fatal("回滚后默认路由未恢复")
 	}
 }

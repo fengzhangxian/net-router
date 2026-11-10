@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -12,7 +11,6 @@ import (
 
 	"net-router/internal/logging"
 	"net-router/internal/network"
-	"net-router/internal/storage"
 )
 
 const ipv6EgressGuardFileName = "ipv6-egress-guard-state.json"
@@ -28,28 +26,72 @@ func (r ipv6GuardRoute) route() network.Route {
 	return network.Route{InterfaceID: r.InterfaceID, Prefix: r.Prefix, NextHop: r.NextHop, Metric: r.Metric}
 }
 
+// ipv6EgressGuardStateVersion 为 2 起记录网卡原始 IgnoreDefaultRoutes 标志。
+// 版本 1 只备份路由，读取时按“未记录标志”升级补录。旧版本程序遇到版本 2
+// 会按“更新版本写入”保留文件不动，避免只恢复路由、丢掉标志原值。
+const ipv6EgressGuardStateVersion = 2
+
+// ipv6GuardFlag 记录保护启用前网卡 IPv6 接口的 IgnoreDefaultRoutes 原值。
+type ipv6GuardFlag struct {
+	InterfaceID string
+	Original    bool
+}
+
 type ipv6EgressGuardState struct {
 	Version    int
 	AdapterIDs []string
 	Routes     []ipv6GuardRoute
+	// Flags 是当前受保护网卡的标志原值，只在首次接管时写入，巡检不覆盖。
+	Flags []ipv6GuardFlag `json:",omitempty"`
+	// Pending 是已不再保护、但恢复时网卡不存在的标志原值；网卡重新出现后
+	// 再恢复，重新被选中时直接沿用这里的原值。
+	Pending []ipv6GuardFlag `json:",omitempty"`
+}
+
+// active 表示记录中仍有受保护的网卡；只剩 Pending 时保护已关闭。
+func (s ipv6EgressGuardState) active() bool {
+	return len(s.AdapterIDs) > 0
 }
 
 type ipv6EgressGuardOps struct {
 	List   func() ([]network.Route, error)
 	Add    func(network.Route) error
 	Delete func(network.Route) error
+	// HasAdapter reports whether an interface still exists. Optional; nil
+	// means every saved interface is assumed present.
+	HasAdapter func(string) bool
+	// ReadIgnoreDefaultRoutes / SetIgnoreDefaultRoutes 读写网卡 IPv6 接口的
+	// IgnoreDefaultRoutes。网卡不存在时返回 network.ErrIPv6InterfaceNotFound。
+	ReadIgnoreDefaultRoutes func(string) (bool, error)
+	SetIgnoreDefaultRoutes  func(string, bool) error
 }
 
-func protectIPv6Egress(root string, settings AppSettings, mode string, scheme DesktopScheme, snapshot network.Snapshot) error {
+func ipv6InterfaceMissing(err error) bool {
+	return errors.Is(err, network.ErrIPv6InterfaceNotFound)
+}
+
+// protectIPv6EgressFor receives the persisted mode so a direct scheme that
+// temporarily runs over Wi-Fi keeps IPv6 untouched, just as it does on the
+// wired line.
+func protectIPv6EgressFor(root string, settings AppSettings, mode, persistedMode string, scheme DesktopScheme, snapshot network.Snapshot) error {
 	if !snapshot.Elevated {
 		return nil
 	}
-	enabled := settings.BlockIPv6Egress && mode == "split" && profileConfigured(scheme)
+	enabled := ipv6GuardRequired(settings, mode, persistedMode, scheme)
 	var adapterIDs []string
 	if enabled {
 		adapterIDs = []string{scheme.WiredID, scheme.WifiID}
 	}
 	return reconcileIPv6EgressGuard(root, enabled, adapterIDs, windowsIPv6EgressOps())
+}
+
+// ipv6GuardRequired decides whether IPv6 defaults must be removed. The direct
+// policy never routes traffic through FlClash, so there is no bypass to close.
+func ipv6GuardRequired(settings AppSettings, mode, persistedMode string, scheme DesktopScheme) bool {
+	if !settings.BlockIPv6Egress || (mode != "split" && mode != "wifi") {
+		return false
+	}
+	return !effectiveModeDirect(persistedMode, mode) && profileConfigured(scheme)
 }
 
 func windowsIPv6EgressOps() ipv6EgressGuardOps {
@@ -62,11 +104,30 @@ func windowsIPv6EgressOps() ipv6EgressGuardOps {
 			}
 			return current.IPv6Routes, nil
 		},
-		Add:    windows.AddRoute,
-		Delete: windows.DeleteRoute,
+		Add:                     windows.AddRoute,
+		Delete:                  windows.DeleteRoute,
+		ReadIgnoreDefaultRoutes: windows.IPv6IgnoreDefaultRoutes,
+		SetIgnoreDefaultRoutes:  windows.SetIPv6IgnoreDefaultRoutes,
+		// Restoring a default route for an adapter that is gone (for example
+		// after undocking) can never succeed; report it so the guard can
+		// still clear its record instead of failing every sync.
+		HasAdapter: func(id string) bool {
+			current, err := windows.Snapshot()
+			if err != nil {
+				return true
+			}
+			_, adapterErr := current.Adapter(id)
+			return adapterErr == nil
+		},
 	}
 }
 
+// reconcileIPv6EgressGuard 让所选网卡的 IPv6 默认路由与保护开关一致。
+//
+// 只删除默认路由不够：路由器通告（RA）会在几秒到几分钟内重新安装默认路由，
+// 巡检间隙内 IPv6 流量绕过 FlClash 直连。因此启用时还要把网卡的
+// IgnoreDefaultRoutes 设为 true。顺序固定为“先持久保存原值，再修改”，
+// 任何一步失败都不会丢失原值；关闭、换网卡、清理时按记录恢复标志和路由。
 func reconcileIPv6EgressGuard(root string, enabled bool, adapterIDs []string, ops ipv6EgressGuardOps) error {
 	path := filepath.Join(root, ipv6EgressGuardFileName)
 	state, exists, err := loadIPv6EgressGuardState(path)
@@ -74,36 +135,219 @@ func reconcileIPv6EgressGuard(root string, enabled bool, adapterIDs []string, op
 		return err
 	}
 	ids := normalizeAdapterIDs(adapterIDs)
-	if exists && (!enabled || !sameAdapterIDs(state.AdapterIDs, ids)) {
-		if err = restoreIPv6EgressRoutes(state, ops); err != nil {
+	if exists && state.active() && (!enabled || !sameAdapterIDs(state.AdapterIDs, ids)) {
+		if err = restoreIPv6Guard(path, &state, ops); err != nil {
 			return err
 		}
-		if err = os.Remove(path); err != nil {
-			return err
-		}
-		exists = false
 	}
 	if !enabled {
-		return nil
+		return retryPendingIPv6Flags(path, &state, nil, ops)
 	}
 	if len(ids) == 0 {
 		return errors.New("IPv6 出口保护需要已选择的有线和无线网卡")
 	}
+	return errors.Join(enableIPv6Guard(root, path, &state, ids, ops), retryPendingIPv6Flags(path, &state, ids, ops))
+}
+
+func enableIPv6Guard(root, path string, state *ipv6EgressGuardState, ids []string, ops ipv6EgressGuardOps) error {
 	current, err := ops.List()
 	if err != nil {
 		return err
 	}
-	defaults := ipv6DefaultRoutes(current, ids)
-	if len(defaults) == 0 {
-		return nil
+	changed := !state.active() || state.Version < ipv6EgressGuardStateVersion
+	// 版本 1 记录已在首次保护时备份了原始默认路由；此后出现的默认路由是 RA
+	// 重新安装的，不能补录为原始状态。
+	legacy := map[string]bool{}
+	if state.active() && state.Version < ipv6EgressGuardStateVersion {
+		for _, id := range state.AdapterIDs {
+			legacy[id] = true
+		}
 	}
-	if !exists {
-		state = ipv6EgressGuardState{Version: 1, AdapterIDs: ids, Routes: ipv6GuardRoutes(defaults)}
-		if err = saveIPv6EgressGuardState(path, state); err != nil {
+	state.AdapterIDs = ids
+	var readErrs []error
+	for _, id := range ids {
+		if _, ok := findIPv6GuardFlag(state.Flags, id); ok {
+			continue
+		}
+		// 曾经保护过、尚未恢复的网卡：沿用 Pending 中的原值，当前读到的
+		// true 是本程序写入的，不能当作原值。
+		if flag, ok := findIPv6GuardFlag(state.Pending, id); ok {
+			state.Flags = append(state.Flags, flag)
+			state.Pending = removeIPv6GuardFlag(state.Pending, id)
+			changed = true
+			continue
+		}
+		original, readErr := ops.ReadIgnoreDefaultRoutes(id)
+		if ipv6InterfaceMissing(readErr) {
+			// 网卡当前不存在：重新出现后的巡检再接管。
+			continue
+		}
+		if readErr != nil {
+			// 原值未知时不改这块网卡的标志，其余网卡照常保护，下次巡检重试。
+			readErrs = append(readErrs, fmt.Errorf("读取网卡 IPv6 默认路由设置失败：%w", readErr))
+			continue
+		}
+		state.Flags = append(state.Flags, ipv6GuardFlag{InterfaceID: id, Original: original})
+		if !legacy[id] {
+			// 新接管的网卡同时备份现有默认路由，关闭保护时补回。
+			state.Routes = appendMissingIPv6GuardRoutes(state.Routes, ipv6DefaultRoutes(current, []string{id}))
+		}
+		changed = true
+	}
+	if changed {
+		if err = saveIPv6EgressGuardState(path, *state); err != nil {
+			// 原值未能落盘，不修改网卡。
 			return err
 		}
 	}
-	return removeIPv6Defaults(root, ids, defaults, ops)
+	errs := readErrs
+	for _, flag := range state.Flags {
+		if setErr := ops.SetIgnoreDefaultRoutes(flag.InterfaceID, true); setErr != nil && !ipv6InterfaceMissing(setErr) {
+			errs = append(errs, fmt.Errorf("禁止 IPv6 默认路由自动安装失败：%w", setErr))
+		}
+	}
+	// 设置标志可能已让系统撤掉默认路由，重新读取再删除，避免删除不存在的路由
+	// 报错。标志设置失败时仍删除现有默认路由，尽量缩小直连窗口；下次巡检重试。
+	if current, err = ops.List(); err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	if defaults := ipv6DefaultRoutes(current, ids); len(defaults) > 0 {
+		errs = append(errs, removeIPv6Defaults(root, ids, defaults, ops))
+	}
+	return errors.Join(errs...)
+}
+
+// restoreIPv6Guard 恢复当前保护记录中的标志和路由。真正的写入失败会原样
+// 保留记录文件；只有网卡不存在的标志转入 Pending 等待网卡重新出现。
+func restoreIPv6Guard(path string, state *ipv6EgressGuardState, ops ipv6EgressGuardOps) error {
+	var errs []error
+	var missing []ipv6GuardFlag
+	for _, flag := range state.Flags {
+		err := ops.SetIgnoreDefaultRoutes(flag.InterfaceID, flag.Original)
+		if ipv6InterfaceMissing(err) {
+			missing = append(missing, flag)
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("恢复网卡 IPv6 默认路由设置失败：%w", err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	// 先恢复标志再补回路由：标志恢复后 RA 也会重新安装默认路由。
+	if err := restoreIPv6EgressRoutes(*state, ops); err != nil {
+		return err
+	}
+	state.AdapterIDs, state.Routes, state.Flags = nil, nil, nil
+	for _, flag := range missing {
+		state.Pending = mergeIPv6PendingFlag(state.Pending, flag)
+	}
+	return persistIPv6GuardState(path, *state)
+}
+
+// retryPendingIPv6Flags 恢复已重新出现的网卡的标志；skip 中的网卡正受保护，
+// 其原值已移入 Flags，不在这里处理。
+func retryPendingIPv6Flags(path string, state *ipv6EgressGuardState, skip []string, ops ipv6EgressGuardOps) error {
+	if len(state.Pending) == 0 {
+		return nil
+	}
+	skipped := map[string]bool{}
+	for _, id := range skip {
+		skipped[id] = true
+	}
+	var errs []error
+	kept := make([]ipv6GuardFlag, 0, len(state.Pending))
+	for _, flag := range state.Pending {
+		if skipped[flag.InterfaceID] {
+			kept = append(kept, flag)
+			continue
+		}
+		err := ops.SetIgnoreDefaultRoutes(flag.InterfaceID, flag.Original)
+		if err == nil {
+			continue
+		}
+		kept = append(kept, flag)
+		if !ipv6InterfaceMissing(err) {
+			errs = append(errs, fmt.Errorf("恢复网卡 IPv6 默认路由设置失败：%w", err))
+		}
+	}
+	if len(kept) == len(state.Pending) {
+		return errors.Join(errs...)
+	}
+	state.Pending = kept
+	return errors.Join(append(errs, persistIPv6GuardState(path, *state))...)
+}
+
+// persistIPv6GuardState 保存记录；既无保护也无待恢复项时删除文件。
+func persistIPv6GuardState(path string, state ipv6EgressGuardState) error {
+	if !state.active() && len(state.Pending) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return saveIPv6EgressGuardState(path, state)
+}
+
+// saveIPv6PendingFlags 把未能恢复的标志原值并入磁盘记录，供后续巡检重试。
+// 已在记录中的网卡保留记录中的原值。
+func saveIPv6PendingFlags(path string, flags []ipv6GuardFlag) error {
+	if len(flags) == 0 {
+		return nil
+	}
+	state, _, err := loadIPv6EgressGuardState(path)
+	if err != nil {
+		return err
+	}
+	for _, flag := range flags {
+		if _, ok := findIPv6GuardFlag(state.Flags, flag.InterfaceID); ok {
+			continue
+		}
+		state.Pending = mergeIPv6PendingFlag(state.Pending, flag)
+	}
+	return persistIPv6GuardState(path, state)
+}
+
+func findIPv6GuardFlag(flags []ipv6GuardFlag, id string) (ipv6GuardFlag, bool) {
+	for _, flag := range flags {
+		if flag.InterfaceID == id {
+			return flag, true
+		}
+	}
+	return ipv6GuardFlag{}, false
+}
+
+func removeIPv6GuardFlag(flags []ipv6GuardFlag, id string) []ipv6GuardFlag {
+	out := make([]ipv6GuardFlag, 0, len(flags))
+	for _, flag := range flags {
+		if flag.InterfaceID != id {
+			out = append(out, flag)
+		}
+	}
+	return out
+}
+
+// mergeIPv6PendingFlag 只在网卡尚无待恢复记录时追加，先记录的原值优先。
+func mergeIPv6PendingFlag(pending []ipv6GuardFlag, flag ipv6GuardFlag) []ipv6GuardFlag {
+	if _, ok := findIPv6GuardFlag(pending, flag.InterfaceID); ok {
+		return pending
+	}
+	return append(pending, flag)
+}
+
+func appendMissingIPv6GuardRoutes(saved []ipv6GuardRoute, routes []network.Route) []ipv6GuardRoute {
+	known := map[string]bool{}
+	for _, route := range saved {
+		known[route.route().Key()] = true
+	}
+	for _, route := range ipv6GuardRoutes(routes) {
+		if !known[route.route().Key()] {
+			known[route.route().Key()] = true
+			saved = append(saved, route)
+		}
+	}
+	return saved
 }
 
 func removeIPv6Defaults(root string, adapterIDs []string, defaults []network.Route, ops ipv6EgressGuardOps) error {
@@ -138,6 +382,11 @@ func restoreIPv6EgressRoutes(state ipv6EgressGuardState, ops ipv6EgressGuardOps)
 			continue
 		}
 		if err = ops.Add(route); err != nil {
+			if ops.HasAdapter != nil && !ops.HasAdapter(route.InterfaceID) {
+				// The adapter is gone; its route cannot come back and the
+				// system re-learns defaults on remaining adapters.
+				continue
+			}
 			return fmt.Errorf("恢复 IPv6 默认路由失败：%w", err)
 		}
 	}
@@ -204,31 +453,100 @@ func sameAdapterIDs(left, right []string) bool {
 	return true
 }
 
-func loadIPv6EgressGuardState(path string) (ipv6EgressGuardState, bool, error) {
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return ipv6EgressGuardState{}, false, nil
-	}
-	if err != nil {
+// peekIPv6EgressGuardState reads the guard record without quarantining it.
+// Previews, diagnostics, status and rollback snapshots must use this.
+func peekIPv6EgressGuardState(path string) (ipv6EgressGuardState, bool, error) {
+	var state ipv6EgressGuardState
+	exists, err := peekVersionedState(path, ipv6EgressGuardStateVersion, &state)
+	if err != nil || !exists {
 		return ipv6EgressGuardState{}, false, err
 	}
-	var state ipv6EgressGuardState
-	if err = json.Unmarshal(raw, &state); err != nil || state.Version != 1 || len(state.AdapterIDs) == 0 {
-		return ipv6EgressGuardState{}, false, errors.New("IPv6 出口保护恢复记录损坏")
+	if !validIPv6GuardState(state) {
+		return ipv6EgressGuardState{}, false, fmt.Errorf("%w：%s", errStateUnreadable, ipv6EgressGuardFileName)
+	}
+	return state, true, nil
+}
+
+// validIPv6GuardState 要求记录至少有受保护网卡或待恢复标志，且路由均为
+// IPv6 默认路由、标志均指明网卡。
+func validIPv6GuardState(state ipv6EgressGuardState) bool {
+	if !state.active() && len(state.Pending) == 0 {
+		return false
 	}
 	for _, route := range state.Routes {
-		prefix, prefixErr := netip.ParsePrefix(route.Prefix)
-		if prefixErr != nil || !prefix.Addr().Is6() || prefix.Bits() != 0 || route.InterfaceID == "" {
-			return ipv6EgressGuardState{}, false, errors.New("IPv6 出口保护恢复记录损坏")
+		prefix, err := netip.ParsePrefix(route.Prefix)
+		if err != nil || !prefix.Addr().Is6() || prefix.Bits() != 0 || route.InterfaceID == "" {
+			return false
 		}
+	}
+	for _, flag := range append(append([]ipv6GuardFlag(nil), state.Flags...), state.Pending...) {
+		if flag.InterfaceID == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func loadIPv6EgressGuardState(path string) (ipv6EgressGuardState, bool, error) {
+	var state ipv6EgressGuardState
+	exists, err := loadVersionedState(path, ipv6EgressGuardStateVersion, &state)
+	if err != nil {
+		if errors.Is(err, errStateQuarantined) {
+			reportQuarantinedState(filepath.Dir(path), err)
+			return ipv6EgressGuardState{}, false, nil
+		}
+		return ipv6EgressGuardState{}, false, err
+	}
+	if !exists {
+		return ipv6EgressGuardState{}, false, nil
+	}
+	if !validIPv6GuardState(state) {
+		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
+			return ipv6EgressGuardState{}, false, quarantineErr
+		}
+		return ipv6EgressGuardState{}, false, fmt.Errorf("%w：%s", errStateQuarantined, ipv6EgressGuardFileName)
 	}
 	return state, true, nil
 }
 
 func saveIPv6EgressGuardState(path string, state ipv6EgressGuardState) error {
-	body, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
+	state.Version = ipv6EgressGuardStateVersion
+	return saveVersionedState(path, state)
+}
+
+func (a *App) ipv6GuardValue() string {
+	if !a.blockIPv6Egress {
+		return "已关闭"
 	}
-	return storage.WritePrivateFileAtomic(path, body)
+	return "已启用"
+}
+
+func (a *App) ipv6GuardDetail() string {
+	if !a.blockIPv6Egress {
+		return "IPv6 默认路由未改动"
+	}
+	if strings.Contains(a.ipv6GuardStatus, "已移除") {
+		return "已移除默认路由并禁止自动安装"
+	}
+	if strings.Contains(a.ipv6GuardStatus, "已阻止") {
+		return "已阻止路由器通告安装默认路由"
+	}
+	return "当前无 IPv6 默认路由"
+}
+
+func (a *App) refreshIPv6GuardStatus() {
+	if !a.blockIPv6Egress {
+		a.ipv6GuardStatus = "已关闭"
+		return
+	}
+	state, exists, _ := peekIPv6EgressGuardState(filepath.Join(a.engine.Store.Root, ipv6EgressGuardFileName))
+	if exists && state.active() && len(state.Routes) > 0 {
+		a.ipv6GuardStatus = "已启用 · 已移除 IPv6 默认路由"
+		return
+	}
+	if exists && state.active() {
+		a.ipv6GuardStatus = "已启用 · 已阻止 IPv6 默认路由安装"
+		return
+	}
+	a.ipv6GuardStatus = "已启用 · 当前无 IPv6 默认路由"
 }

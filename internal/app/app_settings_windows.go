@@ -34,6 +34,8 @@ type AppSettings struct {
 	SubscriptionIntervalMinutes int
 	ProfileOverrides            string
 	DNS                         *DNSSettings
+	TunMTU                      int
+	TunStack                    string
 }
 
 type AppSettingsStore struct {
@@ -142,6 +144,15 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	}
 	if settings.SubscriptionIntervalMinutes > 1440 {
 		return AppSettings{}, errors.New("订阅更新间隔不能超过 1440 分钟")
+	}
+	settings.TunStack = strings.ToLower(strings.TrimSpace(settings.TunStack))
+	switch settings.TunStack {
+	case "", "system", "gvisor", "mixed":
+	default:
+		return AppSettings{}, errors.New("TUN 栈只能是 system、gvisor 或 mixed")
+	}
+	if settings.TunMTU != 0 && (settings.TunMTU < 576 || settings.TunMTU > 9000) {
+		return AppSettings{}, errors.New("TUN MTU 须在 576–9000 之间，或留空使用配置原值")
 	}
 	return settings, nil
 }

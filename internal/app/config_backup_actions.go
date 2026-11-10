@@ -14,9 +14,12 @@ func (a *App) createConfigurationBackupNow() {
 	a.busy = true
 	a.status = "正在创建配置文件备份…"
 	go func() {
-		a.syncMu.Lock()
-		path, err := createConfigurationBackup(a.engine.Store.Root)
-		a.syncMu.Unlock()
+		var path string
+		var err error
+		_ = a.networkRunner.Do("创建配置备份", func() error {
+			path, err = createConfigurationBackup(a.engine.Store.Root)
+			return err
+		})
 		a.win.Update(func() {
 			a.busy = false
 			if err != nil {
@@ -45,9 +48,10 @@ func (a *App) exportConfigurationBackup() {
 			Filters: []mygo.FileFilter{{Name: "Net Router 配置备份", Extensions: []string{"zip"}}},
 		})
 		if err == nil && destination != "" {
-			a.syncMu.Lock()
-			err = writeConfigurationBundle(a.engine.Store.Root, destination)
-			a.syncMu.Unlock()
+			_ = a.networkRunner.Do("导出配置", func() error {
+				err = writeConfigurationBundle(a.engine.Store.Root, destination)
+				return err
+			})
 		}
 		a.win.Update(func() {
 			a.busy = false
@@ -79,18 +83,19 @@ func (a *App) importConfigurationBackup() {
 		var syncResult ConfigurationSyncResult
 		var syncErr error
 		if err == nil && len(paths) > 0 {
-			a.syncMu.Lock()
-			safetyBackup, err = restoreConfigurationBundle(a.engine.Store.Root, paths[0])
-			if err == nil {
-				scheme, loadErr := a.schemeStore.Load()
-				if loadErr != nil {
-					syncErr = loadErr
-				} else if scheme != nil {
-					syncResult, syncErr = a.synchronizeSavedSchemeLocked(true, true)
-					syncErr = configurationApplyError(syncResult, syncErr, profileConfigured(*scheme))
+			_ = a.networkRunner.Do("导入配置", func() error {
+				safetyBackup, err = restoreConfigurationBundle(a.engine.Store.Root, paths[0])
+				if err == nil {
+					scheme, loadErr := a.schemeStore.Load()
+					if loadErr != nil {
+						syncErr = loadErr
+					} else if scheme != nil {
+						syncResult, syncErr = a.synchronizeSavedSchemeLocked(true, true)
+						syncErr = configurationApplyError(syncResult, syncErr, profileConfigured(*scheme))
+					}
 				}
-			}
-			a.syncMu.Unlock()
+				return nil
+			})
 		}
 		a.win.Update(func() {
 			a.busy = false

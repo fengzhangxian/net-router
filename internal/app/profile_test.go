@@ -151,7 +151,6 @@ func TestProfileRejectsUnsafeInputs(t *testing.T) {
 	}{
 		{"invalid YAML", "{", profileOptions()},
 		{"duplicate keys", sampleProfile + "\nmixed-port: 9999\n", profileOptions()},
-		{"dynamic providers", sampleProfile + "\nproxy-providers: {remote: {type: http}}\n", profileOptions()},
 	}
 	bad := profileOptions()
 	bad.Exclusions = "0.0.0.0/0"

@@ -43,6 +43,7 @@ type App struct {
 	priority               *network.PriorityPlan
 	agreed                 bool
 	preview                string
+	applyPreview           applyPreviewState
 	routeNIC               string
 	prefix                 string
 	gateway                string
@@ -52,8 +53,15 @@ type App struct {
 	routeState             ui.ListState
 	source                 string
 	subscriptionURL        string
+	subscriptions          []SubscriptionSource
+	subscriptionFormName   string
+	subscriptionFormURL    string
+	subscriptionFormSource string
+	subscriptionDiff       string
 	subscriptionInfo       string
 	companyDNS             string
+	companyDNSManual       bool
+	subscriptionEditing    int
 	exclusions             string
 	profileReady           bool
 	profileInfo            string
@@ -78,6 +86,9 @@ type App struct {
 	domainState            ui.ListState
 	programs               []ProgramRule
 	programProcess         string
+	programPath            string
+	programSHA256          string
+	programPublisher       string
 	programMode            string
 	programProxyGroup      string
 	programFilter          string
@@ -99,6 +110,8 @@ type App struct {
 	forceReloadUnchanged   bool
 	protectProxyEgress     bool
 	blockIPv6Egress        bool
+	ipv6GuardStatus        string
+	ipv6GuardItem          *mygo.MenuItem
 	autoStartFlClash       bool
 	flClashExePath         string
 	autoConnectWifi        bool
@@ -107,6 +120,8 @@ type App struct {
 	dnsSettings            DNSSettings
 	subscriptionInterval   string
 	profileOverrides       string
+	tunMTU                 string
+	tunStack               string
 	proxyGroups            []string
 	topologyFilter         string
 	topologyRows           []TopologyRow
@@ -128,9 +143,20 @@ type App struct {
 	showAdvanced           bool
 	showConfigOverrides    bool
 	configBackupInfo       string
+	diagnosticReport       DiagnosticReport
+	diagnosticRunning      bool
+	speedURL               string
+	speedProbe             SpeedProbe
+	mtuHost                string
+	mtuResult              string
+	simulationInput        string
+	simulationKind         string
+	simulationResult       SimulationResult
+	simulationRunning      bool
 	syncWarnings           []string
 	lastSync               string
-	syncMu                 sync.Mutex
+	networkRunner          *serialRunner
+	startupMu              sync.Mutex
 	routeWatchMu           sync.Mutex
 	topologyWatchMu        sync.Mutex
 	runtimeStateMu         sync.RWMutex
@@ -144,6 +170,7 @@ const (
 	pageDomainRouting
 	pageRules
 	pageDiagnostics
+	pageNetworkDiagnostics
 	pageDNS
 	pageSettings
 )
@@ -165,7 +192,11 @@ func newApp(e Engine) *App {
 		appSettingsStore:   AppSettingsStore{Root: e.Store.Root},
 		autoApply:          true, status: "正在读取本机网络…", routeMetric: "10",
 		exclusions: defaultExclusions, profileInfo: "配置订阅后，软件会动态生成并加载 Net Router 运行配置。",
-		ruleAutoNetwork: true, configBackupInfo: latestConfigurationBackupInfo(e.Store.Root),
+		ruleAutoNetwork: true, subscriptionEditing: -1, configBackupInfo: latestConfigurationBackupInfo(e.Store.Root),
+		networkRunner:  newSerialRunner(),
+		speedURL:       "https://speed.cloudflare.com/__down?bytes=5000000",
+		mtuHost:        "www.baidu.com",
+		simulationKind: "自动",
 	}
 }
 
@@ -243,6 +274,7 @@ func (a *App) refresh() {
 			a.snapshot = s
 			a.backups = backups
 			a.lastRefresh = time.Now().Format("15:04:05")
+			a.refreshCompanyDNSDisplay()
 			a.priority = nil
 			a.routePlan = nil
 			a.agreed = false
@@ -341,7 +373,8 @@ func (a *App) addProgramRule() {
 		return
 	}
 	rule := ProgramRule{
-		Process: a.programProcess, Mode: a.programMode, ProxyGroup: a.programProxyGroup,
+		Process: a.programProcess, Path: a.programPath, SHA256: a.programSHA256, Publisher: a.programPublisher,
+		Mode: a.programMode, ProxyGroup: a.programProxyGroup,
 		Enabled: true,
 	}
 	if rule.Mode == "proxy" && rule.ProxyGroup == "" {
@@ -353,9 +386,35 @@ func (a *App) addProgramRule() {
 		return
 	}
 	rule = normalized[0]
+	if rule.Path != "" {
+		a.busy = true
+		a.status = "正在校验程序文件与签名…"
+		go func() {
+			verifyErr := verifyProgramRule(rule)
+			a.win.Update(func() {
+				a.busy = false
+				if verifyErr != nil {
+					a.status = "添加程序分流失败：" + verifyErr.Error()
+					return
+				}
+				latest, loadErr := a.routingPolicyStore.Load()
+				if loadErr != nil {
+					a.status = loadErr.Error()
+					return
+				}
+				a.saveVerifiedProgramRule(latest, rule)
+			})
+		}()
+		return
+	}
+	a.saveVerifiedProgramRule(policy, rule)
+}
+
+func (a *App) saveVerifiedProgramRule(policy NetworkPolicy, rule ProgramRule) {
+	var err error
 	replaced := false
 	for index := range policy.Programs {
-		if strings.EqualFold(policy.Programs[index].Process, rule.Process) {
+		if programRuleKey(policy.Programs[index]) == programRuleKey(rule) {
 			rule.ID = policy.Programs[index].ID
 			rule.CreatedAt = policy.Programs[index].CreatedAt
 			policy.Programs[index] = rule
@@ -377,6 +436,9 @@ func (a *App) addProgramRule() {
 	}
 	a.programs = policy.Programs
 	a.programProcess = ""
+	a.programPath = ""
+	a.programSHA256 = ""
+	a.programPublisher = ""
 	a.status = "程序分流规则已保存，正在重新应用网络配置…"
 	a.applyRuleChanges()
 }
@@ -590,19 +652,26 @@ func (a *App) deleteSelectedProgramRule() {
 }
 
 func (a *App) loadSchemeProfile(scheme DesktopScheme) {
-	if scheme.SubscriptionURL != "" {
-		a.subscriptionURL = scheme.SubscriptionURL
-		a.profileReady = true
-		a.profileInfo = "已配置动态订阅。"
+	a.subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
+	if len(a.subscriptions) == 0 {
+		a.subscriptions = legacySubscriptionSources(scheme)
 	}
-	if scheme.ProfileSource != "" {
-		a.source = scheme.ProfileSource
-		a.profileReady = true
-		a.profileInfo = "已加载本地代理配置。"
+	if primary := primarySubscriptionSource(a.subscriptions); primary != nil {
+		if primary.URL != "" {
+			a.subscriptionURL = primary.URL
+			a.profileReady = true
+			a.profileInfo = fmt.Sprintf("已配置 %d 个订阅源。", len(a.subscriptions))
+		}
+		if primary.ProfileSource != "" {
+			a.source = primary.ProfileSource
+			a.profileReady = true
+			a.profileInfo = "已加载本地代理配置。"
+		}
 	}
-	if scheme.CompanyDNS != "" {
-		a.companyDNS = scheme.CompanyDNS
+	if scheme.CompanyDNS != "" || !scheme.CompanyDNSManual {
+		a.companyDNS = effectiveCompanyDNS(scheme, a.snapshot, a.currentModeOrDefault(scheme))
 	}
+	a.companyDNSManual = scheme.CompanyDNSManual
 	if scheme.ProfileExclusions != "" {
 		a.exclusions = scheme.ProfileExclusions
 	}
@@ -618,13 +687,7 @@ func (a *App) bindRuleDefaults() {
 }
 
 func firstIPv4DNS(adapter network.Adapter) string {
-	for _, value := range adapter.DNS {
-		if address, err := netip.ParseAddr(strings.TrimSpace(value)); err == nil &&
-			address.Is4() && !address.IsLoopback() && !address.IsUnspecified() {
-			return address.String()
-		}
-	}
-	return ""
+	return firstUsableIPv4DNS(adapter.DNS)
 }
 
 func (a *App) applyAppSettings(settings AppSettings) {
@@ -639,6 +702,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.forceReloadUnchanged = settings.ForceReloadUnchanged
 	a.protectProxyEgress = settings.ProtectProxyEgress
 	a.blockIPv6Egress = settings.BlockIPv6Egress
+	a.refreshIPv6GuardStatus()
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
@@ -646,6 +710,12 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.wifiLocationAllowed = wifiLocationUsable()
 	a.subscriptionInterval = strconv.Itoa(settings.SubscriptionIntervalMinutes)
 	a.profileOverrides = settings.ProfileOverrides
+	if settings.TunMTU > 0 {
+		a.tunMTU = strconv.Itoa(settings.TunMTU)
+	} else {
+		a.tunMTU = ""
+	}
+	a.tunStack = settings.TunStack
 	a.dnsSettings = defaultDNSSettings()
 	if settings.DNS != nil {
 		a.dnsSettings = *settings.DNS
@@ -762,6 +832,21 @@ func (a *App) saveAppSettings() {
 		a.status = err.Error()
 		return
 	}
+	tunMTU := 0
+	if value := strings.TrimSpace(a.tunMTU); value != "" {
+		tunMTU, err = strconv.Atoi(value)
+		if err != nil || tunMTU < 576 || tunMTU > 9000 {
+			a.status = "TUN MTU 须在 576–9000 之间，或留空"
+			return
+		}
+	}
+	tunStack := strings.ToLower(strings.TrimSpace(a.tunStack))
+	switch tunStack {
+	case "", "system", "gvisor", "mixed":
+	default:
+		a.status = "TUN 栈只能是 system、gvisor 或 mixed"
+		return
+	}
 	dns := a.appSettings.DNS
 	settings := AppSettings{
 		Version: 1, WiredDisplayName: a.wiredDisplayName, WifiDisplayName: a.wifiDisplayName,
@@ -771,6 +856,8 @@ func (a *App) saveAppSettings() {
 		SubscriptionIntervalMinutes: interval,
 		ProtectProxyEgress:          a.protectProxyEgress,
 		BlockIPv6Egress:             a.blockIPv6Egress,
+		TunMTU:                      tunMTU,
+		TunStack:                    tunStack,
 		AutoStartFlClash:            a.autoStartFlClash,
 		FlClashExePath:              a.flClashExePath,
 		AutoConnectWifi:             a.autoConnectWifi,
@@ -793,6 +880,11 @@ func (a *App) saveAppSettings() {
 		}
 		if scheme == nil {
 			return nil
+		}
+		scheme.CompanyDNS = a.companyDNS
+		scheme.CompanyDNSManual = a.companyDNSManual
+		if err := a.schemeStore.Save(*scheme); err != nil {
+			return err
 		}
 		result, err := a.synchronizeSavedScheme(false, true)
 		return configurationApplyError(result, err, profileConfigured(*scheme))
@@ -1008,7 +1100,7 @@ func topologyConnectionEgress(connection flClashConnection, snapshot network.Sna
 func loadProxyGroups(dataRoot string) []string {
 	seen := make(map[string]bool)
 	groups := []string{}
-	for _, name := range []string{"flclash-split-runtime.yaml", "flclash-wired-runtime.yaml"} {
+	for _, name := range []string{"flclash-split-runtime.yaml", "flclash-wired-runtime.yaml", "flclash-wifi-runtime.yaml"} {
 		raw, err := os.ReadFile(filepath.Join(dataRoot, name))
 		if err != nil {
 			continue
@@ -1120,35 +1212,60 @@ func (a *App) wifiAdapterForMode(mode string) (network.Adapter, error) {
 	return network.Adapter{}, err
 }
 
-func (a *App) applyMode(mode string) {
+// wiredAdapterForApply resolves the wired adapter used for a manual apply.
+// A disconnected wired adapter can disappear from the snapshot while the
+// wireless line still works, so fall back to the saved scheme identity.
+func (a *App) wiredAdapterForApply() (network.Adapter, error) {
 	wired, err := a.named(a.wired)
+	if err == nil {
+		return wired, nil
+	}
+	if a.scheme != nil && (a.scheme.WiredID != "" || a.scheme.WiredName != "") {
+		return network.Adapter{ID: a.scheme.WiredID, Name: a.scheme.WiredName}, nil
+	}
+	return network.Adapter{}, err
+}
+
+func (a *App) applyMode(mode string) {
+	// The temporary wireless mode is never stored as the user's selection.
+	persistedMode := mode
+	if persistedMode == "wifi" {
+		persistedMode = "split"
+		if a.scheme != nil && (a.scheme.Mode == "split" || a.scheme.Mode == "wired") {
+			persistedMode = a.scheme.Mode
+		}
+	}
+	wired, err := a.wiredAdapterForApply()
 	if err != nil {
 		a.status = err.Error()
 		return
 	}
-	if strings.TrimSpace(a.companyDNS) == "" {
-		a.companyDNS = firstIPv4DNS(wired)
-	}
-	wifi, wifiErr := a.wifiAdapterForMode(mode)
-	if mode == "split" {
+	a.refreshCompanyDNSDisplay()
+	wifi, wifiErr := a.wifiAdapterForMode(persistedMode)
+	if persistedMode == "split" {
 		if wifiErr != nil {
 			a.status = "智能分流需要连接并选择备用无线网卡"
 			return
 		}
-		if _, err = network.MakePriorityPlan(a.snapshot, wired.ID, wifi.ID); err != nil {
-			a.status = "当前网络不能启用智能分流：" + err.Error()
-			return
+		// With the wired adapter not carrying traffic the wireless line
+		// temporarily takes over, so there is no priority plan to validate yet.
+		if adapterCarriesTraffic(a.snapshot, wired.ID) {
+			if _, err = network.MakePriorityPlan(a.snapshot, wired.ID, wifi.ID); err != nil {
+				a.status = "当前网络不能启用智能分流：" + err.Error()
+				return
+			}
 		}
 	}
 	profileMode := "local"
-	if strings.TrimSpace(a.subscriptionURL) != "" {
+	if primary := primarySubscriptionSource(a.subscriptions); primary != nil && primary.URL != "" {
 		profileMode = "subscription"
 	}
 	scheme := DesktopScheme{
-		ID: "default", Name: modeName(mode), Mode: mode, Enabled: true,
+		ID: "default", Name: modeName(persistedMode), Mode: persistedMode, Enabled: true,
 		WiredID: wired.ID, WiredName: wired.Name, WifiID: wifi.ID, WifiName: wifi.Name,
 		ProfileMode: profileMode, SubscriptionURL: a.subscriptionURL, ProfileSource: a.source,
-		CompanyDNS: a.companyDNS, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
+		Subscriptions: append([]SubscriptionSource(nil), a.subscriptions...),
+		CompanyDNS:    a.companyDNS, CompanyDNSManual: a.companyDNSManual, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
 	}
 	if err = a.schemeStore.Save(scheme); err != nil {
 		a.status = "保存网络方案失败：" + err.Error()
@@ -1166,29 +1283,28 @@ func (a *App) applyMode(mode string) {
 		return
 	}
 	a.operation("应用"+scheme.Name, func() error {
-		snapshot, err := a.engine.Net.Snapshot()
-		if err != nil {
-			return err
-		}
-		if mode == "split" {
-			plan, planErr := network.MakePriorityPlan(snapshot, wired.ID, wifi.ID)
-			if planErr != nil {
-				return planErr
+		err := a.networkRunner.Do("应用网络方案", func() error {
+			snapshot, err := a.engine.Net.Snapshot()
+			if err != nil {
+				return err
 			}
-			err = a.engine.ApplyPriority(plan)
-		} else {
-			err = a.engine.ApplyAdapterMetric(wired.ID, 1)
-		}
-		if err != nil {
-			return err
-		}
-		effective := scheme
-		settings, settingsErr := a.appSettingsStore.Load()
-		if settingsErr != nil {
-			return settingsErr
-		}
-		effective.Mode, _ = resolveEffectiveMode(a.engine.Store.Root, effective, snapshot, settings)
-		_, err = a.runConfigurationSync(effective, snapshot, true, scheme.Mode, true)
+			effective := scheme
+			settings, settingsErr := a.appSettingsStore.Load()
+			if settingsErr != nil {
+				return settingsErr
+			}
+			if !hasUsableLine(snapshot, scheme) {
+				return errors.New("暂无可用网络：请连接有线或 Wi-Fi 后重试")
+			}
+			effective.Mode, _ = resolveEffectiveMode(a.engine.Store.Root, effective, snapshot, settings)
+			sync := func() error {
+				_, syncErr := a.syncConfigurationLocked(effective, snapshot, true, scheme.Mode, true)
+				return syncErr
+			}
+			// The temporary wireless mode leaves NIC metrics untouched so the
+			// persisted mode can resume once the wired line recovers.
+			return a.applyModeMetrics(scheme, snapshot, effective.Mode, sync)
+		})
 		if err != nil {
 			return err
 		}
@@ -1200,6 +1316,43 @@ func (a *App) applyMode(mode string) {
 		a.startRouteWatch()
 		return nil
 	})
+}
+
+// applyModeMetrics applies the NIC priority required by a mode and runs sync
+// afterwards. The temporary wireless mode never touches metrics. Metric
+// changes are rolled back when sync fails so a failed recovery cannot leave
+// the persisted mode half-applied.
+func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, mode string, sync func() error) error {
+	switch mode {
+	case "wifi":
+		return sync()
+	case "wired":
+		original, err := snapshot.Adapter(scheme.WiredID)
+		if err != nil {
+			return err
+		}
+		return applyWithMetricRollback(original, a.engine.Net.SetMetric, func() error {
+			if metricErr := a.engine.ApplyAdapterMetric(scheme.WiredID, 1); metricErr != nil {
+				return metricErr
+			}
+			return sync()
+		})
+	default:
+		original, err := snapshot.Adapter(scheme.WiredID)
+		if err != nil {
+			return err
+		}
+		return applyWithMetricRollback(original, a.engine.Net.SetMetric, func() error {
+			plan, planErr := network.MakePriorityPlan(snapshot, scheme.WiredID, scheme.WifiID)
+			if planErr != nil {
+				return planErr
+			}
+			if metricErr := a.engine.ApplyPriority(plan); metricErr != nil {
+				return metricErr
+			}
+			return sync()
+		})
+	}
 }
 
 func (a *App) waitAndApplyScheme() {
@@ -1243,6 +1396,12 @@ func (a *App) waitAndApplyScheme() {
 				err = settingsErr
 			} else {
 				s = a.prepareStartupNetwork(effective, s, settings)
+				if !hasUsableLine(s, effective) {
+					logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用：暂无可承载流量的网络，等待恢复")
+					a.setAutoStatus("暂无可用网络，等待网络恢复后自动应用", false)
+					time.Sleep(2 * time.Second)
+					continue
+				}
 				var fallbackReason string
 				effective.Mode, fallbackReason = resolveEffectiveMode(a.engine.Store.Root, effective, s, settings)
 				if fallbackReason != "" {
@@ -1253,19 +1412,21 @@ func (a *App) waitAndApplyScheme() {
 			if effective.Mode != scheme.Mode {
 				modeNote = modeName(effective.Mode) + "（自动回退）"
 			}
-			switch effective.Mode {
-			case "wired":
-				err = a.engine.ApplyAdapterMetric(scheme.WiredID, 1)
-			default:
-				var plan network.PriorityPlan
-				plan, err = network.MakePriorityPlan(s, scheme.WiredID, scheme.WifiID)
-				if err == nil {
-					err = a.engine.ApplyPriority(plan)
-				}
-			}
 			if err == nil {
-				result, syncErr := SyncConfiguration(a.engine.Store.Root, effective, s, false, scheme.Mode)
-				err = syncErr
+				// Metrics and sync run as one serial command so a network-event
+				// inspection cannot interleave its own metric changes.
+				var result ConfigurationSyncResult
+				err = a.networkRunner.Do("启动应用网络方案", func() error {
+					fresh, snapErr := a.engine.Net.Snapshot()
+					if snapErr != nil {
+						return snapErr
+					}
+					return a.applyModeMetrics(*scheme, fresh, effective.Mode, func() error {
+						var syncErr error
+						result, syncErr = a.syncConfigurationLocked(effective, fresh, false, scheme.Mode, false)
+						return syncErr
+					})
+				})
 				if err == nil {
 					a.runtimeStateMu.Lock()
 					a.effectiveMode = effective.Mode
@@ -1303,7 +1464,10 @@ func (a *App) waitAndApplyScheme() {
 		time.Sleep(2 * time.Second)
 	}
 	logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用等待网络超时")
-	a.setAutoStatus("启动自动应用等待超时：请连接有线和 Wi-Fi 后重试", false)
+	// Keep watching: the network may come back after the startup window and
+	// the inspection applies the saved scheme as soon as a line is usable.
+	a.startRouteWatch()
+	a.setAutoStatus("启动自动应用等待超时：请连接网络后重试", false)
 }
 
 // fixWifiLocationAccess grants desktop applications the location permission
@@ -1329,11 +1493,21 @@ func (a *App) fixWifiLocationAccess() {
 	a.status = "已开启位置服务并重启无线服务，现在可以自动连接无线网络"
 }
 
+// startupNeedsWifi reports whether startup should bring the wireless line
+// and the proxy client online. A wired scheme that is currently offline also
+// needs the wireless line so the temporary wifi mode can take over.
+func startupNeedsWifi(scheme DesktopScheme, snapshot network.Snapshot) bool {
+	if scheme.Mode == "split" || scheme.Mode == "wifi" {
+		return true
+	}
+	return !adapterCarriesTraffic(snapshot, scheme.WiredID)
+}
+
 // prepareStartupNetwork brings the wireless line and the proxy client online
 // right after a login, so a fresh boot reaches the configured scheme instead
 // of falling back to the wired line.
 func (a *App) prepareStartupNetwork(scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings) network.Snapshot {
-	if scheme.Mode != "split" {
+	if !startupNeedsWifi(scheme, snapshot) {
 		return snapshot
 	}
 	if ssid := strings.TrimSpace(settings.WifiAutoConnectSSID); settings.AutoConnectWifi && ssid != "" {
@@ -1365,6 +1539,21 @@ func (a *App) prepareStartupNetwork(scheme DesktopScheme, snapshot network.Snaps
 	return snapshot
 }
 
+// forwardingGuardSettings decides how inspection handles the egress guard for
+// the effective mode. In the temporary wireless mode the wired path must not
+// stay protected; when the wired adapter is gone the saved forwarding state is
+// kept untouched because restoring it needs that adapter.
+func forwardingGuardSettings(settings AppSettings, scheme DesktopScheme, snapshot network.Snapshot, mode string) (AppSettings, bool) {
+	if mode != "wifi" {
+		return settings, false
+	}
+	if _, err := snapshot.Adapter(scheme.WiredID); err != nil {
+		return settings, true
+	}
+	settings.ProtectProxyEgress = false
+	return settings, false
+}
+
 func (a *App) startRouteWatch() {
 	a.routeWatchMu.Lock()
 	if a.routeWatch {
@@ -1374,94 +1563,187 @@ func (a *App) startRouteWatch() {
 	a.routeWatch = true
 	a.routeWatchMu.Unlock()
 	go func() {
-		ticker := time.NewTicker(20 * time.Second)
+		watcher, watchErr := network.NewChangeWatcher()
+		var events <-chan struct{}
+		if watchErr == nil {
+			defer watcher.Close()
+			events = watcher.Events()
+			logging.AppendRuntimeLog(a.engine.Store.Root, "网络变更事件监听已启动")
+		} else {
+			logging.AppendRuntimeLog(a.engine.Store.Root, "网络变更事件监听启动失败："+watchErr.Error())
+		}
+		interval := 20 * time.Second
+		if events != nil {
+			interval = 60 * time.Second
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		const offlineStatus = "暂无可用网络，等待网络恢复"
+		// An inspection changes routes and may reload FlClash, which itself
+		// raises route events. Keep event-driven inspections at least this far
+		// apart so they cannot keep re-triggering each other.
+		const minEventInterval = 10 * time.Second
 		lastHealthError := ""
 		nextSubscriptionAttempt := time.Time{}
 		nextWifiAttempt := time.Time{}
-		for range ticker.C {
+		lastInspection := time.Time{}
+		for {
+			select {
+			case <-ticker.C:
+			case <-events:
+				wait := 1500 * time.Millisecond
+				if remaining := minEventInterval - time.Since(lastInspection); remaining > wait {
+					wait = remaining
+				}
+				time.Sleep(wait)
+			drainEvents:
+				for {
+					select {
+					case <-events:
+					default:
+						break drainEvents
+					}
+				}
+			}
+			lastInspection = time.Now()
 			func() {
-				a.syncMu.Lock()
-				defer a.syncMu.Unlock()
-				snapshot, err := a.engine.Net.Snapshot()
-				if err != nil || !snapshot.Elevated {
-					return
-				}
-				scheme, schemeErr := a.schemeStore.Load()
-				settings, settingsErr := a.appSettingsStore.Load()
-				if schemeErr != nil {
-					err = schemeErr
-				} else if settingsErr != nil {
-					err = settingsErr
-				} else if scheme == nil || !scheme.Enabled {
-					err = errors.New("没有已启用的网络方案")
-				}
-				if err == nil {
-					if guardErr := protectConfiguredEgress(a.engine.Store.Root, settings, *scheme, snapshot); guardErr != nil {
-						a.setAutoStatus(guardErr.Error(), false)
-						return
+				_ = a.networkRunner.Do("网络巡检", func() error {
+					snapshot, err := a.engine.Net.Snapshot()
+					if err != nil || !snapshot.Elevated {
+						return nil
 					}
-					desiredMode, fallbackReason := resolveEffectiveMode(a.engine.Store.Root, *scheme, snapshot, settings)
-					if guardErr := protectIPv6Egress(a.engine.Store.Root, settings, desiredMode, *scheme, snapshot); guardErr != nil {
-						a.setAutoStatus(guardErr.Error(), false)
-						return
+					scheme, schemeErr := a.schemeStore.Load()
+					settings, settingsErr := a.appSettingsStore.Load()
+					if schemeErr != nil {
+						err = schemeErr
+					} else if settingsErr != nil {
+						err = settingsErr
+					} else if scheme == nil || !scheme.Enabled {
+						err = errors.New("没有已启用的网络方案")
 					}
-					if scheme.Mode == "split" && fallbackReason != "" && settings.AutoConnectWifi &&
-						strings.TrimSpace(settings.WifiAutoConnectSSID) != "" && time.Now().After(nextWifiAttempt) {
-						adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
-						if adapterErr != nil || !adapter.Up {
-							nextWifiAttempt = time.Now().Add(60 * time.Second)
-							if err := connectWifiProfile(settings.WifiAutoConnectSSID, scheme.WifiID); err != nil {
-								logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+err.Error())
+					if err == nil {
+						if !hasUsableLine(snapshot, *scheme) {
+							// Neither line can carry traffic. Reconnecting Wi-Fi is
+							// the only local remedy; applying a configuration now
+							// would only produce misleading failures.
+							if settings.AutoConnectWifi && strings.TrimSpace(settings.WifiAutoConnectSSID) != "" &&
+								time.Now().After(nextWifiAttempt) {
+								nextWifiAttempt = time.Now().Add(60 * time.Second)
+								if connectErr := connectWifiProfile(settings.WifiAutoConnectSSID, scheme.WifiID); connectErr != nil {
+									logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+connectErr.Error())
+								}
+							}
+							if offlineStatus != lastHealthError {
+								lastHealthError = offlineStatus
+								a.setAutoStatus(offlineStatus, false)
+							}
+							return nil
+						}
+						desiredMode, fallbackReason := resolveEffectiveMode(a.engine.Store.Root, *scheme, snapshot, settings)
+						guardSettings, skipGuard := forwardingGuardSettings(settings, *scheme, snapshot, desiredMode)
+						if !skipGuard {
+							if guardErr := protectConfiguredEgress(a.engine.Store.Root, guardSettings, *scheme, snapshot); guardErr != nil {
+								a.setAutoStatus(guardErr.Error(), false)
+								return nil
 							}
 						}
-					}
-					if desiredMode != a.currentEffectiveMode() || managedRoutesMissing(a.engine.Store.Root, snapshot) {
-						result, syncErr := a.synchronizeSavedSchemeLocked(false, false)
-						err = syncErr
-						if err == nil {
-							lastHealthError = ""
-							switch result.FallbackReason {
-							case "":
-								a.setAutoStatus(fmt.Sprintf("网络变化后已重新计算并应用 %d 条专用路由", result.ManagedRoutes), false)
-							default:
-								a.setAutoStatus(result.FallbackReason, false)
+						if guardErr := protectIPv6EgressFor(a.engine.Store.Root, settings, desiredMode, scheme.Mode, *scheme, snapshot); guardErr != nil {
+							a.setAutoStatus(guardErr.Error(), false)
+							return nil
+						}
+						if scheme.Mode == "split" && fallbackReason != "" && settings.AutoConnectWifi &&
+							strings.TrimSpace(settings.WifiAutoConnectSSID) != "" && time.Now().After(nextWifiAttempt) {
+							adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
+							if adapterErr != nil || !adapter.Up {
+								nextWifiAttempt = time.Now().Add(60 * time.Second)
+								if err := connectWifiProfile(settings.WifiAutoConnectSSID, scheme.WifiID); err != nil {
+									logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+err.Error())
+								}
 							}
 						}
-					} else {
-						var repaired int
-						repaired, err = EnsureManagedRoutes(a.engine.Store.Root, snapshot)
-						if err == nil && repaired > 0 {
-							lastHealthError = ""
-							a.setAutoStatus(fmt.Sprintf("已自动恢复 %d 条网络专用路由", repaired), false)
-						}
-						if err == nil && desiredMode == "split" {
-							err = a.verifyAndReloadFlClashRuntime(snapshot)
-						}
-						if err == nil && settings.AutoUpdateSubscription && subscriptionUpdateDue(*scheme, settings) && time.Now().After(nextSubscriptionAttempt) {
-							nextSubscriptionAttempt = time.Now().Add(5 * time.Minute)
-							var update ConfigurationSyncResult
-							update, err = a.synchronizeSavedSchemeLocked(true, true)
-							if err == nil && !update.DidFetchProfile {
-								err = fmt.Errorf("订阅更新未成功，保留可用配置，5 分钟后重试：%s", strings.Join(update.Warnings, "；"))
+						previousMode := a.currentEffectiveMode()
+						if desiredMode != previousMode || managedRoutesMissing(a.engine.Store.Root, snapshot) {
+							var result ConfigurationSyncResult
+							var syncErr error
+							sync := func() error {
+								var innerErr error
+								result, innerErr = a.synchronizeSavedSchemeLocked(false, false)
+								return innerErr
 							}
+							if desiredMode != "wifi" && previousMode != desiredMode {
+								// Entering a physical mode (including recovery from
+								// the temporary wireless line): apply that mode's
+								// NIC priority before syncing, and roll it back if
+								// the sync fails.
+								// Re-read the network: DHCP and FlClash keep adding
+								// routes right after a cable returns, and a stale
+								// fingerprint would make the priority change fail.
+								fresh, snapErr := a.engine.Net.Snapshot()
+								if snapErr != nil {
+									fresh = snapshot
+								}
+								syncErr = a.applyModeMetrics(*scheme, fresh, desiredMode, sync)
+							} else {
+								syncErr = sync()
+							}
+							err = syncErr
 							if err == nil {
-								a.setAutoStatus("订阅已按计划自动更新并应用", false)
+								lastHealthError = ""
+								switch {
+								case result.FallbackReason != "":
+									a.setAutoStatus(result.FallbackReason, false)
+								case previousMode == "wifi" && desiredMode != "wifi":
+									a.setAutoStatus("有线线路已恢复，已回到"+modeName(desiredMode), false)
+								default:
+									a.setAutoStatus(fmt.Sprintf("网络变化后已重新计算并应用 %d 条专用路由", result.ManagedRoutes), false)
+								}
+							}
+						} else {
+							var repaired int
+							repaired, err = EnsureManagedRoutes(a.engine.Store.Root, snapshot)
+							if err == nil && repaired > 0 {
+								lastHealthError = ""
+								a.setAutoStatus(fmt.Sprintf("已自动恢复 %d 条网络专用路由", repaired), false)
+							} else if err == nil && lastHealthError == offlineStatus {
+								// The network came back in the same mode; clear the
+								// stale "no network" status.
+								lastHealthError = ""
+								a.setAutoStatus("网络已恢复，"+modeName(desiredMode)+"继续运行", false)
+							}
+							if err == nil && (desiredMode == "split" || desiredMode == "wifi") {
+								err = a.verifyAndReloadFlClashRuntime(snapshot, desiredMode)
+							}
+							if err == nil && settings.AutoUpdateSubscription && !subscriptionPinnedForScheme(a.engine.Store.Root, *scheme) &&
+								subscriptionUpdateDue(*scheme, settings) && time.Now().After(nextSubscriptionAttempt) {
+								nextSubscriptionAttempt = time.Now().Add(5 * time.Minute)
+								var update ConfigurationSyncResult
+								update, err = a.synchronizeSavedSchemeLocked(true, true)
+								if err == nil && !update.DidFetchProfile {
+									err = fmt.Errorf("订阅更新未成功，保留可用配置，5 分钟后重试：%s", strings.Join(update.Warnings, "；"))
+								}
+								if err == nil {
+									a.setAutoStatus("订阅已按计划自动更新并应用", false)
+								}
 							}
 						}
+						if err == nil && fallbackReason != "" && lastHealthError != fallbackReason {
+							lastHealthError = fallbackReason
+							message := fallbackStatusMessage(desiredMode, fallbackReason)
+							if desiredMode == "wifi" {
+								message = wifiFallbackMessage(scheme.Mode)
+							}
+							a.setAutoStatus(message, false)
+						}
 					}
-					if err == nil && fallbackReason != "" && lastHealthError != fallbackReason {
-						lastHealthError = fallbackReason
-						a.setAutoStatus("主线路正在临时承载："+fallbackReason, false)
+					if err != nil {
+						message := err.Error()
+						if message != lastHealthError {
+							lastHealthError = message
+							a.setAutoStatus("网络自动巡检失败："+message, false)
+						}
 					}
-				}
-				if err != nil {
-					message := err.Error()
-					if message != lastHealthError {
-						lastHealthError = message
-						a.setAutoStatus("网络自动巡检失败："+message, false)
-					}
-				}
+					return nil
+				})
 			}()
 		}
 	}()
@@ -1489,7 +1771,11 @@ func (a *App) startTopologyWatch() {
 }
 
 func subscriptionUpdateDue(scheme DesktopScheme, settings AppSettings) bool {
-	if strings.TrimSpace(scheme.SubscriptionURL) == "" || settings.SubscriptionIntervalMinutes < 5 {
+	hasRemote := false
+	for _, source := range schemeSubscriptionSources(scheme, false) {
+		hasRemote = hasRemote || (source.Enabled && source.URL != "")
+	}
+	if !hasRemote || settings.SubscriptionIntervalMinutes < 5 {
 		return false
 	}
 	if scheme.LastProfileSync == "" {
@@ -1503,7 +1789,7 @@ func subscriptionUpdateDue(scheme DesktopScheme, settings AppSettings) bool {
 }
 
 func managedRoutesMissing(dataRoot string, snapshot network.Snapshot) bool {
-	state := loadProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName))
+	state := peekProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName))
 	for _, route := range state.Routes {
 		if !routeInSnapshot(snapshot, route) {
 			return true
@@ -1512,7 +1798,7 @@ func managedRoutesMissing(dataRoot string, snapshot network.Snapshot) bool {
 	return false
 }
 
-func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot) error {
+func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot, mode string) error {
 	flClashUp := false
 	for _, adapter := range snapshot.Adapters {
 		label := strings.ToLower(adapter.Name + " " + adapter.Description)
@@ -1528,19 +1814,9 @@ func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot) error {
 	if err != nil || scheme == nil || !profileConfigured(*scheme) {
 		return err
 	}
-	mode := scheme.Mode
-	if mode == "split" {
-		if wifi, readErr := snapshot.Adapter(scheme.WifiID); readErr != nil || !wifi.Up {
-			if scheme.FailoverToWired {
-				mode = "wired"
-			}
-		}
-	}
-	name := "flclash-split-runtime.yaml"
-	if mode == "wired" {
-		name = "flclash-wired-runtime.yaml"
-	}
-	path := filepath.Join(a.engine.Store.Root, name)
+	// Use the mode the inspection resolved so FlClash always runs the
+	// runtime that matches the applied metrics and routes.
+	path := filepath.Join(a.engine.Store.Root, flClashRuntimeName(mode))
 	if _, statErr := os.Stat(path); statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return nil
@@ -1551,9 +1827,13 @@ func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot) error {
 }
 
 func (a *App) synchronizeSavedScheme(forceFetch, forceFlClashReload bool) (ConfigurationSyncResult, error) {
-	a.syncMu.Lock()
-	defer a.syncMu.Unlock()
-	return a.synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload)
+	var result ConfigurationSyncResult
+	err := a.networkRunner.Do("同步方案", func() error {
+		var innerErr error
+		result, innerErr = a.synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload)
+		return innerErr
+	})
+	return result, err
 }
 
 func (a *App) synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload bool) (ConfigurationSyncResult, error) {
@@ -1577,28 +1857,45 @@ func (a *App) synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload bool) 
 	effective.Mode = mode
 	result, err := a.syncConfigurationLocked(effective, snapshot, forceFetch, scheme.Mode, forceFlClashReload)
 	if fallbackReason != "" {
-		result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载：" + fallbackReason
+		if mode == "wifi" {
+			result.FallbackReason = wifiFallbackMessage(scheme.Mode)
+		} else {
+			result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载：" + fallbackReason
+		}
 	}
 	return result, err
 }
 
 func (a *App) runConfigurationSync(scheme DesktopScheme, snapshot network.Snapshot, forceFetch bool, persistedMode string, forceFlClashReload bool) (ConfigurationSyncResult, error) {
-	a.syncMu.Lock()
-	defer a.syncMu.Unlock()
-	return a.syncConfigurationLocked(scheme, snapshot, forceFetch, persistedMode, forceFlClashReload)
+	var result ConfigurationSyncResult
+	err := a.networkRunner.Do("应用网络配置", func() error {
+		var innerErr error
+		result, innerErr = a.syncConfigurationLocked(scheme, snapshot, forceFetch, persistedMode, forceFlClashReload)
+		return innerErr
+	})
+	return result, err
 }
 
 func (a *App) syncConfigurationLocked(scheme DesktopScheme, snapshot network.Snapshot, forceFetch bool, persistedMode string, forceFlClashReload bool) (ConfigurationSyncResult, error) {
+	a.startupMu.Lock()
 	result, err := SyncConfigurationWithOptions(a.engine.Store.Root, scheme, snapshot, forceFetch, persistedMode, forceFlClashReload)
+	a.startupMu.Unlock()
+	a.win.Update(func() {
+		a.refreshIPv6GuardStatus()
+		a.syncStartupMenu()
+	})
 	if err == nil {
 		a.runtimeStateMu.Lock()
 		a.effectiveMode = scheme.Mode
 		a.runtimeStateMu.Unlock()
 	}
 	if persistedMode != "" && scheme.Mode != persistedMode {
-		if scheme.Mode == "wired" {
+		switch scheme.Mode {
+		case "wired":
 			result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载"
-		} else {
+		case "wifi":
+			result.FallbackReason = wifiFallbackMessage(persistedMode)
+		default:
 			result.FallbackReason = "已恢复到用户配置的智能分流模式"
 		}
 	}
@@ -1615,6 +1912,46 @@ func (a *App) currentEffectiveMode() string {
 	a.runtimeStateMu.RLock()
 	defer a.runtimeStateMu.RUnlock()
 	return a.effectiveMode
+}
+
+// currentModeOrDefault returns the mode traffic is actually using.
+func (a *App) currentModeOrDefault(scheme DesktopScheme) string {
+	if mode := a.currentEffectiveMode(); mode != "" {
+		return mode
+	}
+	if scheme.Mode != "" {
+		return scheme.Mode
+	}
+	return "split"
+}
+
+// refreshCompanyDNSDisplay shows the detected fallback DNS while automatic
+// mode is on. A manual value is left exactly as typed.
+func (a *App) refreshCompanyDNSDisplay() {
+	if a.companyDNSManual {
+		return
+	}
+	if dns := a.detectCompanyDNS(); dns != "" {
+		a.companyDNS = dns
+	}
+}
+
+func (a *App) detectCompanyDNS() string {
+	scheme := DesktopScheme{}
+	if a.scheme != nil {
+		scheme = *a.scheme
+	}
+	if scheme.WiredID == "" {
+		if adapter, err := a.named(a.wired); err == nil {
+			scheme.WiredID = adapter.ID
+		}
+	}
+	if scheme.WifiID == "" {
+		if adapter, err := a.named(a.wifi); err == nil {
+			scheme.WifiID = adapter.ID
+		}
+	}
+	return detectLineDNS(scheme, a.snapshot, a.currentModeOrDefault(scheme))
 }
 
 func (a *App) generateProfileNow() {
@@ -1646,9 +1983,10 @@ func (a *App) generateProfileNow() {
 		}
 		a.win.Update(func() {
 			a.subscriptionInfo = fmt.Sprintf(
-				"%d 节点 · %d 个代理组 · %d 条规则",
-				result.Summary.Nodes, result.Summary.Groups, result.Summary.Rules,
+				"%d 个订阅源 · %d 节点 · %d 个代理组 · %d 条规则",
+				result.Subscription.Sources, result.Summary.Nodes, result.Summary.Groups, result.Summary.Rules,
 			)
+			a.subscriptionDiff = subscriptionDiffSummary(result.Subscription.Diff)
 			a.profileInfo = "订阅已刷新，FlClash 内核已加载并校验通过。"
 			a.lastSync = result.CompletedAt
 		})
@@ -1657,48 +1995,97 @@ func (a *App) generateProfileNow() {
 }
 
 func modeName(mode string) string {
-	if mode == "wired" {
+	switch mode {
+	case "wired":
 		return "主线路优先"
+	case "wifi":
+		return "仅无线"
+	default:
+		return "智能分流"
 	}
-	return "智能分流"
+}
+
+// fallbackStatusMessage renders the temporary mode used while the configured
+// primary line is unavailable. The wireless line is never persisted as the
+// selected mode; it only carries traffic until the original line recovers.
+func fallbackStatusMessage(mode, reason string) string {
+	if mode == "wifi" {
+		return wifiFallbackMessage("split")
+	}
+	return "主线路正在临时承载：" + reason
+}
+
+func wifiFallbackMessage(persistedMode string) string {
+	if effectiveModeDirect(persistedMode, "wifi") {
+		return "有线网卡不可用，当前使用仅无线直连临时模式"
+	}
+	return "有线网卡不可用，当前使用仅无线临时模式"
 }
 
 func (a *App) saveCurrentSchemeSettings() (DesktopScheme, error) {
-	wired, err := a.named(a.wired)
+	scheme, err := a.currentSchemeFromForm()
+	if err != nil {
+		return DesktopScheme{}, err
+	}
+	if err := a.schemeStore.Save(scheme); err != nil {
+		return DesktopScheme{}, err
+	}
+	a.scheme = &scheme
+	return scheme, nil
+}
+
+// currentSchemeFromForm builds the scheme from the form without saving it.
+func (a *App) currentSchemeFromForm() (DesktopScheme, error) {
+	wired, err := a.wiredAdapterForApply()
 	if err != nil {
 		return DesktopScheme{}, fmt.Errorf("请选择有效的主有线网卡：%w", err)
 	}
 	wifi, wifiErr := a.named(a.wifi)
-	if a.scheme == nil {
-		a.scheme = &DesktopScheme{
+	// Build from a copy: a preview must not change the active scheme.
+	current := a.scheme
+	if current == nil {
+		current = &DesktopScheme{
 			ID: "default", Name: "智能分流", Mode: "split", Enabled: true,
 			WiredID: wired.ID, WiredName: wired.Name, WifiID: wifi.ID, WifiName: wifi.Name,
-			CompanyDNS: a.companyDNS, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
+			CompanyDNS: a.companyDNS, CompanyDNSManual: a.companyDNSManual, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
 		}
 	}
-	scheme := *a.scheme
-	scheme.SubscriptionURL = a.subscriptionURL
-	scheme.ProfileSource = a.source
+	scheme := *current
+	if len(a.subscriptions) > 0 {
+		scheme.Subscriptions = normalizeSubscriptionSources(a.subscriptions)
+		a.subscriptionURL, a.source = "", ""
+		scheme.SubscriptionURL, scheme.ProfileSource = "", ""
+		if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil {
+			a.subscriptionURL = primary.URL
+			a.source = primary.ProfileSource
+		}
+	} else {
+		scheme.Subscriptions = nil
+		scheme.SubscriptionURL = a.subscriptionURL
+		scheme.ProfileSource = a.source
+	}
+	a.subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
+	if len(a.subscriptions) == 0 {
+		a.subscriptions = legacySubscriptionSources(scheme)
+	}
 	scheme.WiredID, scheme.WiredName = wired.ID, wired.Name
 	if wifiErr == nil {
 		scheme.WifiID, scheme.WifiName = wifi.ID, wifi.Name
 	} else if scheme.Mode == "split" {
 		return DesktopScheme{}, errors.New("智能分流需要连接并选择备用无线网卡")
 	}
-	if strings.TrimSpace(a.companyDNS) == "" {
-		a.companyDNS = firstIPv4DNS(wired)
-	}
+	a.refreshCompanyDNSDisplay()
 	scheme.CompanyDNS = a.companyDNS
+	scheme.CompanyDNSManual = a.companyDNSManual
 	scheme.ProfileExclusions = a.exclusions
+	if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil {
+		scheme.SubscriptionURL, scheme.ProfileSource = primary.URL, primary.ProfileSource
+	}
 	if strings.TrimSpace(scheme.SubscriptionURL) != "" {
 		scheme.ProfileMode = "subscription"
 	} else if strings.TrimSpace(scheme.ProfileSource) != "" {
 		scheme.ProfileMode = "local"
 	}
-	if err := a.schemeStore.Save(scheme); err != nil {
-		return DesktopScheme{}, err
-	}
-	a.scheme = &scheme
 	return scheme, nil
 }
 
@@ -1726,7 +2113,7 @@ func (a *App) validateProfile() {
 	a.busy = true
 	a.status = "正在下载并检查订阅…"
 	go func() {
-		prepared, prepareErr := prepareSubscription(a.engine.Store.Root, scheme.SubscriptionURL, scheme.ProfileSource, true)
+		prepared, prepareErr := a.prepareSubscriptionsForAction(scheme)
 		var summary ProfileSummary
 		var transformErr error
 		if prepared.Path != "" {
@@ -1757,7 +2144,10 @@ func (a *App) validateProfile() {
 				a.status = "配置检查失败：" + transformErr.Error()
 			default:
 				a.profileReady = true
-				a.subscriptionInfo = fmt.Sprintf("%d 个节点 · %d 个代理组 · %d 条规则", summary.Nodes, summary.Groups, summary.Rules)
+				a.subscriptionInfo = fmt.Sprintf("%d 个订阅源 · %d 个节点 · %d 个代理组 · %d 条规则", prepared.Sources, summary.Nodes, summary.Groups, summary.Rules)
+				if prepared.Sources > 1 || prepared.Diff.AddedRules != 0 || len(prepared.Diff.AddedProxies) > 0 {
+					a.subscriptionDiff = subscriptionDiffSummary(prepared.Diff)
+				}
 				a.profileInfo = "订阅有效，可生成并自动应用 FlClash 运行配置。"
 				a.status = "订阅检查通过"
 				if prepareErr != nil {
@@ -1775,7 +2165,7 @@ func (a *App) exportProfile() {
 		return
 	}
 	go func() {
-		prepared, err := prepareSubscription(a.engine.Store.Root, scheme.SubscriptionURL, scheme.ProfileSource, true)
+		prepared, err := a.prepareSubscriptionsForAction(scheme)
 		if err != nil && prepared.Path == "" {
 			a.win.Update(func() {
 				a.status = "导出失败：" + err.Error()
@@ -1828,12 +2218,13 @@ func (a *App) profileOptionsForScheme(scheme DesktopScheme, snapshot network.Sna
 		return ProfileOptions{}, err
 	}
 	rules = bindBuiltInRules(rules, snapshot, scheme)
-	rules = applyDefaultRuleDNS(rules, scheme.CompanyDNS, snapshot)
+	companyDNS := effectiveCompanyDNS(scheme, snapshot, mode)
+	rules = applyDefaultRuleDNS(rules, companyDNS, snapshot)
 	return ProfileOptions{
 		Mode:             mode,
 		Wifi:             scheme.WifiName,
 		Wired:            scheme.WiredName,
-		CompanyDNS:       scheme.CompanyDNS,
+		CompanyDNS:       companyDNS,
 		Exclusions:       mergeTunnelExclusions(scheme.ProfileExclusions, snapshot),
 		RouteRules:       enabledRouteRules(rules),
 		DirectDomains:    policy.DirectDomains,
@@ -1974,8 +2365,9 @@ func (a *App) queryRoute() {
 		rules, err := a.ruleStore.Load()
 		if err == nil {
 			rules = bindBuiltInRules(rules, snapshot, schemeOrDefault(a.scheme))
-			rules = applyDefaultRuleDNS(rules, a.companyDNS, snapshot)
-			state := loadProxyRouteState(filepath.Join(a.engine.Store.Root, proxyRoutesFileName))
+			fallbackDNS := effectiveCompanyDNS(schemeOrDefault(a.scheme), snapshot, a.currentModeOrDefault(schemeOrDefault(a.scheme)))
+			rules = applyDefaultRuleDNS(rules, fallbackDNS, snapshot)
+			state := peekProxyRouteState(filepath.Join(a.engine.Store.Root, proxyRoutesFileName))
 			endpoints := []string{}
 			for _, route := range state.Routes {
 				if route.Scope == "proxy" || route.Scope == "" {
@@ -1989,7 +2381,7 @@ func (a *App) queryRoute() {
 			var decisions []RouteDecision
 			if err == nil {
 				decisions, err = DecideRouteWithPolicy(snapshot, target, rules,
-					RouteQueryPolicy{DomainRules: policy.DomainRules, DirectDNS: a.companyDNS},
+					RouteQueryPolicy{DomainRules: policy.DomainRules, DirectDNS: fallbackDNS},
 					endpoints, nil)
 			}
 			if err == nil {

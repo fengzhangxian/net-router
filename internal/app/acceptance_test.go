@@ -78,7 +78,7 @@ func newAcceptanceApp(t *testing.T) *App {
 	a.topologyRows = []TopologyRow{{
 		Process: "GameViewerServer.exe", Destination: "uuyc.163.com",
 		Network: "tcp", Route: "DIRECT", Rule: "IP-CIDR",
-}}
+	}}
 	a.lastSync = "2026-11-08T20:30:54+08:00"
 	a.lastRefresh = "20:30:54"
 	a.status = "网络状态已刷新"
@@ -134,7 +134,7 @@ func TestAcceptanceSettingsPageShowsPersistedValues(t *testing.T) {
 	tester.Frame()
 	joined := strings.Join(tester.Texts(), "\n")
 	for _, want := range []string{
-		"backups", "0.3.0", "MyGo",
+		"backups", Version, "MyGo",
 		"FlClash 程序路径", "自动应用时若 FlClash 未运行则自动启动",
 		"自动连接指定的无线网络", "开机自动连接的无线网络",
 	} {

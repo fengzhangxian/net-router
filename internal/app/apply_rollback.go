@@ -1,0 +1,284 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"net-router/internal/network"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+type applyRollbackContext struct {
+	root                 string
+	scheme               DesktopScheme
+	settings             AppSettings
+	previousMode         string
+	effectiveMode        string
+	previousProxy        proxyRouteState
+	appliedProxy         proxyRouteState
+	previousForward      forwardingGuardState
+	forwardingExisted    bool
+	forwardingValue      bool
+	forwardingKnown      bool
+	appliedForward       forwardingGuardState
+	appliedForwardExists bool
+	previousRuntime      string
+	previousIPv6         ipv6EgressGuardState
+	ipv6Existed          bool
+	appliedIPv6          ipv6EgressGuardState
+	// flClashTouched is set once the sync starts loading a runtime. Earlier
+	// failures leave FlClash untouched, so rollback must not reload it.
+	flClashTouched bool
+}
+
+func newApplyRollbackContext(root string, scheme DesktopScheme, settings AppSettings, previousMode, effectiveMode string, snapshot network.Snapshot) applyRollbackContext {
+	ctx := applyRollbackContext{
+		root:            root,
+		scheme:          scheme,
+		settings:        settings,
+		previousMode:    previousMode,
+		effectiveMode:   effectiveMode,
+		previousProxy:   peekProxyRouteState(filepath.Join(root, proxyRoutesFileName)),
+		previousRuntime: activeFlClashRuntime(root),
+	}
+	if previousMode == "" {
+		ctx.previousMode = scheme.Mode
+	}
+	ctx.previousForward, ctx.forwardingExisted, _ = peekForwardingGuardState(filepath.Join(root, forwardingGuardFileName))
+	ctx.previousIPv6, ctx.ipv6Existed, _ = peekIPv6EgressGuardState(filepath.Join(root, ipv6EgressGuardFileName))
+	if adapter, err := snapshot.Adapter(scheme.WiredID); err == nil {
+		value, readErr := physicalForwarding(adapter.ID, nil)
+		// Only restore a value that was actually read; a failed read must not
+		// make rollback write forwarding=false to an adapter it never touched.
+		ctx.forwardingValue, ctx.forwardingKnown = value, readErr == nil
+	}
+	return ctx
+}
+
+func (c *applyRollbackContext) captureAppliedState() {
+	c.appliedProxy = peekProxyRouteState(filepath.Join(c.root, proxyRoutesFileName))
+	c.appliedForward, c.appliedForwardExists, _ = peekForwardingGuardState(filepath.Join(c.root, forwardingGuardFileName))
+	c.appliedIPv6, _, _ = peekIPv6EgressGuardState(filepath.Join(c.root, ipv6EgressGuardFileName))
+}
+
+// Inspect the controller before changing it: the persisted scheme may already
+// describe the requested mode, not the runtime that FlClash is running.
+func activeFlClashRuntime(root string) string {
+	state, err := loadFlClashAppliedRuntimes(filepath.Join(root, flClashAppliedRuntimeFileName))
+	if err != nil || len(state.Runtimes) == 0 {
+		return ""
+	}
+	if (state.CurrentRuntime == "flclash-split-runtime.yaml" || state.CurrentRuntime == "flclash-wired-runtime.yaml" || state.CurrentRuntime == "flclash-wifi-runtime.yaml") && state.Runtimes[state.CurrentRuntime].SHA256 != "" {
+		return state.CurrentRuntime
+	}
+	// Older state files do not identify the active runtime. Inspect the
+	// controller rather than guessing from timestamps or the desired scheme.
+	controller, err := configuredFlClashController(root)
+	if err != nil {
+		return ""
+	}
+	return matchingFlClashRuntime(root, controller, &http.Client{Timeout: 2 * time.Second})
+}
+
+func matchingFlClashRuntime(root string, controller flClashController, client *http.Client) string {
+	state, err := loadFlClashAppliedRuntimes(filepath.Join(root, flClashAppliedRuntimeFileName))
+	if err != nil || len(state.Runtimes) == 0 {
+		return ""
+	}
+	for _, name := range []string{"flclash-split-runtime.yaml", "flclash-wired-runtime.yaml", "flclash-wifi-runtime.yaml"} {
+		if state.Runtimes[name].SHA256 == "" {
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(root, name))
+		if readErr != nil {
+			continue
+		}
+		expected, parseErr := parseFlClashExpectedRuntime(raw)
+		if parseErr != nil {
+			continue
+		}
+		matched, matchErr := controllerRuntimeMatches(client, controller, expected)
+		if matchErr == nil && matched {
+			return name
+		}
+	}
+	return ""
+}
+
+func (c applyRollbackContext) restore() error {
+	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	if err = restoreManagedRouteState(snapshot, c.appliedProxy, c.previousProxy); err != nil {
+		errs = append(errs, err)
+	}
+	if err = c.restoreForwarding(snapshot); err != nil {
+		errs = append(errs, err)
+	}
+	if err = c.restoreIPv6(snapshot); err != nil {
+		errs = append(errs, err)
+	}
+	if err = c.restoreFlClashRuntime(); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+func (c applyRollbackContext) restoreForwarding(snapshot network.Snapshot) error {
+	return c.restoreForwardingWith(snapshot, physicalForwarding)
+}
+
+func (c applyRollbackContext) restoreForwardingWith(snapshot network.Snapshot, access func(string, *bool) (bool, error)) error {
+	var errs []error
+	if c.appliedForwardExists && c.appliedForward.AdapterID != c.previousForward.AdapterID {
+		if _, err := access(c.appliedForward.AdapterID, &c.appliedForward.Original); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if c.previousForward.AdapterID != "" && c.forwardingExisted {
+		disabled := false
+		if _, err := access(c.previousForward.AdapterID, &disabled); err != nil {
+			errs = append(errs, err)
+		}
+	} else if adapter, err := snapshot.Adapter(c.scheme.WiredID); err == nil && c.forwardingKnown {
+		if _, err := access(adapter.ID, &c.forwardingValue); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (c applyRollbackContext) restoreIPv6(snapshot network.Snapshot) error {
+	return c.restoreIPv6With(windowsIPv6EgressOps())
+}
+
+func (c applyRollbackContext) restoreIPv6With(ops ipv6EgressGuardOps) error {
+	// 事务回滚已把记录文件还原为同步前的内容，本次同步新记录的标志原值不在
+	// 其中。先把它们并入待恢复项：仍受保护的网卡沿用原值，其余网卡由下面的
+	// 收敛恢复原值；恢复失败时原值留在文件里，供下次巡检重试。
+	path := filepath.Join(c.root, ipv6EgressGuardFileName)
+	if err := saveIPv6PendingFlags(path, c.appliedIPv6.Flags); err != nil {
+		return fmt.Errorf("保存 IPv6 默认路由设置原值失败：%w", err)
+	}
+	if c.ipv6Existed && len(c.previousIPv6.AdapterIDs) > 0 {
+		if err := reconcileIPv6EgressGuard(c.root, true, c.previousIPv6.AdapterIDs, ops); err != nil {
+			return err
+		}
+	} else if err := reconcileIPv6EgressGuard(c.root, false, nil, ops); err != nil {
+		// 个别标志恢复失败已留在待恢复项中，继续补回路由，避免 IPv6 断网。
+		return errors.Join(err, c.restoreAppliedIPv6Routes(ops))
+	}
+	return c.restoreAppliedIPv6Routes(ops)
+}
+
+// restoreAppliedIPv6Routes 补回本次同步删除、且同步前不受保护的默认路由。
+func (c applyRollbackContext) restoreAppliedIPv6Routes(ops ipv6EgressGuardOps) error {
+	current, err := ops.List()
+	if err != nil {
+		return err
+	}
+	present := map[string]bool{}
+	for _, route := range current {
+		present[route.Key()] = true
+	}
+	blockedBefore := map[string]bool{}
+	if c.ipv6Existed {
+		for _, id := range c.previousIPv6.AdapterIDs {
+			blockedBefore[id] = true
+		}
+	}
+	for _, saved := range c.appliedIPv6.Routes {
+		route := saved.route()
+		if blockedBefore[route.InterfaceID] {
+			continue
+		}
+		if present[route.Key()] {
+			continue
+		}
+		if err = ops.Add(route); err != nil {
+			return fmt.Errorf("回滚 IPv6 默认路由失败：%w", err)
+		}
+	}
+	return nil
+}
+
+func (c applyRollbackContext) restoreFlClashRuntime() error {
+	// Reloading drops every live connection; skip it when this sync never
+	// loaded a runtime.
+	if c.previousRuntime == "" || !c.flClashTouched {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(c.root, c.previousRuntime))
+	if err != nil {
+		return err
+	}
+	controller, err := configuredFlClashController(c.root)
+	if err != nil {
+		return err
+	}
+	// Recovery must not be blocked by the breaker opened by the failed apply,
+	// or skipped because the restored hash matches the on-disk state.
+	if err = applyFlClashRuntimeWithState(&http.Client{Timeout: 20 * time.Second}, controller, raw,
+		filepath.Join(c.root, flClashAppliedRuntimeFileName), c.previousRuntime, true); err != nil {
+		return fmt.Errorf("回滚 FlClash 运行配置失败：%w", err)
+	}
+	return nil
+}
+
+func restoreManagedRouteState(snapshot network.Snapshot, applied, previous proxyRouteState) error {
+	operator := windowsManagedRouteOperator{}
+	previousKeys := map[string]bool{}
+	for _, route := range previous.Routes {
+		previousKeys[managedRouteKey(route)] = true
+	}
+	for _, route := range applied.Routes {
+		if previousKeys[managedRouteKey(route)] || !routeInSnapshot(snapshot, route) {
+			continue
+		}
+		if err := operator.ForceDelete(snapshot, route); err != nil {
+			return fmt.Errorf("回滚删除路由 %s 失败：%w", route.Prefix, err)
+		}
+	}
+	appliedKeys := map[string]bool{}
+	for _, route := range applied.Routes {
+		appliedKeys[managedRouteKey(route)] = true
+	}
+	for _, route := range previous.Routes {
+		if appliedKeys[managedRouteKey(route)] && routeInSnapshot(snapshot, route) {
+			continue
+		}
+		if routeInSnapshot(snapshot, route) {
+			continue
+		}
+		if err := operator.Add(snapshot, route); err != nil {
+			return fmt.Errorf("回滚恢复路由 %s 失败：%w", route.Prefix, err)
+		}
+	}
+	return nil
+}
+
+// Keep metric recovery inside the same serial command as configuration apply.
+func applyWithMetricRollback(original network.Adapter, setMetric func(network.Adapter, uint32, bool) error, apply func() error) error {
+	if err := apply(); err != nil {
+		if restoreErr := setMetric(original, original.Metric, original.Automatic); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("恢复网卡跃点失败：%w", restoreErr))
+		}
+		return err
+	}
+	return nil
+}
+
+func managedRouteKey(route ManagedNetworkRoute) string {
+	scope := route.Scope
+	if scope == "" {
+		scope = "proxy"
+	}
+	return scope + "|" + route.Prefix
+}

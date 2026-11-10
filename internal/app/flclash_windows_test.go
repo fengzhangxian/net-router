@@ -1,8 +1,12 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestAddWifiNetworksExcludesHotspotFromTun(t *testing.T) {
@@ -18,6 +22,40 @@ func TestAddWifiNetworksExcludesHotspotFromTun(t *testing.T) {
 	}
 	if strings.Count(got.Exclusions, "10.7.0.0/24") != 1 {
 		t.Fatalf("existing exclusions changed: %q", got.Exclusions)
+	}
+}
+
+func TestBuildFlClashProfileWifiMode(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source.yaml")
+	raw := `proxies:
+  - {name: overseas, type: vless, server: 203.0.113.10, port: 443, uuid: test-only}
+rules:
+  - MATCH,PROXY
+`
+	if err := os.WriteFile(source, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	built, err := buildFlClashProfile(root, source, ProfileOptions{Mode: "wifi", Wifi: "WLAN", CompanyDNS: "192.168.43.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if built.RuntimeName != "flclash-wifi-runtime.yaml" {
+		t.Fatalf("wifi runtime = %s", built.RuntimeName)
+	}
+	var document map[string]any
+	if err = yaml.Unmarshal(built.Data, &document); err != nil {
+		t.Fatal(err)
+	}
+	if document["interface-name"] != "WLAN" {
+		t.Fatalf("wifi root interface = %v", document["interface-name"])
+	}
+	node := document["proxies"].([]any)[0].(map[string]any)
+	if node["interface-name"] != "WLAN" {
+		t.Fatalf("wifi node interface = %v", node)
+	}
+	if rules := stringSlice(document["rules"]); !containsString(rules, "MATCH,PROXY") || containsString(rules, "MATCH,DIRECT") {
+		t.Fatalf("wifi rules changed: %v", rules)
 	}
 }
 

@@ -39,7 +39,7 @@ func (a *App) view(c *ui.Context) {
 	theme.Text = ink
 	c.SetTheme(&theme)
 
-	titles := []string{"概览", "双线路", "程序分流", "域名分流", "访问规则", "路由分析", "DNS 设置", "设置"}
+	titles := []string{"概览", "双线路", "程序分流", "域名分流", "访问规则", "路由分析", "网络诊断", "DNS 设置", "设置"}
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c).Width(212).FillHeight().Padding(20, 18).Gap(8).Background(sidebar).Children(func() {
 			ui.Row(c).Gap(11).AlignItems(ui.Center).Children(func() {
@@ -73,7 +73,7 @@ func (a *App) view(c *ui.Context) {
 				ui.Text(c, "最后同步 "+fallbackText(a.lastSync, "尚未同步")).FontSize(10).TextColor(muted)
 			})
 			ui.Button(c, "收起到托盘").FillWidth().Disabled(a.tray == nil).OnClick(func() { a.win.Hide() })
-			ui.Text(c, "Net Router 0.3.0").FontSize(10).TextColor(muted)
+			ui.Text(c, "Net Router "+Version).FontSize(10).TextColor(muted)
 		})
 
 		ui.Column(c).Grow(1).FillHeight().Padding(24).Gap(14).Children(func() {
@@ -109,6 +109,8 @@ func (a *App) view(c *ui.Context) {
 					a.rulesPage(c)
 				case pageDiagnostics:
 					a.diagnostics(c)
+				case pageNetworkDiagnostics:
+					a.networkDiagnostics(c)
 				case pageDNS:
 					a.dnsPage(c)
 				case pageSettings:
@@ -136,7 +138,7 @@ func card(c *ui.Context, title, subtitle string, body func()) ui.Element {
 func metric(c *ui.Context, title, value, detail string, color ui.Color) {
 	ui.Column(c).Grow(1).Padding(14).Gap(4).Radius(9).Background(raised).Border(1, line).Children(func() {
 		ui.Text(c, title).FontSize(11).TextColor(muted)
-		ui.Text(c, value).FontSize(20).Bold().TextColor(color)
+		ui.Text(c, value).FontSize(20).Bold().TextColor(color).SingleLine()
 		ui.Text(c, detail).FontSize(11).TextColor(muted).SingleLine()
 	})
 }
@@ -150,13 +152,16 @@ func (a *App) overview(c *ui.Context) {
 				metric(c, a.displayWiredName(), connectionText(upWired), a.wired, statusColor(upWired))
 				metric(c, a.displayWifiName(), connectionText(upWifi), a.wifi, statusColor(upWifi))
 				metric(c, "活动路由", fmt.Sprintf("%d", len(a.snapshot.Routes)), "Windows IPv4", blue)
-				metric(c, "自动回退", "20 秒", "检测周期 · 实验性", teal)
+				metric(c, "IPv6 出口", a.ipv6GuardValue(), a.ipv6GuardDetail(), teal)
 			})
 			card(c, "一键切换", "切换会在数秒内保存方案并自动恢复专用路由。", func() {
 				ui.Row(c).FillWidth().Gap(10).Children(func() {
 					ui.PrimaryButton(c, "智能分流").Grow(1).Disabled(a.busy).OnClick(a.applyAndSaveScheme)
 					ui.Button(c, "主线路优先").Grow(1).Disabled(a.busy).OnClick(a.applyWiredMode)
 				})
+				if a.currentEffectiveMode() == "wifi" {
+					ui.Text(c, "当前为仅无线临时模式：主有线不可用，直连与代理流量全部通过"+a.displayWifiName()+"。").FontSize(12).TextColor(blue)
+				}
 				if ui.Checkbox(c, &a.autoApply, "开机自动应用当前方案").Changed() {
 					a.setStartup(a.autoApply)
 				}
@@ -195,13 +200,48 @@ func (a *App) dualNetwork(c *ui.Context) {
 			card(c, "01  选择双网卡", "代理节点绑定无线网卡，直连和默认流量使用主有线。", func() {
 				a.nicSelectors(c)
 			})
-			card(c, "02  连接订阅", "订阅更新后，软件自动生成 Windows 路由与 FlClash 运行配置。", func() {
-				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					ui.TextInput(c, &a.subscriptionURL).Label("订阅地址").Placeholder("https://…").Password().Grow(1)
+			card(c, "02  连接订阅", "可添加多个订阅源，按优先级合并节点、代理组和规则；单源失败时使用其本地缓存。", func() {
+				for index := range a.subscriptions {
+					source := &a.subscriptions[index]
+					kind, detail := "本地 YAML", source.ProfileSource
+					if source.URL != "" {
+						kind, detail = "动态订阅", source.URL
+					}
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						if ui.Checkbox(c, &source.Enabled, source.Name).Changed() {
+							a.persistSubscriptionSources("订阅源启用状态已保存")
+						}
+						ui.Text(c, kind).FontSize(11).TextColor(muted)
+						ui.Button(c, "编辑").Disabled(a.busy).OnClick(func() { a.editSubscriptionSource(index) })
+						ui.Button(c, "上移").Disabled(a.busy || index == 0).OnClick(func() { a.moveSubscriptionSource(index, -1) })
+						ui.Button(c, "下移").Disabled(a.busy || index == len(a.subscriptions)-1).OnClick(func() { a.moveSubscriptionSource(index, 1) })
+						ui.Button(c, "删除").Disabled(a.busy).OnClick(func() { a.removeSubscriptionSource(index) })
+					})
+					ui.Text(c, detail).FontSize(10).TextColor(muted).SingleLine()
+				}
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+					ui.TextInput(c, &a.subscriptionFormName).Label("名称").Placeholder("可选").Width(130)
+					ui.TextInput(c, &a.subscriptionFormURL).Label("订阅地址").Placeholder("https://…").Grow(1)
+					ui.TextInput(c, &a.subscriptionFormSource).Label("本地 YAML").Placeholder("D:\\proxy.yaml").Grow(1)
+					label := "添加"
+					if a.subscriptionEditing >= 0 {
+						label = "保存修改"
+					}
+					ui.Button(c, label).Disabled(a.busy).OnClick(a.addSubscriptionSource)
+					if a.subscriptionEditing >= 0 {
+						ui.Button(c, "取消编辑").OnClick(a.cancelSubscriptionEdit)
+					}
+				})
+				ui.Text(c, "订阅地址默认隐藏敏感参数时不便核对，现已直接显示；点击“编辑”可修改现有订阅源。").FontSize(11).TextColor(muted)
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 					ui.Button(c, "检查订阅").Disabled(a.busy).OnClick(a.validateProfile)
+					ui.Button(c, "回滚上一版").Disabled(a.busy).OnClick(a.rollbackSubscription)
 				})
 				if a.subscriptionInfo != "" {
 					ui.Text(c, a.subscriptionInfo).TextColor(teal).FontSize(12)
+				}
+				if a.subscriptionDiff != "" {
+					ui.Text(c, a.subscriptionDiff).FontSize(11).TextColor(muted)
 				}
 				ui.Row(c).Gap(8).Children(func() {
 					ui.PrimaryButton(c, "生成并自动应用").Disabled(a.busy).OnClick(a.generateProfileNow)
@@ -211,6 +251,7 @@ func (a *App) dualNetwork(c *ui.Context) {
 				ui.Text(c, "有线应急文件  "+filepath.Join(a.engine.Store.Root, "flclash-wired-runtime.yaml")).FontSize(10).TextColor(muted)
 				ui.Text(c, "只加载 Net Router 动态运行配置，不修改 FlClash 的程序、订阅或节点文件。").FontSize(11).TextColor(muted)
 			})
+			a.renderApplyPlan(c)
 			card(c, "03  应用", "备用线路不可用时可启用实验性自动回退；FlClash 退出后流量回落到主有线。", func() {
 				if ui.Checkbox(c, &a.autoApply, "开机后自动应用当前方案").Changed() {
 					a.setStartup(a.autoApply)
@@ -222,6 +263,9 @@ func (a *App) dualNetwork(c *ui.Context) {
 					ui.PrimaryButton(c, "应用智能分流").Disabled(a.busy).OnClick(a.applyAndSaveScheme)
 					ui.Button(c, "主线路优先").Disabled(a.busy).OnClick(a.applyWiredMode)
 				})
+				if a.currentEffectiveMode() == "wifi" {
+					ui.Text(c, "当前仅无线可用：应用会生成 Wi-Fi 运行配置、清除旧专用路由并继续保护 IPv6 出口。").FontSize(12).TextColor(blue)
+				}
 				if a.preview != "" && a.showAdvanced {
 					ui.Text(c, a.preview).FontSize(12).TextColor(muted)
 				}
@@ -265,6 +309,12 @@ func (a *App) programsPage(c *ui.Context) {
 				ui.PrimaryButton(c, "添加并应用").Disabled(a.busy || a.programProcess == "" || (a.programMode == "proxy" && a.programProxyGroup == "")).OnClick(a.addProgramRule)
 			})
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+				ui.TextInput(c, &a.programPath).Label("完整路径（可选）").Placeholder(`C:\Program Files\App\app.exe`).Grow(1)
+				ui.TextInput(c, &a.programSHA256).Label("SHA-256（可选）").Width(280)
+				ui.TextInput(c, &a.programPublisher).Label("发布者（可选）").Width(200)
+			})
+			ui.Text(c, "完整路径按 PROCESS-PATH 匹配。SHA-256 与签名发布者在保存和生成配置时校验；发布者需填写证书 CN 或组织全名，如 Microsoft Corporation。").FontSize(11).TextColor(muted)
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 				ui.Select(c, &a.windowChoice, a.windowChoices).Label("从运行窗口识别").Grow(1)
 				ui.Button(c, "使用所选窗口").Disabled(a.windowChoice == "").OnClick(a.useSelectedWindowProgram)
 				ui.Button(c, "刷新窗口").OnClick(a.refreshWindowPrograms)
@@ -286,10 +336,11 @@ func (a *App) programsPage(c *ui.Context) {
 			return row
 		}
 		columns := []ui.TableColumn{
-			{Title: "程序", Width: 280},
-			{Title: "线路", Width: 170},
-			{Title: "代理组", Width: 230},
-			{Title: "状态", Width: 90},
+			{Title: "程序", Width: 190},
+			{Title: "路径", Width: 300},
+			{Title: "线路", Width: 140},
+			{Title: "代理组", Width: 190},
+			{Title: "状态", Width: 80},
 		}
 		ui.Table(c, &a.programState, columns, len(programs), func(row, column int) {
 			program := programs[row]
@@ -297,7 +348,7 @@ func (a *App) programsPage(c *ui.Context) {
 			if program.Mode == "proxy" {
 				line = "FlClash 代理"
 			}
-			values := []string{program.Process, line, program.ProxyGroup, enabledText(program.Enabled)}
+			values := []string{program.Process, fallbackText(program.Path, "按进程名"), line, program.ProxyGroup, enabledText(program.Enabled)}
 			ui.Text(c, values[column]).SingleLine()
 		}).Grow(1).FillWidth()
 	})
@@ -540,12 +591,20 @@ func (a *App) settings(c *ui.Context) {
 			card(c, "自动回退（实验性）", "备用无线或代理隧道不可用时，自动使用主有线承载全部流量；恢复后回到已保存方案。", func() {
 				ui.Checkbox(c, &a.autoFallback, "启用自动探测与回退")
 			})
-			card(c, "网络参数", "域名规则优先使用目标网卡 DNS，失败时使用下方回退 DNS。", func() {
+			card(c, "网络参数", "域名规则优先使用目标网卡 DNS，失败时使用下方回退 DNS。回退 DNS 默认跟随当前承载流量的线路，更换网络无需手工修改。", func() {
 				ui.Checkbox(c, &a.protectProxyEgress, "保护有线代理出口：关闭该网卡 IPv4 转发")
 				ui.Text(c, "避免内核出站再次进入 TUN；关闭选项并保存会恢复原状态，不修改 VPN 或组网网卡。").FontSize(11).TextColor(muted)
-				ui.Checkbox(c, &a.blockIPv6Egress, "IPv6 出口保护：分流时移除物理网卡的 IPv6 默认路由")
-				ui.Text(c, "避免支持 IPv6 的程序绕过代理直连无线线路；关闭选项并保存会恢复原默认路由。").FontSize(11).TextColor(muted)
-				ui.TextInput(c, &a.companyDNS).Label("回退 DNS").Width(220)
+				ui.Checkbox(c, &a.blockIPv6Egress, "IPv6 出口保护：分流时阻止物理网卡自动获得 IPv6 默认路由")
+				ui.Text(c, "避免支持 IPv6 的程序绕过代理直连无线线路；关闭选项并保存会恢复原默认路由和网卡设置。").FontSize(11).TextColor(muted)
+				ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
+				if a.companyDNSManual {
+					ui.TextInput(c, &a.companyDNS).Label("回退 DNS").Placeholder("例如 192.168.1.1").Width(220)
+					ui.Text(c, "手动地址在外出或更换网络后可能不可达，届时需要重新填写。").FontSize(11).TextColor(warning)
+				} else {
+					detected := a.detectCompanyDNS()
+					ui.Text(c, "回退 DNS  "+fallbackText(detected, "自动检测中")+"（跟随当前线路，网络变化后自动更新）").
+						FontSize(12).TextColor(muted)
+				}
 				ui.Row(c).Gap(8).Children(func() {
 					ui.Button(c, "高级设置").OnClick(func() { a.showAdvanced = !a.showAdvanced })
 					ui.PrimaryButton(c, "保存应用设置").Disabled(a.busy).OnClick(a.saveAppSettings)
@@ -570,7 +629,7 @@ func (a *App) settings(c *ui.Context) {
 				a.advancedSettings(c)
 			}
 			card(c, "程序与数据", "", func() {
-				ui.Text(c, "版本 0.3.0 · MyGo 原生桌面应用").FontSize(13)
+				ui.Text(c, "版本 "+Version+" · MyGo 原生桌面应用").FontSize(13)
 				ui.Text(c, "数据目录："+a.engine.Store.Root).FontSize(11).TextColor(muted)
 				ui.Text(c, "关闭窗口会收起到托盘；从托盘菜单可以完全退出。").FontSize(11).TextColor(muted)
 			})
@@ -578,7 +637,83 @@ func (a *App) settings(c *ui.Context) {
 	})
 }
 
+func (a *App) networkDiagnostics(c *ui.Context) {
+	ui.Scroll(c).Fill().Children(func() {
+		ui.Column(c).FillWidth().Gap(14).Children(func() {
+			card(c, "一键网络诊断", "检查网卡、IPv6 泄漏、DNS、专用路由、FlClash 控制器和 VPN/TUN 冲突。", func() {
+				ui.Row(c).Gap(10).Children(func() {
+					ui.PrimaryButton(c, "运行诊断").Disabled(a.diagnosticRunning).OnClick(a.runNetworkDiagnostics)
+					if a.diagnosticReport.GeneratedAt != "" {
+						ui.Text(c, "生成于 "+a.diagnosticReport.GeneratedAt).FontSize(11).TextColor(muted)
+					}
+				})
+				for _, item := range a.diagnosticReport.Items {
+					color := muted
+					switch item.Status {
+					case "ok":
+						color = teal
+					case "warn":
+						color = warning
+					case "error":
+						color = danger
+					}
+					ui.Row(c).FillWidth().Gap(10).Padding(8, 0).Children(func() {
+						ui.Text(c, item.Name).Width(150).Bold()
+						ui.Text(c, item.Status).Width(60).TextColor(color)
+						ui.Text(c, item.Detail).FontSize(12).TextColor(muted).Grow(1)
+					})
+				}
+			})
+			card(c, "规则模拟器", "输入域名、IP 或程序路径，查看 Net Router 规则会把它送到哪条线路。", func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+					ui.TextInput(c, &a.simulationInput).Label("目标").Placeholder("api.example.com / 1.1.1.0/24 / C:\\App\\app.exe").Grow(1)
+					ui.Select(c, &a.simulationKind, []string{"自动", "域名", "IP", "程序"}).Label("类型").Width(130)
+					ui.Button(c, "模拟").Disabled(a.simulationRunning).OnClick(a.runSimulation)
+				})
+				if a.simulationResult.Input != "" {
+					ui.Text(c, simulationSummary(a.simulationResult)).TextColor(teal)
+					ui.Text(c, "出口："+fallbackText(a.simulationResult.Adapter, "默认线路")).FontSize(12).TextColor(muted)
+					if a.simulationResult.Note != "" {
+						ui.Text(c, a.simulationResult.Note).FontSize(11).TextColor(warning)
+					}
+					for _, step := range a.simulationResult.Steps {
+						ui.Text(c, "· "+step).FontSize(11).TextColor(muted)
+					}
+				}
+			})
+			card(c, "路径测速", "分别通过系统路由和显式 HTTP 代理下载最多 5 MB；系统路由可能经过 TUN，两条结果显示在诊断列表。", func() {
+				ui.Row(c).FillWidth().Gap(8).Children(func() {
+					ui.TextInput(c, &a.speedURL).Label("测速地址").Grow(1)
+					ui.Button(c, "开始测速").Disabled(a.diagnosticRunning).OnClick(a.runSpeedProbe)
+				})
+				if a.speedProbe.URL != "" {
+					if a.speedProbe.Error != "" {
+						ui.Text(c, "失败："+a.speedProbe.Error).TextColor(danger)
+					} else {
+						ui.Text(c, fmt.Sprintf("%.2f MB/s · %d 字节 · %s", a.speedProbe.BytesPerS/1024/1024, a.speedProbe.Bytes, a.speedProbe.Elapsed)).TextColor(teal)
+					}
+				}
+			})
+			card(c, "路径 MTU 探测", "使用 ping -f 二分探测目标的最大不分片包大小。", func() {
+				ui.Row(c).FillWidth().Gap(8).Children(func() {
+					ui.TextInput(c, &a.mtuHost).Label("目标主机").Width(260)
+					ui.Button(c, "开始探测").Disabled(a.diagnosticRunning).OnClick(a.runPathMTU)
+				})
+				if a.mtuResult != "" {
+					ui.Text(c, a.mtuResult).FontSize(12).TextColor(muted)
+				}
+			})
+		})
+	})
+}
+
 func (a *App) advancedSettings(c *ui.Context) {
+	card(c, "TUN 参数", "留空沿用源配置；保存并应用后生效。MTU 建议 1400–1500，过大可能出现大流量卡顿。", func() {
+		ui.Row(c).FillWidth().Gap(10).Children(func() {
+			ui.TextInput(c, &a.tunMTU).Label("TUN MTU").Placeholder("1452").Width(180)
+			ui.TextInput(c, &a.tunStack).Label("TUN 栈").Placeholder("system / gvisor / mixed").Width(260)
+		})
+	})
 	card(c, "Windows 路由表", "只读预览；日常新增目标请使用“访问规则”。", func() {
 		routes := a.filteredRoutes()
 		columns := []ui.TableColumn{{Title: "目标", Width: 200}, {Title: "下一跳", Width: 150}, {Title: "网卡", Width: 190}, {Title: "跃点", Width: 70}}
@@ -703,6 +838,12 @@ func (a *App) modeStatus() (string, ui.Color) {
 	if a.scheme == nil || !a.scheme.Enabled {
 		return "未启用", muted
 	}
+	if a.scheme.Mode == "wifi" || a.currentEffectiveMode() == "wifi" {
+		if effectiveModeDirect(a.scheme.Mode, "wifi") {
+			return "仅无线（直连）", blue
+		}
+		return "仅无线", blue
+	}
 	if a.scheme.Mode == "wired" {
 		return "主线路优先", warning
 	}
@@ -713,11 +854,20 @@ func (a *App) effectiveModeLabel() string {
 	if a.scheme == nil || !a.scheme.Enabled {
 		return "未启用"
 	}
-	switch a.scheme.Mode {
+	mode := a.scheme.Mode
+	if a.currentEffectiveMode() == "wifi" {
+		mode = "wifi"
+	}
+	switch mode {
 	case "split":
 		return "智能分流"
 	case "wired":
 		return "主线路优先"
+	case "wifi":
+		if effectiveModeDirect(a.scheme.Mode, "wifi") {
+			return "仅无线（直连）"
+		}
+		return "仅无线"
 	default:
 		return "智能分流"
 	}
@@ -726,6 +876,12 @@ func (a *App) effectiveModeLabel() string {
 func (a *App) usageSummary() string {
 	if a.scheme == nil {
 		return "尚未保存网络方案。请选择网卡并应用智能分流，或切换到主线路优先。"
+	}
+	if a.scheme.Mode == "wifi" || a.currentEffectiveMode() == "wifi" {
+		if effectiveModeDirect(a.scheme.Mode, "wifi") {
+			return "当前为仅无线直连临时模式：主有线不可用，所有流量通过" + a.displayWifiName() + "直连，不启用订阅代理规则；有线恢复后会自动回到主线路优先。"
+		}
+		return "当前为仅无线临时模式：主有线不可用，直连和代理流量全部通过" + a.displayWifiName() + "；有线恢复后会自动回到已保存方案。若 Wi-Fi 需要网页登录，请先暂时退出 FlClash 完成登录。"
 	}
 	if a.scheme.Mode == "wired" {
 		return "当前方案为主线路优先，所有普通网络请求优先使用" + a.displayWiredName() + "；无线和 FlClash 不参与默认选路。"

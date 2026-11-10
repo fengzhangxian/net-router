@@ -11,20 +11,34 @@ import (
 
 const schemeFileName = "desktop-plan.json"
 
+type SubscriptionSource struct {
+	ID            string
+	Name          string
+	URL           string
+	ProfileSource string
+	Enabled       bool
+	Priority      int
+}
+
 type DesktopScheme struct {
-	Version           int
-	ID                string
-	Name              string
-	Mode              string
-	Enabled           bool
-	WiredID           string
-	WiredName         string
-	WifiID            string
-	WifiName          string
-	ProfileMode       string
-	SubscriptionURL   string
-	ProfileSource     string
-	CompanyDNS        string
+	Version         int
+	ID              string
+	Name            string
+	Mode            string
+	Enabled         bool
+	WiredID         string
+	WiredName       string
+	WifiID          string
+	WifiName        string
+	ProfileMode     string
+	SubscriptionURL string
+	ProfileSource   string
+	Subscriptions   []SubscriptionSource
+	CompanyDNS      string
+	// CompanyDNSManual keeps a user-typed fallback DNS. When false the
+	// fallback follows the DNS of the line currently carrying traffic, so
+	// leaving the office does not require editing an address.
+	CompanyDNSManual  bool
 	ProfileExclusions string
 	FailoverToWired   bool
 	StartOnLogin      bool
@@ -52,7 +66,7 @@ func (s SchemeStore) Load() (*DesktopScheme, error) {
 	if err = json.Unmarshal(raw, &scheme); err != nil {
 		return nil, errors.New("已保存的双网卡方案损坏")
 	}
-	if (scheme.Version < 1 || scheme.Version > 3) || scheme.WiredID == "" || scheme.WiredID == scheme.WifiID {
+	if (scheme.Version < 1 || scheme.Version > 4) || scheme.WiredID == "" || scheme.WiredID == scheme.WifiID {
 		return nil, errors.New("已保存的双网卡方案校验失败")
 	}
 	if scheme.Mode == "" {
@@ -74,6 +88,9 @@ func (s SchemeStore) Load() (*DesktopScheme, error) {
 	if scheme.Version < 3 {
 		scheme.FailoverToWired = true
 	}
+	if scheme.Version < 4 && len(scheme.Subscriptions) == 0 {
+		scheme.Subscriptions = legacySubscriptionSources(scheme)
+	}
 	if scheme.Mode == "split" && scheme.WifiID == "" {
 		return nil, errors.New("智能分流方案缺少 Wi-Fi 网卡")
 	}
@@ -81,7 +98,7 @@ func (s SchemeStore) Load() (*DesktopScheme, error) {
 }
 
 func (s SchemeStore) Save(scheme DesktopScheme) error {
-	scheme.Version = 3
+	scheme.Version = 4
 	if scheme.ID == "" {
 		scheme.ID = "default"
 	}
@@ -90,6 +107,18 @@ func (s SchemeStore) Save(scheme DesktopScheme) error {
 	}
 	if scheme.Mode == "" {
 		scheme.Mode = "split"
+	}
+	scheme.Subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
+	if len(scheme.Subscriptions) == 0 {
+		scheme.Subscriptions = legacySubscriptionSources(scheme)
+	}
+	primary := primarySubscriptionSource(scheme.Subscriptions)
+	if len(scheme.Subscriptions) > 0 {
+		scheme.SubscriptionURL, scheme.ProfileSource = "", ""
+	}
+	if primary != nil {
+		scheme.SubscriptionURL = primary.URL
+		scheme.ProfileSource = primary.ProfileSource
 	}
 	scheme.UpdatedAt = time.Now().Format(time.RFC3339)
 	raw, err := json.MarshalIndent(scheme, "", "  ")

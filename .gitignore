@@ -20,6 +20,7 @@
 !/assets/logo.svg
 !/assets/tray.png
 !/assets/embed.go
+!/assets/installer.nsh
 !/cmd/
 /cmd/*
 !/cmd/icon/

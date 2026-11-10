@@ -44,6 +44,17 @@ func (s WindowsStartup) readTaskXML() ([]byte, bool, error) {
 	return queryStartupTask()
 }
 
+// startupTaskOwnedBy reports whether the shared startup task points at this
+// executable and data directory, so cleanup never removes another copy's task.
+func startupTaskOwnedBy(startup WindowsStartup) (bool, error) {
+	raw, exists, err := startup.readTaskXML()
+	if err != nil || !exists {
+		return false, err
+	}
+	_, matches, err := startupTaskStateXML(raw, startup)
+	return matches, err
+}
+
 func startupTaskEnabledXML(raw []byte) (bool, error) {
 	enabled, _, err := startupTaskStateXML(raw, WindowsStartup{})
 	return enabled, err
@@ -64,7 +75,7 @@ func startupTaskStateXML(raw []byte, startup WindowsStartup) (bool, bool, error)
 	// Only XML structure and the ASCII Enabled value are used. schtasks can
 	// emit OEM/ANSI metadata despite a UTF-16 declaration; normalize invalid
 	// metadata bytes without guessing a process-dependent code page.
-	raw = bytes.ToValidUTF8(raw, []byte("�"))
+	raw = bytes.ToValidUTF8(raw, []byte{0xef, 0xbf, 0xbd})
 	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 	raw = bytes.ReplaceAll(raw, []byte("UTF-16"), []byte("UTF-8"))
 	var task struct {

@@ -17,6 +17,7 @@ func (a *App) dnsPage(c *ui.Context) {
 					ui.Checkbox(c, &a.dnsSettings.DirectAuto, "自动使用该线路的 DNS").Disabled(a.busy)
 					if !a.dnsSettings.DirectAuto {
 						ui.TextArea(c, &a.dnsSettings.DirectServers).Placeholder("填写 DNS IPv4 地址，每行一个").Height(80).FillWidth().Disabled(a.busy)
+						ui.Text(c, "手动填写的地址在外出或更换网络后可能不可达；建议保持自动使用线路 DNS。").FontSize(11).TextColor(warning)
 					}
 					ui.Checkbox(c, &a.dnsSettings.DomesticDirect, "国内域名也使用这组 DNS").Disabled(a.busy)
 					ui.Checkbox(c, &a.dnsSettings.FollowPolicy, "直连解析遵循订阅中的域名 DNS 策略").Disabled(a.busy)
@@ -28,6 +29,7 @@ func (a *App) dnsPage(c *ui.Context) {
 					ui.Checkbox(c, &a.dnsSettings.NodeAuto, "自动使用该线路的 DNS").Disabled(a.busy)
 					if !a.dnsSettings.NodeAuto {
 						ui.TextArea(c, &a.dnsSettings.NodeServers).Placeholder("填写 DNS IPv4 地址，每行一个").Height(80).FillWidth().Disabled(a.busy)
+						ui.Text(c, "手动填写的地址在外出或更换网络后可能不可达；建议保持自动使用线路 DNS。").FontSize(11).TextColor(warning)
 					}
 					ui.Text(c, "切换到主线路优先或临时回退时，解析请求自动跟随主线路。").FontSize(11).TextColor(muted)
 				})

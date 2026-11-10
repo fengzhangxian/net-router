@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func Run() {
@@ -30,6 +31,8 @@ func Run() {
 	_ = flag.Bool("elevated", false, "由 UAC 启动的窗口")
 	enableLocation := flag.Bool("enable-desktop-location", false, "允许桌面程序访问位置信息")
 	allowExisting := flag.Bool("allow-existing", false, "替换正在退出的普通权限实例")
+	cleanup := flag.Bool("cleanup", false, "撤销 Net Router 创建的网络状态后退出")
+	cleanupMarker := flag.String("cleanup-marker", "", "内部使用：管理员清理完成标记")
 	flag.Parse()
 	if *enableLocation {
 		if err := enableDesktopLocationAccess(); err != nil {
@@ -63,6 +66,50 @@ func Run() {
 	}
 	if *dataDir == "" {
 		*dataDir = defaultDataDir(exe)
+	}
+	if *cleanup {
+		snapshot, snapErr := (network.WindowsNetwork{}).Snapshot()
+		if snapErr != nil {
+			// Tell a waiting uninstaller right away instead of letting it time out.
+			writeCleanupMarker(*cleanupMarker, "error: "+snapErr.Error())
+			fmt.Fprintln(os.Stderr, snapErr)
+			os.Exit(1)
+		}
+		marker := *cleanupMarker
+		if !snapshot.Elevated {
+			if marker == "" {
+				marker = filepath.Join(os.TempDir(), fmt.Sprintf("net-router-cleanup-%d.done", time.Now().UnixNano()))
+			}
+			_ = os.Remove(marker)
+			if elevErr := requestElevationArgs("--cleanup", "--data-dir", *dataDir, "--cleanup-marker", marker); elevErr != nil {
+				fmt.Fprintln(os.Stderr, elevErr)
+				os.Exit(1)
+			}
+			waitForCleanupMarker(marker)
+			return
+		}
+		guard, acquired, guardErr := acquireInstanceGuard(*dataDir)
+		if guardErr != nil || !acquired {
+			message := "请先退出正在运行的 Net Router"
+			if guardErr != nil {
+				message = "无法确认 Net Router 是否正在运行：" + guardErr.Error()
+			}
+			writeCleanupMarker(marker, "error: "+message)
+			fmt.Fprintln(os.Stderr, message)
+			os.Exit(1)
+		}
+		defer guard.Close()
+		report, cleanupErr := CleanupNetworkState(*dataDir, exe, snapshot)
+		text := fmt.Sprintf("ipv6=%t forwarding=%t routes=%d startup=%t", report.IPv6GuardRestored, report.ForwardingRestored, report.RoutesRemoved, report.StartupRemoved)
+		if cleanupErr != nil {
+			writeCleanupMarker(marker, "error: "+cleanupErr.Error())
+			fmt.Fprintln(os.Stderr, text)
+			fmt.Fprintln(os.Stderr, cleanupErr)
+			os.Exit(1)
+		}
+		writeCleanupMarker(marker, text)
+		fmt.Println(text)
+		return
 	}
 	logging.AppendRuntimeLog(*dataDir, fmt.Sprintf("程序启动：tray=%t autoApply=%t dataDir=%s", *trayOnly, *autoApply, *dataDir))
 	if entries, listErr := os.ReadDir(*dataDir); listErr == nil {
@@ -121,6 +168,22 @@ func Run() {
 		return
 	}
 	if *applyScheme {
+		// Hold the instance guard like the GUI does: two processes must never
+		// reconcile routes and guards at once, and the GUI's crash recovery
+		// relies on no sync running while it holds the guard.
+		applyGuard, acquired, guardErr := acquireInstanceGuard(*dataDir)
+		if guardErr != nil || !acquired {
+			fmt.Fprintln(os.Stderr, "Net Router 正在运行，请在程序窗口中应用方案")
+			os.Exit(1)
+		}
+		// os.Exit skips deferred calls; the OS releases the mutex and the lock
+		// file handle when the process exits, so the guard cannot leak.
+		defer applyGuard.Close()
+		if recovered, recoverErr := recoverInterruptedApply(*dataDir); recoverErr != nil {
+			logging.AppendRuntimeLog(*dataDir, "应用前恢复未完成的事务失败："+recoverErr.Error())
+		} else if recovered {
+			logging.AppendRuntimeLog(*dataDir, "应用前已恢复上次中途退出的事务记录")
+		}
 		scheme, err := (SchemeStore{Root: *dataDir}).Load()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -133,24 +196,59 @@ func Run() {
 		engine := Engine{Net: network.WindowsNetwork{}, Store: Store{Root: *dataDir}}
 		s, err := engine.Net.Snapshot()
 		effective := *scheme
+		if err == nil && !hasUsableLine(s, *scheme) {
+			fmt.Fprintln(os.Stderr, "暂无可用网络：请连接有线或 Wi-Fi 后重试")
+			os.Exit(1)
+		}
 		if err == nil {
-			if scheme.Mode == "wired" {
-				err = engine.ApplyAdapterMetric(scheme.WiredID, 1)
-			} else {
-				wifi, readErr := s.Adapter(scheme.WifiID)
-				if readErr == nil && wifi.Up {
-					var plan network.PriorityPlan
-					plan, err = network.MakePriorityPlan(s, scheme.WiredID, scheme.WifiID)
-					if err == nil {
-						err = engine.ApplyPriority(plan)
+			var appliedMode string
+			appliedMode, err = startupApplyMode(*dataDir, *scheme, s)
+			if err == nil {
+				effective.Mode = appliedMode
+				// 跃点变更与同步放在同一回滚范围内：同步失败时恢复原跃点，
+				// 避免命令行路径留下半应用状态。
+				original, adapterErr := s.Adapter(scheme.WiredID)
+				apply := func() error {
+					fresh, snapErr := engine.Net.Snapshot()
+					if snapErr != nil {
+						return snapErr
 					}
-				} else if scheme.FailoverToWired {
-					effective.Mode = "wired"
-					err = engine.ApplyAdapterMetric(scheme.WiredID, 1)
-				} else if readErr != nil {
-					err = readErr
-				} else {
-					err = fmt.Errorf("备用无线网卡未连接")
+					_, syncErr := SyncConfiguration(*dataDir, effective, fresh, true, scheme.Mode)
+					return syncErr
+				}
+				setMetric := engine.Net.SetMetric
+				switch appliedMode {
+				case "wifi":
+					// Temporary wireless line: leave NIC metrics untouched so the
+					// persisted mode resumes once the wired adapter recovers.
+					err = apply()
+				case "wired":
+					if adapterErr != nil {
+						err = adapterErr
+						break
+					}
+					err = applyWithMetricRollback(original, setMetric, func() error {
+						if metricErr := engine.ApplyAdapterMetric(scheme.WiredID, 1); metricErr != nil {
+							return metricErr
+						}
+						return apply()
+					})
+				default:
+					plan, planErr := network.MakePriorityPlan(s, scheme.WiredID, scheme.WifiID)
+					if planErr != nil {
+						err = planErr
+						break
+					}
+					if adapterErr != nil {
+						err = adapterErr
+						break
+					}
+					err = applyWithMetricRollback(original, setMetric, func() error {
+						if metricErr := engine.ApplyPriority(plan); metricErr != nil {
+							return metricErr
+						}
+						return apply()
+					})
 				}
 			}
 		}
@@ -163,13 +261,6 @@ func Run() {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
-		}
-		if s, err = engine.Net.Snapshot(); err == nil {
-			_, err = SyncConfiguration(*dataDir, effective, s, true, scheme.Mode)
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
 		}
 		return
 	}
@@ -187,6 +278,45 @@ func Run() {
 		}
 		return
 	}
+	var guard *instanceGuard
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		var acquired bool
+		var guardErr error
+		guard, acquired, guardErr = acquireInstanceGuard(*dataDir)
+		if guardErr != nil {
+			logging.AppendRuntimeLog(*dataDir, "单实例锁创建失败："+guardErr.Error())
+			fmt.Fprintln(os.Stderr, "无法取得单实例锁：", guardErr)
+			return
+		}
+		if acquired {
+			break
+		}
+		if !*allowExisting {
+			response, handshakeErr := notifyExistingInstance(*dataDir, "show")
+			if handshakeErr == nil {
+				fmt.Printf("Net Router %s 已在运行（PID %d），已请求显示现有窗口\n", response.Version, response.PID)
+			} else {
+				_ = requestShowExistingWindow(*dataDir)
+				fmt.Fprintln(os.Stderr, handshakeErr)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			fmt.Fprintln(os.Stderr, "等待旧实例退出并释放单实例锁超时")
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	defer guard.Close()
+	// Holding the instance guard, no other sync can be running: an unfinished
+	// journal means the previous process died mid-apply.
+	if recovered, recoverErr := recoverInterruptedApply(*dataDir); recoverErr != nil {
+		logging.AppendRuntimeLog(*dataDir, "启动恢复：未完成的应用事务恢复失败："+recoverErr.Error())
+	} else if recovered {
+		logging.AppendRuntimeLog(*dataDir, "启动恢复：上次应用中途退出，已恢复状态记录，巡检将重新协调网络")
+	}
+	recoverOrphanedNetworkState(*dataDir)
 	app := newApp(Engine{Net: network.WindowsNetwork{}, Store: Store{Root: *dataDir}})
 	app.startup = startup
 	name := "Net Router"
@@ -194,10 +324,6 @@ func Run() {
 		name += " (管理员)"
 	}
 	mygo.App.SetName(name)
-	if !*allowExisting && anotherNetRouterRunning() {
-		_ = requestShowExistingWindow(*dataDir)
-		return
-	}
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
@@ -224,6 +350,39 @@ func Run() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// startupApplyMode chooses the mode the elevated startup path applies. It
+// mirrors resolveEffectiveMode: when the wired adapter is unavailable and the
+// wireless adapter is up, the wireless line temporarily carries traffic while
+// the persisted scheme mode stays unchanged. It reads the saved AutoFallback
+// setting so a disabled fallback is not re-enabled by the login task.
+func startupApplyMode(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot) (string, error) {
+	if scheme.Mode == "wifi" {
+		return "wifi", nil
+	}
+	autoFallback := scheme.FailoverToWired
+	if settings, err := (AppSettingsStore{Root: dataRoot}).Load(); err == nil {
+		autoFallback = settings.AutoFallback
+	}
+	wiredUsable := adapterCarriesTraffic(snapshot, scheme.WiredID)
+	wifiUsable := adapterCarriesTraffic(snapshot, scheme.WifiID)
+	if !wiredUsable && wifiUsable {
+		return "wifi", nil
+	}
+	if scheme.Mode == "wired" {
+		return "wired", nil
+	}
+	if wifiUsable {
+		return "split", nil
+	}
+	if autoFallback {
+		return "wired", nil
+	}
+	if _, wifiErr := snapshot.Adapter(scheme.WifiID); wifiErr != nil {
+		return "", wifiErr
+	}
+	return "", fmt.Errorf("备用无线网卡未连接")
 }
 
 func defaultDataDir(executable string) string {

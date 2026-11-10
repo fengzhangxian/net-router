@@ -25,6 +25,9 @@ type NetworkPolicy struct {
 type ProgramRule struct {
 	ID         string
 	Process    string
+	Path       string
+	SHA256     string
+	Publisher  string
 	Mode       string
 	ProxyGroup string
 	Enabled    bool
@@ -71,7 +74,7 @@ func (s RoutingPolicyStore) Load() (NetworkPolicy, error) {
 	if err = json.Unmarshal(raw, &state); err != nil {
 		return NetworkPolicy{}, errors.New("网络直连策略配置损坏")
 	}
-	if state.Version != 1 && state.Version != 2 && state.Version != 3 {
+	if state.Version != 1 && state.Version != 2 && state.Version != 3 && state.Version != 4 {
 		return NetworkPolicy{}, errors.New("网络直连策略配置版本不受支持")
 	}
 	domains, err := normalizeDirectDomains(state.DirectDomains)
@@ -161,7 +164,7 @@ func (s RoutingPolicyStore) Save(policy NetworkPolicy) error {
 		return err
 	}
 	raw, err := json.MarshalIndent(routingPolicyState{
-		Version:         3,
+		Version:         4,
 		DirectDomains:   nil,
 		DirectProcesses: nil,
 		Programs:        programs,
@@ -271,7 +274,31 @@ func normalizeProgramRules(values []ProgramRule) ([]ProgramRule, error) {
 	seen := make(map[string]bool, len(values))
 	programs := make([]ProgramRule, 0, len(values))
 	for _, value := range values {
-		processes, err := normalizeDirectProcesses([]string{value.Process})
+		value.Path = strings.TrimSpace(value.Path)
+		value.SHA256 = strings.ToLower(strings.TrimSpace(value.SHA256))
+		value.Publisher = strings.TrimSpace(value.Publisher)
+		if value.Path != "" {
+			if !filepath.IsAbs(value.Path) {
+				return nil, fmt.Errorf("程序路径必须是绝对路径：%s", value.Path)
+			}
+			value.Path = filepath.Clean(value.Path)
+		}
+		if value.SHA256 != "" {
+			if len(value.SHA256) != 64 || !isHex(value.SHA256) {
+				return nil, fmt.Errorf("程序 %s 的 SHA-256 必须是 64 位十六进制", value.Process)
+			}
+			if value.Path == "" {
+				return nil, fmt.Errorf("程序 %s 使用 SHA-256 时必须填写完整路径", value.Process)
+			}
+		}
+		if value.Publisher != "" && value.Path == "" {
+			return nil, fmt.Errorf("程序 %s 使用发布者时必须填写完整路径", value.Process)
+		}
+		processName := strings.TrimSpace(value.Process)
+		if processName == "" && value.Path != "" {
+			processName = filepath.Base(value.Path)
+		}
+		processes, err := normalizeDirectProcesses([]string{processName})
 		if err != nil {
 			return nil, err
 		}
@@ -293,7 +320,10 @@ func normalizeProgramRules(values []ProgramRule) ([]ProgramRule, error) {
 		if value.Mode == "direct" {
 			value.ProxyGroup = ""
 		}
-		key := strings.ToLower(value.Process)
+		key := strings.ToLower(value.Path)
+		if key == "" {
+			key = strings.ToLower(value.Process)
+		}
 		if seen[key] {
 			return nil, fmt.Errorf("程序 %s 已有分流规则", value.Process)
 		}
@@ -311,6 +341,15 @@ func normalizeProgramRules(values []ProgramRule) ([]ProgramRule, error) {
 		return strings.ToLower(programs[i].Process) < strings.ToLower(programs[j].Process)
 	})
 	return programs, nil
+}
+
+func isHex(value string) bool {
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeDirectDomains(values []string) ([]string, error) {

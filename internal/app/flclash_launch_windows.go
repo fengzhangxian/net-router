@@ -106,7 +106,7 @@ func ensureFlClashRunning(dataRoot string, timeout time.Duration) (string, error
 	if !settings.AutoStartFlClash {
 		return "", nil
 	}
-	if err = checkFlClashController(dataRoot); err == nil {
+	if err = probeFlClashController(dataRoot); err == nil {
 		return "", nil
 	}
 	path := detectFlClashExecutable(settings)
@@ -118,7 +118,7 @@ func ensureFlClashRunning(dataRoot string, timeout time.Duration) (string, error
 	}
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if err = checkFlClashController(dataRoot); err == nil {
+		if err = probeFlClashController(dataRoot); err == nil {
 			return path, nil
 		}
 		time.Sleep(time.Second)

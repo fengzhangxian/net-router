@@ -1,6 +1,8 @@
 package network
 
 import (
+	"errors"
+	"fmt"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"net/netip"
@@ -122,6 +124,56 @@ func (WindowsNetwork) SetMetric(a Adapter, metric uint32, automatic bool) error 
 	row.UseAutomaticMetric = automatic
 	row.Metric = metric
 	row.SitePrefixLength = 0
+	return row.Set()
+}
+
+// ErrIPv6InterfaceNotFound 表示网卡已不存在，或网卡上没有 IPv6 接口
+// （例如解绑了 IPv6 协议）。调用方据此区分“无从设置”和真正的写入失败。
+var ErrIPv6InterfaceNotFound = errors.New("网卡不存在或未启用 IPv6")
+
+func ipv6InterfaceRow(id string) (*winipcfg.MibIPInterfaceRow, error) {
+	guid, err := windows.GUIDFromString(id)
+	if err != nil {
+		return nil, fmt.Errorf("%w：%v", ErrIPv6InterfaceNotFound, err)
+	}
+	luid, err := winipcfg.LUIDFromGUID(&guid)
+	if err != nil {
+		return nil, fmt.Errorf("%w：%v", ErrIPv6InterfaceNotFound, err)
+	}
+	row, err := luid.IPInterface(windows.AF_INET6)
+	// 网卡解绑 IPv6 协议时 Windows 可能返回“找不到”，部分驱动返回“不支持”
+	// 或“参数无效”。这些都属于“没有可设置的 IPv6 接口”，不能当作写入失败，
+	// 否则这类网卡会让每次应用都回滚。
+	if errors.Is(err, windows.ERROR_NOT_FOUND) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+		errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return nil, fmt.Errorf("%w：%v", ErrIPv6InterfaceNotFound, err)
+	}
+	return row, err
+}
+
+// IPv6IgnoreDefaultRoutes 读取网卡 IPv6 接口的 DisableDefaultRoutes，
+// 即 Get-NetIPInterface 显示的 IgnoreDefaultRoutes。
+func (WindowsNetwork) IPv6IgnoreDefaultRoutes(id string) (bool, error) {
+	row, err := ipv6InterfaceRow(id)
+	if err != nil {
+		return false, err
+	}
+	return row.DisableDefaultRoutes, nil
+}
+
+// SetIPv6IgnoreDefaultRoutes 设置为 true 后，路由器通告（RA）不再在该网卡
+// 安装 IPv6 默认路由；已存在的默认路由仍需调用方另行删除。
+func (WindowsNetwork) SetIPv6IgnoreDefaultRoutes(id string, ignore bool) error {
+	row, err := ipv6InterfaceRow(id)
+	if err != nil {
+		return err
+	}
+	if row.DisableDefaultRoutes == ignore {
+		return nil
+	}
+	row.DisableDefaultRoutes = ignore
+	// SetIpInterfaceEntry 要求 IPv4 的 SitePrefixLength 为 0；IPv6 合法范围是
+	// 0-128，winipcfg 读取时已把越界值收敛到 128，因此这里保留读取值即可。
 	return row.Set()
 }
 

@@ -53,6 +53,7 @@ type ProfileSummary struct {
 	Groups     int
 	Rules      int
 	Exclusions int
+	Warnings   []string
 }
 
 type ProfileOptions struct {
@@ -68,6 +69,11 @@ type ProfileOptions struct {
 	Programs         []ProgramRule
 	DomainRules      []DomainRule
 	ProfileOverrides string
+	TunMTU           int
+	TunStack         string
+	// DirectOnly keeps the persisted "wired" policy when the wireless line
+	// temporarily carries traffic: all ordinary traffic stays direct.
+	DirectOnly bool
 }
 
 func field(n *yaml.Node, key string) *yaml.Node {
@@ -111,18 +117,25 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	if mode == "" {
 		mode = "split"
 	}
-	if mode != "split" && mode != "wired" {
+	if mode != "split" && mode != "wired" && mode != "wifi" {
 		return nil, summary, errors.New("不支持的代理运行模式")
 	}
-	if mode == "split" && strings.TrimSpace(wifi) == "" {
+	if (mode == "split" || mode == "wifi") && strings.TrimSpace(wifi) == "" {
 		return nil, summary, errors.New("请先选择 Wi-Fi 网卡")
 	}
-	if strings.TrimSpace(options.Wired) == "" || (mode == "split" && options.Wired == wifi) {
+	if mode != "wifi" && (strings.TrimSpace(options.Wired) == "" || (mode == "split" && options.Wired == wifi)) {
 		return nil, summary, errors.New("请选择不同的有线与 Wi-Fi 网卡")
 	}
+	// Direct-only profiles bypass FlClash DNS entirely, so a missing fallback
+	// DNS is not fatal there (for example on a wireless-only network that
+	// provides no DNS).
+	directMode := mode == "wired" || (mode == "wifi" && options.DirectOnly)
 	companyDNS, err := netip.ParseAddr(options.CompanyDNS)
 	if err != nil || !companyDNS.Is4() || companyDNS.IsUnspecified() || companyDNS.IsMulticast() {
-		return nil, summary, errors.New("请输入有效的回退 DNS IPv4 地址")
+		if !(directMode && strings.TrimSpace(options.CompanyDNS) == "") {
+			return nil, summary, errors.New("请输入有效的回退 DNS IPv4 地址")
+		}
+		companyDNS = netip.Addr{}
 	}
 	if len(raw) > 16*1024*1024 {
 		return nil, summary, errors.New("配置文件超过 16 MB")
@@ -147,29 +160,45 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		}
 	}
 	proxies := field(root, "proxies")
-	if proxies == nil || proxies.Kind != yaml.SequenceNode || len(proxies.Content) == 0 {
-		return nil, summary, errors.New("源配置需要包含展开的 proxies 节点列表")
+	providers := field(root, "proxy-providers")
+	hasProxies := proxies != nil && proxies.Kind == yaml.SequenceNode && len(proxies.Content) > 0
+	hasProviders := providers != nil && providers.Kind == yaml.MappingNode && len(providers.Content) > 0
+	if !hasProxies && !hasProviders {
+		return nil, summary, errors.New("源配置需要包含 proxies 或 proxy-providers")
 	}
-	for _, p := range proxies.Content {
-		kind := field(p, "type")
-		if kind == nil {
-			return nil, summary, errors.New("代理节点缺少 type")
-		}
-		summary.Nodes++
-		switch kind.Value {
-		case "tailscale", "direct", "reject":
-			continue
-		default:
-			if mode == "split" {
-				put(p, "interface-name", wifi)
-				summary.Bound++
-			} else {
-				put(p, "interface-name", options.Wired)
+	if hasProxies {
+		for _, p := range proxies.Content {
+			kind := field(p, "type")
+			if kind == nil {
+				return nil, summary, errors.New("代理节点缺少 type")
+			}
+			summary.Nodes++
+			switch kind.Value {
+			case "tailscale", "direct", "reject":
+				continue
+			default:
+				if mode == "split" || mode == "wifi" {
+					put(p, "interface-name", wifi)
+					summary.Bound++
+				} else {
+					put(p, "interface-name", options.Wired)
+				}
 			}
 		}
 	}
-	if providers := field(root, "proxy-providers"); providers != nil && len(providers.Content) > 0 {
-		return nil, summary, errors.New("源配置包含动态 proxy-providers，请先导出展开节点后的配置")
+	if hasProviders && (mode == "split" || mode == "wifi") {
+		for index := 0; index+1 < len(providers.Content); index += 2 {
+			name := providers.Content[index].Value
+			provider := providers.Content[index+1]
+			if provider.Kind != yaml.MappingNode {
+				continue
+			}
+			override, overrideErr := mapping(provider, "override")
+			if overrideErr != nil {
+				return nil, summary, fmt.Errorf("proxy-provider %s 的 override 格式错误：%w", name, overrideErr)
+			}
+			put(override, "interface-name", wifi)
+		}
 	}
 	prefixes := []string{}
 	seen := map[string]bool{}
@@ -219,7 +248,8 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			prefixes = append(prefixes, prefix)
 		}
 	}
-	if mode == "wired" && !seen["0.0.0.0/0"] {
+	directOnly := directMode
+	if directOnly && !seen["0.0.0.0/0"] {
 		seen["0.0.0.0/0"] = true
 		prefixes = append(prefixes, "0.0.0.0/0")
 	}
@@ -227,12 +257,22 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	if err != nil {
 		return nil, summary, err
 	}
-	put(root, "interface-name", options.Wired)
+	rootInterface := options.Wired
+	if mode == "wifi" {
+		rootInterface = wifi
+	}
+	put(root, "interface-name", rootInterface)
 	put(root, "ipv6", false)
 	put(tun, "enable", true)
 	put(tun, "auto-route", true)
 	put(tun, "auto-detect-interface", true)
 	put(tun, "strict-route", false)
+	if options.TunMTU > 0 {
+		put(tun, "mtu", options.TunMTU)
+	}
+	if options.TunStack != "" {
+		put(tun, "stack", options.TunStack)
+	}
 	// Merge existing route exclusions rather than discarding unrelated user entries.
 	if old := field(tun, "route-exclude-address"); old != nil {
 		var values []string
@@ -278,10 +318,16 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 				return nil, summary, fmt.Errorf("程序 %s 指定的代理组 %q 不存在", program.Process, target)
 			}
 		}
-		guard := "PROCESS-NAME," + program.Process + "," + target
-		if !containsString(existing, guard) {
-			guards = append(guards, guard)
-			addedGuards[guard] = true
+		guardsFor, guardErr := programRuleGuards(program, target)
+		if guardErr != nil {
+			summary.Warnings = append(summary.Warnings, guardErr.Error()+"；已跳过该程序规则")
+			continue
+		}
+		for _, guard := range guardsFor {
+			if !containsString(existing, guard) {
+				guards = append(guards, guard)
+				addedGuards[guard] = true
+			}
 		}
 	}
 	directDomainSuffixes := append([]string(nil), options.DirectDomains...)
@@ -358,7 +404,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		}
 	}
 	protectedRules := existing
-	if mode == "wired" {
+	if directOnly {
 		protectedRules = append([]string{"MATCH,DIRECT"}, existing...)
 	}
 	put(root, "rules", append(guards, protectedRules...))
@@ -375,9 +421,11 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	if mode := field(dns, "fake-ip-filter-mode"); mode != nil && mode.Value != "blacklist" {
 		return nil, summary, errors.New("此版本仅支持 blacklist 模式的 fake-ip-filter，请先核对源配置")
 	}
-	put(policy, "+.lan", []string{options.CompanyDNS + "#DIRECT"})
-	for _, domain := range directDomainSuffixes {
-		put(policy, "+."+domain, []string{options.CompanyDNS + "#DIRECT"})
+	if companyDNS.IsValid() {
+		put(policy, "+.lan", []string{options.CompanyDNS + "#DIRECT"})
+		for _, domain := range directDomainSuffixes {
+			put(policy, "+."+domain, []string{options.CompanyDNS + "#DIRECT"})
+		}
 	}
 	for domain, dns := range domainPolicies {
 		put(policy, "+."+domain, []string{dns + "#DIRECT"})

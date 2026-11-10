@@ -18,18 +18,3 @@ func requestShowExistingWindow(dataRoot string) error {
 		0600,
 	)
 }
-
-func (a *App) startInstanceSignalMonitor() {
-	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		path := filepath.Join(a.engine.Store.Root, showWindowRequestFileName)
-		for range ticker.C {
-			if _, err := os.Stat(path); err != nil {
-				continue
-			}
-			_ = os.Remove(path)
-			a.showWindow()
-		}
-	}()
-}

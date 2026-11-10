@@ -85,8 +85,9 @@ type flClashAppliedRuntime struct {
 }
 
 type flClashAppliedRuntimes struct {
-	Version  int                              `json:"version"`
-	Runtimes map[string]flClashAppliedRuntime `json:"runtimes"`
+	Version        int                              `json:"version"`
+	Runtimes       map[string]flClashAppliedRuntime `json:"runtimes"`
+	CurrentRuntime string                           `json:"currentRuntime,omitempty"`
 }
 
 type flClashConnection struct {
@@ -135,11 +136,20 @@ func applyFlClashRuntimeWithForce(runtimeProfile string, forceReloadRequest bool
 	if err != nil {
 		return err
 	}
+	if err = flClashCircuitBreaker.allow(); err != nil {
+		return err
+	}
 	// A timed-out mutation may already be executing. Never replay the full
 	// reload automatically; inspect the runtime before the next user apply.
-	return applyFlClashRuntimeWithState(client, controller, raw,
+	err = applyFlClashRuntimeWithState(client, controller, raw,
 		filepath.Join(dataRoot, flClashAppliedRuntimeFileName),
 		filepath.Base(runtimeProfile), settings.ForceReloadUnchanged && forceReloadRequest)
+	if err != nil {
+		flClashCircuitBreaker.failure(err)
+		return err
+	}
+	flClashCircuitBreaker.success()
+	return nil
 }
 
 func configuredFlClashController(dataRoot string) (flClashController, error) {
@@ -184,7 +194,18 @@ func isLoopbackControllerURL(value string) bool {
 	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
 }
 
+// checkFlClashController reports whether the controller answers right now.
+// It is a short, read-only availability probe and deliberately bypasses the
+// circuit breaker: the breaker guards runtime reloads, and a breaker opened by
+// rejected configs must not make a reachable controller look down and force
+// a wired fallback.
 func checkFlClashController(dataRoot string) error {
+	return probeFlClashController(dataRoot)
+}
+
+// probeFlClashController checks the controller without touching the circuit
+// breaker, for readiness polling right after FlClash starts.
+func probeFlClashController(dataRoot string) error {
 	controller, err := configuredFlClashController(dataRoot)
 	if err != nil {
 		return err
@@ -299,18 +320,23 @@ func applyFlClashRuntimeWithState(client *http.Client, controller flClashControl
 	}
 	matched, matchErr := controllerRuntimeMatches(client, controller, expected)
 	appliedHash := ""
+	currentRuntime := ""
 	if statePath != "" && runtimeKey != "" {
 		state, stateErr := loadFlClashAppliedRuntimes(statePath)
 		if stateErr != nil {
 			return stateErr
 		}
 		appliedHash = state.Runtimes[runtimeKey].SHA256
+		currentRuntime = state.CurrentRuntime
 	}
 	canSkip := matchErr == nil && matched && !forceReload
 	if statePath != "" && runtimeKey != "" {
 		canSkip = canSkip && appliedHash != "" && appliedHash == runtimeHash
 	}
 	if canSkip {
+		if statePath != "" && runtimeKey != "" && currentRuntime != runtimeKey {
+			return saveFlClashAppliedRuntime(statePath, runtimeKey, runtimeHash)
+		}
 		return nil
 	}
 
@@ -410,6 +436,7 @@ func saveFlClashAppliedRuntime(path, runtimeKey, runtimeHash string) error {
 		return err
 	}
 	state.Version = 1
+	state.CurrentRuntime = runtimeKey
 	state.Runtimes[runtimeKey] = flClashAppliedRuntime{
 		SHA256: runtimeHash, AppliedAt: time.Now().Format(time.RFC3339),
 	}

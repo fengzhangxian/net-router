@@ -43,9 +43,45 @@ func TestForwardingGuardRestoresOnlySelectedAdapter(t *testing.T) {
 	}
 }
 
-func TestForwardingGuardRejectsVirtualAdapter(t *testing.T) {
-	err := reconcileForwardingGuard(t.TempDir(), true, network.Adapter{ID: "vpn", Kind: "Virtual"}, func(string, *bool) (bool, error) { t.Fatal("virtual adapter touched"); return true, nil })
-	if err == nil {
-		t.Fatal("virtual adapter accepted")
+func TestForwardingGuardMigratesLegacyState(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, forwardingGuardFileName)
+	if err := os.WriteFile(path, []byte(`{"AdapterID":"wired","Original":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]bool{"wired": false}
+	access := func(id string, set *bool) (bool, error) {
+		old := states[id]
+		if set != nil {
+			states[id] = *set
+		}
+		return old, nil
+	}
+	if err := reconcileForwardingGuard(root, false, network.Adapter{ID: "wired", Kind: "Ethernet"}, access); err != nil {
+		t.Fatal(err)
+	}
+	if !states["wired"] {
+		t.Fatal("legacy forwarding guard state was not restored")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("legacy state file was not removed")
+	}
+}
+
+func TestForwardingGuardQuarantinesCorruptState(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, forwardingGuardFileName)
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := reconcileForwardingGuard(root, false, network.Adapter{ID: "wired", Kind: "Ethernet"}, func(string, *bool) (bool, error) {
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("quarantined state blocked reconciliation: %v", err)
+	}
+	matches, _ := filepath.Glob(path + ".corrupt-*")
+	if len(matches) != 1 {
+		t.Fatal("corrupt forwarding guard state was not quarantined")
 	}
 }

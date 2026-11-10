@@ -179,12 +179,7 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 		}
 		var servers []string
 		if auto {
-			for _, server := range adapter.DNS {
-				ip, e := netip.ParseAddr(server)
-				if e == nil && ip.Is4() && !ip.IsUnspecified() && !ip.IsLoopback() {
-					servers = append(servers, ip.String())
-				}
-			}
+			servers = usableIPv4DNS(adapter.DNS)
 		} else {
 			servers, err = parseDNSServers(manual)
 			if err != nil {
@@ -204,11 +199,14 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 		return servers, nil
 	}
 	d := s.DNS
-	direct, err := resolve(d.DirectAuto, d.DirectServers, d.DirectViaWifi)
+	// Wi-Fi 临时模式没有可用的有线出口，直连与节点 DNS 都必须走 Wi-Fi。
+	directViaWifi := d.DirectViaWifi || scheme.Mode == "wifi"
+	nodeViaWifi := !d.NodeViaWired || scheme.Mode == "wifi"
+	direct, err := resolve(d.DirectAuto, d.DirectServers, directViaWifi)
 	if err != nil {
 		return "", err
 	}
-	node, err := resolve(d.NodeAuto, d.NodeServers, !d.NodeViaWired)
+	node, err := resolve(d.NodeAuto, d.NodeServers, nodeViaWifi)
 	if err != nil {
 		return "", err
 	}
@@ -244,10 +242,104 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 func profileOptionsForMode(settings AppSettings, scheme DesktopScheme, snapshot network.Snapshot, base ProfileOptions, mode string) (ProfileOptions, error) {
 	scheme.Mode = mode
 	base.Mode = mode
-	overrides, err := settingsProfileOverrides(settings, scheme, snapshot)
+	if mode == "wifi" {
+		// 外出时办公室有线 DNS 不可达，nameserver-policy 的回退 DNS 必须来自 Wi-Fi。
+		// 直连策略不使用 FlClash DNS，缺少 Wi-Fi DNS 时沿用已保存的回退地址。
+		dns, err := wifiAdapterDNS(scheme, snapshot)
+		if err != nil {
+			if !base.DirectOnly {
+				return ProfileOptions{}, err
+			}
+		} else {
+			base.CompanyDNS = dns
+		}
+	}
+	effective := settings
+	if base.DirectOnly && mode == "wifi" {
+		// 直连策略不经过 FlClash 解析，跳过依赖线路的 DNS 覆盖。
+		effective.DNS = nil
+	}
+	overrides, err := settingsProfileOverrides(effective, scheme, snapshot)
 	if err != nil {
 		return ProfileOptions{}, err
 	}
 	base.ProfileOverrides = overrides
 	return base, nil
+}
+
+func wifiAdapterDNS(scheme DesktopScheme, snapshot network.Snapshot) (string, error) {
+	adapter, err := adapterByIDOrName(snapshot, scheme.WifiID, scheme.WifiName)
+	if err != nil {
+		return "", fmt.Errorf("Wi-Fi 模式找不到无线网卡 %s", scheme.WifiName)
+	}
+	if !adapter.Up {
+		return "", fmt.Errorf("Wi-Fi 模式的无线网卡 %s 未连接", adapter.Name)
+	}
+	if dns := firstUsableIPv4DNS(adapter.DNS); dns != "" {
+		return dns, nil
+	}
+	return "", fmt.Errorf("Wi-Fi 模式的无线网卡 %s 没有可用的 IPv4 DNS", adapter.Name)
+}
+
+// detectLineDNS returns the DNS of the line that carries traffic: the wired
+// line in split and wired modes, the wireless line in the temporary wifi
+// mode. It falls back to the other line when the preferred one has no DNS.
+func detectLineDNS(scheme DesktopScheme, snapshot network.Snapshot, mode string) string {
+	ids := [][2]string{{scheme.WiredID, scheme.WiredName}, {scheme.WifiID, scheme.WifiName}}
+	if mode == "wifi" {
+		ids[0], ids[1] = ids[1], ids[0]
+	}
+	for _, pair := range ids {
+		adapter, err := adapterByIDOrName(snapshot, pair[0], pair[1])
+		if err != nil || !adapter.Up {
+			continue
+		}
+		if dns := firstUsableIPv4DNS(adapter.DNS); dns != "" {
+			return dns
+		}
+	}
+	return ""
+}
+
+// effectiveCompanyDNS resolves the fallback DNS used for .lan and direct
+// domains. A manual value wins; otherwise it follows the current line, which
+// keeps the configuration usable after switching networks.
+func effectiveCompanyDNS(scheme DesktopScheme, snapshot network.Snapshot, mode string) string {
+	stored := strings.TrimSpace(scheme.CompanyDNS)
+	if scheme.CompanyDNSManual && validIPv4Literal(stored) {
+		return stored
+	}
+	if dns := detectLineDNS(scheme, snapshot, mode); dns != "" {
+		return dns
+	}
+	return stored
+}
+
+func validIPv4Literal(value string) bool {
+	ip, err := netip.ParseAddr(strings.TrimSpace(value))
+	return err == nil && ip.Is4() && !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsMulticast()
+}
+
+// usableIPv4DNS filters an adapter's DNS list to addresses that can actually
+// be used as a resolver. Every consumer uses this filter so the preview, the
+// applied overrides and the fallback DNS agree on the same server.
+func usableIPv4DNS(servers []string) []string {
+	out := make([]string, 0, len(servers))
+	for _, server := range servers {
+		if !validIPv4Literal(server) {
+			continue
+		}
+		ip, _ := netip.ParseAddr(strings.TrimSpace(server))
+		out = append(out, ip.String())
+	}
+	return out
+}
+
+// firstUsableIPv4DNS is the single rule for picking an adapter DNS server, so
+// the preview, the apply and the endpoint resolution all choose the same one.
+func firstUsableIPv4DNS(servers []string) string {
+	if usable := usableIPv4DNS(servers); len(usable) > 0 {
+		return usable[0]
+	}
+	return ""
 }

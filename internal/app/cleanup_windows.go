@@ -1,0 +1,192 @@
+package app
+
+import (
+	"errors"
+	"fmt"
+	"net-router/internal/logging"
+	"net-router/internal/network"
+	"net-router/internal/storage"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type CleanupReport struct {
+	IPv6GuardRestored  bool
+	ForwardingRestored bool
+	RoutesRemoved      int
+	StartupRemoved     bool
+	MetricRestored     bool
+	Errors             []string
+}
+
+func CleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot) (CleanupReport, error) {
+	report := CleanupReport{}
+	var errs []error
+	if err := reconcileIPv6EgressGuard(dataRoot, false, nil, windowsIPv6EgressOps()); err != nil {
+		report.Errors = append(report.Errors, err.Error())
+		errs = append(errs, err)
+	} else {
+		report.IPv6GuardRestored = true
+	}
+	forwarding, exists, err := loadForwardingGuardState(filepath.Join(dataRoot, forwardingGuardFileName))
+	if err != nil && !errors.Is(err, errStateQuarantined) {
+		report.Errors = append(report.Errors, err.Error())
+		errs = append(errs, err)
+	}
+	if exists {
+		if _, err = physicalForwarding(forwarding.AdapterID, &forwarding.Original); err != nil {
+			report.Errors = append(report.Errors, err.Error())
+			errs = append(errs, err)
+		} else {
+			_ = os.Remove(filepath.Join(dataRoot, forwardingGuardFileName))
+			report.ForwardingRestored = true
+		}
+	}
+	if restored, metricErr := restoreOriginalMetric(dataRoot, snapshot); metricErr != nil {
+		report.Errors = append(report.Errors, metricErr.Error())
+		errs = append(errs, metricErr)
+	} else {
+		report.MetricRestored = restored
+	}
+	removed, err := removeManagedRoutes(dataRoot, snapshot)
+	report.RoutesRemoved = removed
+	if err != nil {
+		report.Errors = append(report.Errors, err.Error())
+		errs = append(errs, err)
+	}
+	if executable != "" {
+		startup := WindowsStartup{Executable: executable, DataDir: dataRoot}
+		owned, ownErr := startupTaskOwnedBy(startup)
+		if ownErr != nil {
+			report.Errors = append(report.Errors, ownErr.Error())
+			errs = append(errs, ownErr)
+		} else if owned {
+			if err = startup.SetEnabled(false); err != nil && !errors.Is(err, ErrElevationRequired) {
+				report.Errors = append(report.Errors, err.Error())
+				errs = append(errs, err)
+			} else if err == nil {
+				report.StartupRemoved = true
+			}
+		}
+	}
+	_ = os.Remove(filepath.Join(dataRoot, showWindowRequestFileName))
+	logging.AppendRuntimeLog(dataRoot, fmt.Sprintf("清理网络状态：IPv6=%t 转发=%t 跃点=%t 路由=%d 开机任务=%t",
+		report.IPv6GuardRestored, report.ForwardingRestored, report.MetricRestored, report.RoutesRemoved, report.StartupRemoved))
+	return report, errors.Join(errs...)
+}
+
+// restoreOriginalMetric puts the wired adapter back to the metric it had
+// before Net Router first changed it. Metric backups are saved before every
+// change, so the oldest one per adapter holds the user's original value.
+func restoreOriginalMetric(dataRoot string, snapshot network.Snapshot) (bool, error) {
+	backups, err := (Store{Root: dataRoot}).List()
+	if err != nil {
+		return false, err
+	}
+	original := map[string]Backup{}
+	latest := map[string]Backup{}
+	for _, backup := range backups {
+		if backup.Kind != "metric" || backup.Adapter.ID == "" || backup.State != "applied" {
+			continue
+		}
+		id := backup.Adapter.ID
+		if existing, ok := original[id]; !ok || backup.ID < existing.ID {
+			original[id] = backup
+		}
+		if existing, ok := latest[id]; !ok || backup.ID > existing.ID {
+			latest[id] = backup
+		}
+	}
+	restored := false
+	var errs []error
+	for id, backup := range original {
+		adapter, adapterErr := snapshot.Adapter(id)
+		if adapterErr != nil {
+			continue
+		}
+		if adapter.Automatic == backup.Adapter.Automatic && adapter.Metric == backup.Adapter.Metric {
+			continue
+		}
+		// Same rule as a manual restore: if the metric is no longer the value
+		// Net Router last set, someone else changed it, so leave it alone.
+		if adapter.Automatic || adapter.Metric != latest[id].AppliedMetric {
+			logging.AppendRuntimeLog(dataRoot, "清理：网卡 "+adapter.Name+" 的跃点已被其他程序修改，未覆盖")
+			continue
+		}
+		if setErr := (network.WindowsNetwork{}).SetMetric(adapter, backup.Adapter.Metric, backup.Adapter.Automatic); setErr != nil {
+			errs = append(errs, fmt.Errorf("恢复网卡 %s 跃点失败：%w", adapter.Name, setErr))
+			continue
+		}
+		restored = true
+	}
+	return restored, errors.Join(errs...)
+}
+
+func recoverOrphanedNetworkState(dataRoot string) {
+	scheme, err := (SchemeStore{Root: dataRoot}).Load()
+	if err != nil {
+		logging.AppendRuntimeLog(dataRoot, "启动恢复：方案读取失败，跳过自动清理："+err.Error())
+		return
+	}
+	if scheme != nil && scheme.Enabled {
+		return
+	}
+	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	if err != nil || !snapshot.Elevated {
+		return
+	}
+	report, cleanupErr := CleanupNetworkState(dataRoot, "", snapshot)
+	logging.AppendRuntimeLog(dataRoot, fmt.Sprintf("启动清理遗留网络状态：IPv6=%t 转发=%t 路由=%d err=%v",
+		report.IPv6GuardRestored, report.ForwardingRestored, report.RoutesRemoved, cleanupErr))
+}
+
+func waitForCleanupMarker(path string) {
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil && strings.TrimSpace(string(raw)) != "" {
+			text := strings.TrimSpace(string(raw))
+			_ = os.Remove(path)
+			if strings.HasPrefix(text, "error: ") {
+				fmt.Fprintln(os.Stderr, strings.TrimPrefix(text, "error: "))
+				os.Exit(1)
+			}
+			fmt.Println(text)
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	fmt.Fprintln(os.Stderr, "等待管理员清理超时")
+	os.Exit(1)
+}
+
+func writeCleanupMarker(path, text string) {
+	if path == "" {
+		return
+	}
+	// Atomic write: the waiting parent must never read a created-but-empty
+	// marker and report a failed cleanup as success.
+	_ = storage.WritePrivateFileAtomic(path, []byte(text))
+}
+
+func removeManagedRoutes(dataRoot string, snapshot network.Snapshot) (int, error) {
+	path := filepath.Join(dataRoot, proxyRoutesFileName)
+	state := loadProxyRouteState(path)
+	operator := windowsManagedRouteOperator{}
+	removed := 0
+	for _, route := range state.Routes {
+		if !routeInSnapshot(snapshot, route) {
+			continue
+		}
+		if err := operator.ForceDelete(snapshot, route); err != nil {
+			return removed, fmt.Errorf("删除路由 %s 失败：%w", route.Prefix, err)
+		}
+		removed++
+	}
+	if err := saveProxyRouteState(path, nil); err != nil {
+		return removed, err
+	}
+	return removed, nil
+}

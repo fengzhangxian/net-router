@@ -29,13 +29,16 @@ func (a *App) saveDNSSettings() {
 		return
 	}
 	a.operation("保存并应用 DNS", func() error {
-		a.syncMu.Lock()
-		settings, err := a.appSettingsStore.Load()
-		if err == nil {
-			settings.DNS = &dns
-			err = a.appSettingsStore.Save(settings)
-		}
-		a.syncMu.Unlock()
+		var settings AppSettings
+		err := a.networkRunner.Do("保存 DNS", func() error {
+			var loadErr error
+			settings, loadErr = a.appSettingsStore.Load()
+			if loadErr == nil {
+				settings.DNS = &dns
+				loadErr = a.appSettingsStore.Save(settings)
+			}
+			return loadErr
+		})
 		if err != nil {
 			return err
 		}

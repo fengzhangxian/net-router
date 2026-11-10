@@ -55,6 +55,85 @@ func TestWiredModeForcesDirectTraffic(t *testing.T) {
 	}
 }
 
+func TestWifiDirectModeKeepsDirectPolicy(t *testing.T) {
+	options := profileOptions()
+	options.Mode = "wifi"
+	options.DirectOnly = true
+	out, _, err := TransformProfile([]byte(sampleProfile), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err = yaml.Unmarshal(out, &document); err != nil {
+		t.Fatal(err)
+	}
+	if rules := stringSlice(document["rules"]); !containsString(rules, "MATCH,DIRECT") {
+		t.Fatalf("wifi direct mode lost MATCH,DIRECT: %v", rules)
+	}
+	exclusions := strings.Join(stringSlice(document["tun"].(map[string]any)["route-exclude-address"]), "\n")
+	if !strings.Contains(exclusions, "0.0.0.0/0") {
+		t.Fatalf("wifi direct mode still captures traffic: %s", exclusions)
+	}
+	if document["interface-name"] != "WLAN" {
+		t.Fatalf("wifi direct mode interface=%v", document["interface-name"])
+	}
+}
+
+func TestWifiModeBindsWifiAndKeepsProxyRules(t *testing.T) {
+	raw := `proxies:
+  - {name: overseas, type: vless, server: 203.0.113.10, port: 443, uuid: test-only}
+  - {name: intranet, type: tailscale, auth-key: test-only}
+proxy-providers:
+  primary:
+    type: http
+    url: https://provider.example/sub
+    override:
+      udp: true
+rules:
+  - IP-CIDR,192.168.31.0/24,PROXY,no-resolve
+  - MATCH,PROXY
+tun:
+  route-exclude-address: [192.168.99.0/24]
+`
+	options := profileOptions()
+	options.Mode = "wifi"
+	options.Wired = ""
+	out, summary, err := TransformProfile([]byte(raw), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err = yaml.Unmarshal(out, &document); err != nil {
+		t.Fatal(err)
+	}
+	if document["interface-name"] != "WLAN" {
+		t.Fatalf("wifi mode root interface = %v", document["interface-name"])
+	}
+	nodes := document["proxies"].([]any)
+	if nodes[0].(map[string]any)["interface-name"] != "WLAN" {
+		t.Fatalf("wifi mode node interface = %v", nodes[0])
+	}
+	if _, ok := nodes[1].(map[string]any)["interface-name"]; ok {
+		t.Fatal("native tailscale rebound")
+	}
+	provider := document["proxy-providers"].(map[string]any)["primary"].(map[string]any)
+	override := provider["override"].(map[string]any)
+	if override["interface-name"] != "WLAN" || override["udp"] != true {
+		t.Fatalf("wifi mode provider override = %v", override)
+	}
+	rules := stringSlice(document["rules"])
+	if !containsString(rules, "MATCH,PROXY") || containsString(rules, "MATCH,DIRECT") {
+		t.Fatalf("wifi mode should keep proxy rules: %v", rules)
+	}
+	exclusions := strings.Join(stringSlice(document["tun"].(map[string]any)["route-exclude-address"]), "\n")
+	if strings.Contains(exclusions, "0.0.0.0/0") {
+		t.Fatalf("wifi mode must not exclude the whole network: %s", exclusions)
+	}
+	if summary.Bound != 1 {
+		t.Fatalf("wifi mode bound nodes = %d", summary.Bound)
+	}
+}
+
 func stringSlice(value any) []string {
 	if value == nil {
 		return nil

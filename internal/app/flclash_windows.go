@@ -18,56 +18,78 @@ import (
 	"time"
 )
 
-func generateFlClashProfile(dataRoot, source string, options ProfileOptions) (ProfileSummary, []string, error) {
+type builtFlClashProfile struct {
+	RuntimeName string
+	Data        []byte
+	Summary     ProfileSummary
+	Endpoints   []string
+}
+
+func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (builtFlClashProfile, error) {
 	if strings.TrimSpace(options.Mode) == "" {
 		options.Mode = "split"
 	}
 	options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(discoverOpenVPNPrefixes(), "\n"))
-	if options.Mode == "split" {
+	if options.Mode == "split" || options.Mode == "wifi" {
 		options = includeWifiNetworks(options)
 	}
 	if strings.TrimSpace(source) == "" {
-		return ProfileSummary{}, nil, errors.New("请先选择代理 YAML 文件")
+		return builtFlClashProfile{}, errors.New("请先选择代理 YAML 文件")
 	}
 	raw, err := os.ReadFile(source)
 	if err != nil {
-		return ProfileSummary{}, nil, fmt.Errorf("读取代理配置失败：%w", err)
+		return builtFlClashProfile{}, fmt.Errorf("读取代理配置失败：%w", err)
 	}
 	endpoints := []string{}
-	if options.Mode == "split" {
-		options, endpoints = includeProxyEndpoints(options, raw)
+	if options.Mode == "split" || options.Mode == "wifi" {
+		options, endpoints = includeProxyEndpoints(options, raw, dataRoot)
 	}
 	transformed, summary, err := TransformProfile(raw, options)
 	if err != nil {
-		return summary, endpoints, err
+		return builtFlClashProfile{Endpoints: endpoints}, err
+	}
+	return builtFlClashProfile{RuntimeName: flClashRuntimeName(options.Mode), Data: transformed, Summary: summary, Endpoints: endpoints}, nil
+}
+
+func flClashRuntimeName(mode string) string {
+	switch mode {
+	case "wired":
+		return "flclash-wired-runtime.yaml"
+	case "wifi":
+		return "flclash-wifi-runtime.yaml"
+	default:
+		return "flclash-split-runtime.yaml"
+	}
+}
+
+func generateFlClashProfile(dataRoot, source string, options ProfileOptions) (ProfileSummary, []string, error) {
+	built, err := buildFlClashProfile(dataRoot, source, options)
+	if err != nil {
+		return built.Summary, built.Endpoints, err
 	}
 	if err = os.MkdirAll(dataRoot, 0700); err != nil {
-		return summary, endpoints, err
+		return built.Summary, built.Endpoints, err
 	}
-	runtimeName := "flclash-split-runtime.yaml"
-	if options.Mode == "wired" {
-		runtimeName = "flclash-wired-runtime.yaml"
-	}
-	runtimeProfile := filepath.Join(dataRoot, runtimeName)
+	runtimeProfile := filepath.Join(dataRoot, built.RuntimeName)
 	f, err := os.CreateTemp(dataRoot, ".flclash-profile-*")
 	if err != nil {
-		return summary, endpoints, err
+		return built.Summary, built.Endpoints, err
 	}
 	temp := f.Name()
 	defer os.Remove(temp)
-	if _, err = f.Write(transformed); err == nil {
+	if _, err = f.Write(built.Data); err == nil {
 		err = f.Sync()
 	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		return summary, endpoints, err
+		return built.Summary, built.Endpoints, err
 	}
 	if err = storage.ReplaceFile(temp, runtimeProfile); err != nil {
-		return summary, endpoints, err
+		return built.Summary, built.Endpoints, err
 	}
-	return summary, endpoints, nil
+	return built.Summary, built.Endpoints, nil
 }
 
 func mergeExclusionLines(groups ...string) string {
@@ -92,9 +114,14 @@ func includeWifiNetworks(options ProfileOptions) ProfileOptions {
 	return addWifiNetworks(options, snapshot)
 }
 
-func includeProxyEndpoints(options ProfileOptions, raw []byte) (ProfileOptions, []string) {
+func includeProxyEndpoints(options ProfileOptions, raw []byte, dataRoot string) (ProfileOptions, []string) {
 	servers, err := proxyServersFromYAML(raw)
-	if err != nil || len(servers) == 0 {
+	if err != nil {
+		servers = nil
+	}
+	// 订阅可能同时包含 proxies 和 proxy-providers，两者的节点出口都要排除。
+	servers = mergeServerLists(servers, providerServerCandidates(raw, dataRoot))
+	if len(servers) == 0 {
 		return options, nil
 	}
 	snapshot, err := (network.WindowsNetwork{}).Snapshot()
@@ -121,6 +148,14 @@ func includeProxyEndpoints(options ProfileOptions, raw []byte) (ProfileOptions, 
 	return options, endpoints
 }
 
+func mergeServerLists(groups ...[]string) []string {
+	all := []string{}
+	for _, group := range groups {
+		all = append(all, group...)
+	}
+	return uniqueStrings(all)
+}
+
 func proxyServersFromYAML(raw []byte) ([]string, error) {
 	var doc yaml.Node
 	if err := yaml.NewDecoder(bytes.NewReader(raw)).Decode(&doc); err != nil || len(doc.Content) == 0 {
@@ -128,7 +163,7 @@ func proxyServersFromYAML(raw []byte) ([]string, error) {
 	}
 	proxies := field(doc.Content[0], "proxies")
 	if proxies == nil || proxies.Kind != yaml.SequenceNode {
-		return nil, errors.New("配置缺少代理节点")
+		return nil, nil
 	}
 	seen := make(map[string]bool)
 	servers := make([]string, 0, len(proxies.Content))
@@ -148,11 +183,8 @@ func wifiDNS(wifi string, snapshot network.Snapshot) string {
 		if adapter.Name != wifi {
 			continue
 		}
-		for _, server := range adapter.DNS {
-			address, err := netip.ParseAddr(server)
-			if err == nil && address.Is4() && !address.IsUnspecified() && !address.IsLoopback() {
-				return address.String()
-			}
+		if dns := firstUsableIPv4DNS(adapter.DNS); dns != "" {
+			return dns
 		}
 	}
 	return ""

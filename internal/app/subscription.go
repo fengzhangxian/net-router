@@ -2,91 +2,42 @@ package app
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
-	"net-router/internal/storage"
 )
 
 const subscriptionCacheFileName = "subscription-latest.yaml"
 const subscriptionCacheTTL = 10 * time.Minute
 const subscriptionSourceFileName = "subscription-source.sha256"
 
-func subscriptionCacheMatchesSource(root, source string) bool {
-	raw, err := os.ReadFile(filepath.Join(root, subscriptionSourceFileName))
-	sum := sha256.Sum256([]byte(strings.TrimSpace(source)))
-	return err == nil && strings.TrimSpace(string(raw)) == fmt.Sprintf("%x", sum)
+type SubscriptionDiff struct {
+	AddedProxies   []string
+	RemovedProxies []string
+	AddedGroups    []string
+	RemovedGroups  []string
+	ChangedProxies []string
+	ChangedGroups  []string
+	AddedRules     int
+	RemovedRules   int
 }
 
 type SubscriptionResult struct {
 	Path      string
 	FromCache bool
 	UpdatedAt string
-}
-
-func prepareSubscription(dataRoot, subscriptionURL, localPath string, forceFetch bool) (SubscriptionResult, error) {
-	cachePath := filepath.Join(dataRoot, subscriptionCacheFileName)
-	subscriptionURL = strings.TrimSpace(subscriptionURL)
-	if subscriptionURL != "" {
-		if !forceFetch {
-			if raw, err := os.ReadFile(cachePath); err == nil && validProfileYAML(raw) && subscriptionCacheMatchesSource(dataRoot, subscriptionURL) {
-				info, _ := os.Stat(cachePath)
-				updated := ""
-				if info != nil {
-					updated = info.ModTime().Format(time.RFC3339)
-				}
-				if info != nil && time.Since(info.ModTime()) < subscriptionCacheTTL {
-					return SubscriptionResult{Path: cachePath, FromCache: true, UpdatedAt: updated}, nil
-				}
-			}
-		}
-		raw, err := downloadSubscription(subscriptionURL)
-		if err != nil {
-			if cached, readErr := os.ReadFile(cachePath); readErr == nil && validProfileYAML(cached) && subscriptionCacheMatchesSource(dataRoot, subscriptionURL) {
-				info, _ := os.Stat(cachePath)
-				updated := ""
-				if info != nil {
-					updated = info.ModTime().Format(time.RFC3339)
-				}
-				return SubscriptionResult{Path: cachePath, FromCache: true, UpdatedAt: updated}, err
-			}
-			return SubscriptionResult{}, err
-		}
-		identityPath := filepath.Join(dataRoot, subscriptionSourceFileName)
-		if err = storage.WritePrivateFileAtomic(identityPath, nil); err != nil {
-			return SubscriptionResult{}, err
-		}
-		if err = storage.WritePrivateFileAtomic(cachePath, raw); err != nil {
-			return SubscriptionResult{}, err
-		}
-		sum := sha256.Sum256([]byte(subscriptionURL))
-		if err = storage.WritePrivateFileAtomic(identityPath, []byte(fmt.Sprintf("%x", sum))); err != nil {
-			return SubscriptionResult{}, err
-		}
-		return SubscriptionResult{Path: cachePath, UpdatedAt: time.Now().Format(time.RFC3339)}, nil
-	}
-	localPath = strings.TrimSpace(localPath)
-	if localPath == "" {
-		return SubscriptionResult{}, errors.New("请先配置订阅地址或本地 YAML")
-	}
-	raw, err := os.ReadFile(localPath)
-	if err != nil {
-		return SubscriptionResult{}, fmt.Errorf("读取本地代理配置失败：%w", err)
-	}
-	if !validProfileYAML(raw) {
-		return SubscriptionResult{}, errors.New("本地文件不是有效的 Mihomo / FlClash YAML")
-	}
-	return SubscriptionResult{Path: localPath}, nil
+	Sources   int
+	Diff      SubscriptionDiff
+	UsedCache bool
 }
 
 func downloadSubscription(rawURL string) ([]byte, error) {
@@ -103,8 +54,28 @@ func downloadSubscription(rawURL string) ([]byte, error) {
 	}
 	request.Header.Set("Accept", "application/yaml,text/yaml,text/plain,*/*")
 	request.Header.Set("User-Agent", "clash.meta/NetRouter")
-	client := &http.Client{Timeout: 30 * time.Second}
-	response, err := client.Do(request)
+	client := &http.Client{Timeout: 15 * time.Second}
+	var response *http.Response
+	policy := retryPolicy{Attempts: 3, Base: 500 * time.Millisecond, Max: 4 * time.Second}
+	err = policy.do(context.Background(), func() error {
+		resp, requestErr := client.Do(request.Clone(context.Background()))
+		if requestErr != nil {
+			var urlErr *url.Error
+			if errors.As(requestErr, &urlErr) {
+				requestErr = urlErr.Err
+			}
+			if transientNetworkError(requestErr) {
+				return retryableError{requestErr}
+			}
+			return requestErr
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			resp.Body.Close()
+			return retryableError{fmt.Errorf("订阅服务器返回 HTTP %d", resp.StatusCode)}
+		}
+		response = resp
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("下载订阅失败：%w", err)
 	}
@@ -131,6 +102,11 @@ func downloadSubscription(rawURL string) ([]byte, error) {
 		return decoded, nil
 	}
 	return nil, errors.New("订阅内容不是 Mihomo / FlClash YAML，也不是可识别的 Base64 配置")
+}
+
+func transientNetworkError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func validProfileYAML(raw []byte) bool {

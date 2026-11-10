@@ -60,13 +60,17 @@ func (a *App) startTray() error {
 
 func (a *App) newTrayMenu() *mygo.Menu {
 	a.startupItem = &mygo.MenuItem{Label: "开机启动", Type: mygo.MenuItemCheckbox, Checked: a.startupEnabled, Click: func(*mygo.MenuItem, *mygo.Window) { a.toggleStartupFromTray() }}
+	a.ipv6GuardItem = &mygo.MenuItem{Label: "IPv6 出口保护：" + a.ipv6GuardStatus, Click: func(*mygo.MenuItem, *mygo.Window) {
+		a.page = pageSettings
+		a.showWindow()
+	}}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "显示 Net Router", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
 		{Label: "刷新网络状态", Click: func(*mygo.MenuItem, *mygo.Window) { a.refresh() }},
 		{Type: mygo.MenuItemSeparator},
 		{Label: "切换为智能分流", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyAndSaveScheme() }},
 		{Label: "主线路优先", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyWiredMode() }},
-		{Type: mygo.MenuItemSeparator}, a.startupItem,
+		{Type: mygo.MenuItemSeparator}, a.startupItem, a.ipv6GuardItem,
 		{Type: mygo.MenuItemSeparator},
 		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { a.quit() }},
 	})
@@ -80,6 +84,9 @@ func (a *App) syncStartupMenu() {
 	}
 	a.startupItem.SetChecked(a.startupEnabled)
 	a.startupItem.SetLabel("开机启动")
+	if a.ipv6GuardItem != nil {
+		a.ipv6GuardItem.SetLabel("IPv6 出口保护：" + a.ipv6GuardStatus)
+	}
 	if a.tray != nil && a.trayMenu != nil {
 		a.tray.SetMenu(a.trayMenu)
 	}
@@ -115,11 +122,11 @@ func (a *App) setStartup(enabled bool) {
 		a.status = "正在处理其他任务，请完成后设置开机启动"
 		return
 	}
-	if !a.syncMu.TryLock() {
+	if !a.startupMu.TryLock() {
 		a.status = "后台正在同步网络，请稍后设置开机启动"
 		return
 	}
-	defer a.syncMu.Unlock()
+	defer a.startupMu.Unlock()
 	if a.startup == nil {
 		return
 	}

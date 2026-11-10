@@ -10,14 +10,68 @@ import (
 	"golang.org/x/sys/windows"
 	"net-router/internal/logging"
 	"net-router/internal/network"
-	"net-router/internal/storage"
 )
 
 const forwardingGuardFileName = "forwarding-guard-state.json"
 
 type forwardingGuardState struct {
+	Version   int
 	AdapterID string
 	Original  bool
+}
+
+// peekForwardingGuardState reads the guard record without quarantining it.
+func peekForwardingGuardState(path string) (forwardingGuardState, bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return forwardingGuardState{}, false, nil
+	}
+	if err != nil {
+		return forwardingGuardState{}, false, err
+	}
+	var state forwardingGuardState
+	if err = json.Unmarshal(raw, &state); err != nil || state.AdapterID == "" {
+		return forwardingGuardState{}, false, fmt.Errorf("%w：%s", errStateUnreadable, forwardingGuardFileName)
+	}
+	if state.Version == 0 {
+		state.Version = stateFileVersion
+	}
+	if state.Version > stateFileVersion {
+		return forwardingGuardState{}, false, fmt.Errorf("%w：%s 版本 %d", errStateUnsupportedVersion, forwardingGuardFileName, state.Version)
+	}
+	return state, true, nil
+}
+
+func loadForwardingGuardState(path string) (forwardingGuardState, bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return forwardingGuardState{}, false, nil
+	}
+	if err != nil {
+		return forwardingGuardState{}, false, err
+	}
+	var state forwardingGuardState
+	if err = json.Unmarshal(raw, &state); err != nil {
+		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
+			return forwardingGuardState{}, false, fmt.Errorf("出口保护恢复记录损坏且无法隔离：%w", quarantineErr)
+		}
+		return forwardingGuardState{}, false, fmt.Errorf("%w：%s", errStateQuarantined, forwardingGuardFileName)
+	}
+	if state.Version == 0 && state.AdapterID != "" {
+		state.Version = stateFileVersion
+		return state, true, nil
+	}
+	if state.Version > stateFileVersion {
+		// Written by a newer build: keep it for a later upgrade.
+		return forwardingGuardState{}, false, fmt.Errorf("%w：%s 版本 %d", errStateUnsupportedVersion, forwardingGuardFileName, state.Version)
+	}
+	if state.Version != stateFileVersion || state.AdapterID == "" {
+		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
+			return forwardingGuardState{}, false, fmt.Errorf("出口保护恢复记录损坏且无法隔离：%w", quarantineErr)
+		}
+		return forwardingGuardState{}, false, fmt.Errorf("%w：%s", errStateQuarantined, forwardingGuardFileName)
+	}
+	return state, true, nil
 }
 
 func physicalForwarding(id string, set *bool) (bool, error) {
@@ -42,16 +96,13 @@ func physicalForwarding(id string, set *bool) (bool, error) {
 
 func reconcileForwardingGuard(root string, enabled bool, adapter network.Adapter, access func(string, *bool) (bool, error)) error {
 	path := filepath.Join(root, forwardingGuardFileName)
-	var state forwardingGuardState
-	raw, err := os.ReadFile(path)
-	exists := err == nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if exists {
-		if err = json.Unmarshal(raw, &state); err != nil || state.AdapterID == "" {
-			return errors.New("出口保护恢复记录损坏")
+	state, exists, err := loadForwardingGuardState(path)
+	if err != nil {
+		if !errors.Is(err, errStateQuarantined) {
+			return err
 		}
+		reportQuarantinedState(root, err)
+		exists = false
 	}
 	if exists && (!enabled || state.AdapterID != adapter.ID) {
 		if _, err = access(state.AdapterID, &state.Original); err != nil {
@@ -73,9 +124,8 @@ func reconcileForwardingGuard(root string, enabled bool, adapter network.Adapter
 		return err
 	}
 	if !exists && current {
-		state = forwardingGuardState{AdapterID: adapter.ID, Original: current}
-		body, _ := json.Marshal(state)
-		if err = storage.WritePrivateFileAtomic(path, body); err != nil {
+		state = forwardingGuardState{Version: stateFileVersion, AdapterID: adapter.ID, Original: current}
+		if err = saveVersionedState(path, state); err != nil {
 			return err
 		}
 	}
