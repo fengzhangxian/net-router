@@ -98,12 +98,17 @@ type App struct {
 	ruleSelection               map[RuleKind]map[string]bool
 	ruleEditingKind             RuleKind
 	ruleEditingID               string
+	ruleEditingLabel            string
 	rulePreviewOpen             bool
+	ruleFormOpen                bool
+	ruleFormTouched             bool
 	ruleFormError               string
 	windowPrograms              []WindowProgram
 	windowChoices               []string
 	windowChoice                string
 	capturingWindow             bool
+	programsLoading             bool
+	programsAutoLoaded          bool
 	appSettings                 AppSettings
 	uiOpacity                   float64
 	uiTheme                     string
@@ -358,15 +363,17 @@ func (a *App) refresh() {
 }
 
 func (a *App) refreshWindowPrograms() {
-	if a.busy {
+	if a.programsLoading {
 		return
 	}
-	a.busy = true
+	a.programsLoading = true
+	a.programsAutoLoaded = true
 	go func() {
 		programs, err := listRunningPrograms()
 		a.win.Update(func() {
-			a.busy = false
+			a.programsLoading = false
 			if err != nil {
+				a.windowChoices = nil
 				a.status = "读取运行程序失败：" + err.Error()
 				return
 			}
@@ -379,6 +386,15 @@ func (a *App) refreshWindowPrograms() {
 			a.status = fmt.Sprintf("已识别 %d 个运行程序", len(a.windowChoices))
 		})
 	}()
+}
+
+// ensureRunningPrograms 在进入程序分流页时自动加载一次程序列表；
+// 手动“刷新程序”始终可以重新扫描。
+func (a *App) ensureRunningPrograms() {
+	if a.win == nil || a.programsLoading || a.programsAutoLoaded || len(a.windowChoices) > 0 {
+		return
+	}
+	a.refreshWindowPrograms()
 }
 
 func (a *App) useSelectedWindowProgram() {

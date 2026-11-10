@@ -91,30 +91,41 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 			})
 		})
 		a.applyStatusBar(c)
-		adaptivePageBody(c, func() {
-			switch a.page {
-			case pageOverview:
-				a.overview(c)
-			case pageDualNetwork:
-				a.dualNetwork(c)
-			case pagePrograms:
-				a.programsPage(c)
-			case pageDomainRouting:
-				a.domainRulesPage(c)
-			case pageRules:
-				a.rulesPage(c)
-			case pageDiagnostics:
-				a.diagnostics(c)
-			case pageNetworkDiagnostics:
-				a.networkDiagnostics(c)
-			case pageDNS:
-				a.dnsPage(c)
-			case pageSettings:
-				a.settings(c)
-			}
-		})
+		if fixedListPage(a.page) {
+			// 规则列表页固定占满剩余高度，由表格内部滚动；页面本身不滚动。
+			ui.Column(c).Grow(1).FillWidth().MinHeight(0).Padding(16, padding, 0).Children(func() { a.pageBody(c) })
+		} else {
+			adaptivePageBody(c, func() { a.pageBody(c) })
+		}
 		a.statusBar(c)
 	})
+}
+
+func fixedListPage(page int) bool {
+	return page == pagePrograms || page == pageDomainRouting || page == pageRules || page == pageDiagnostics
+}
+
+func (a *App) pageBody(c *ui.Context) {
+	switch a.page {
+	case pageOverview:
+		a.overview(c)
+	case pageDualNetwork:
+		a.dualNetwork(c)
+	case pagePrograms:
+		a.programsPage(c)
+	case pageDomainRouting:
+		a.domainRulesPage(c)
+	case pageRules:
+		a.rulesPage(c)
+	case pageDiagnostics:
+		a.diagnostics(c)
+	case pageNetworkDiagnostics:
+		a.networkDiagnostics(c)
+	case pageDNS:
+		a.dnsPage(c)
+	case pageSettings:
+		a.settings(c)
+	}
 }
 
 // topBar 是可拖动的标题栏：面包屑、线路状态灯、管理员与刷新操作。
@@ -380,6 +391,8 @@ func (a *App) nicSelectors(c *ui.Context) {
 }
 
 func (a *App) diagnostics(c *ui.Context) {
+	_, height := c.Size()
+	compact := compactChrome(c) || height < 700
 	ui.Column(c).Fill().Gap(12).Children(func() {
 		topology := card(c, "实时分流拓扑", "拓扑区域独立滚动，底部线路查询始终可见。筛选只影响看板显示。", func() {
 			ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -387,32 +400,36 @@ func (a *App) diagnostics(c *ui.Context) {
 				ui.Button(c, "刷新拓扑").Disabled(a.busy).OnClick(a.refreshTopology)
 				ui.Text(c, "更新 "+fallbackText(a.topologyUpdated, "尚未刷新")).FontSize(11).TextColor(muted)
 			})
-			ui.Row(c).FillWidth().Gap(8).Children(func() {
-				physical := a.displayWiredName()
-				if a.scheme != nil && a.currentEffectiveMode() == "wired" {
-					physical += " · 保底出口"
-				}
-				metric(c, "主线路", physical, a.wired, teal)
-				metric(c, "无线线路", a.displayWifiName(), a.wifi, blue)
-				metric(c, "当前出口", a.effectiveModeLabel(), "FlClash / Windows", warning)
-			})
+			if !compact {
+				ui.Row(c).FillWidth().Gap(8).Children(func() {
+					physical := a.displayWiredName()
+					if a.scheme != nil && a.currentEffectiveMode() == "wired" {
+						physical += " · 保底出口"
+					}
+					metric(c, "主线路", physical, a.wired, teal)
+					metric(c, "无线线路", a.displayWifiName(), a.wifi, blue)
+					metric(c, "当前出口", a.effectiveModeLabel(), "FlClash / Windows", warning)
+				})
+			}
 			allRows := a.filteredTopologyRows()
 			rows, currentPage, totalPages := pageTopologyRows(allRows, a.topologyPage, 100)
 			a.topologyPage = currentPage
 			ui.Row(c).FillWidth().Gap(16).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "● 活动流向").FontSize(11).TextColor(teal)
-				ui.Text(c, "→").FontSize(11).TextColor(muted)
-				ui.Text(c, "程序").FontSize(11).TextColor(muted)
-				ui.Text(c, "→").FontSize(11).TextColor(muted)
-				ui.Text(c, "分流策略").FontSize(11).TextColor(muted)
-				ui.Text(c, "→").FontSize(11).TextColor(muted)
-				ui.Text(c, "线路 / 出口").FontSize(11).TextColor(muted)
-				ui.Text(c, "→").FontSize(11).TextColor(muted)
-				ui.Text(c, "请求目标").FontSize(11).TextColor(muted)
+				if !compact {
+					ui.Text(c, "● 活动流向").FontSize(11).TextColor(teal)
+					ui.Text(c, "→").FontSize(11).TextColor(muted)
+					ui.Text(c, "程序").FontSize(11).TextColor(muted)
+					ui.Text(c, "→").FontSize(11).TextColor(muted)
+					ui.Text(c, "分流策略").FontSize(11).TextColor(muted)
+					ui.Text(c, "→").FontSize(11).TextColor(muted)
+					ui.Text(c, "线路 / 出口").FontSize(11).TextColor(muted)
+					ui.Text(c, "→").FontSize(11).TextColor(muted)
+					ui.Text(c, "请求目标").FontSize(11).TextColor(muted)
+				}
 				ui.Column(c).Grow(1)
 				ui.Text(c, fmt.Sprintf("共 %d 条 · 第 %d/%d 页 · 动态刷新", len(allRows), currentPage+1, totalPages)).FontSize(11).TextColor(blue)
 			})
-			ui.Scroll(c).Grow(1).FillWidth().MinHeight(190).TrackScroll(&a.topologyScroll).Children(func() {
+			ui.Scroll(c).Grow(1).FillWidth().MinHeight(90).TrackScroll(&a.topologyScroll).Children(func() {
 				ui.Column(c).FillWidth().Gap(10).Children(func() {
 					if len(rows) == 0 {
 						ui.Text(c, "暂无活动代理连接。点击“刷新拓扑”读取当前连接。").TextColor(muted)
@@ -438,7 +455,7 @@ func (a *App) diagnostics(c *ui.Context) {
 				})
 			}
 		})
-		topology.Grow(1).MinHeight(330)
+		topology.Grow(1).MinHeight(200)
 
 		query := card(c, "查询实际线路", "输入域名或 IPv4，解析后按访问地址匹配规则并使用当前 Windows 最长前缀路由。", func() {
 			ui.Row(c).FillWidth().Gap(8).Children(func() {

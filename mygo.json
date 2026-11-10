@@ -2,7 +2,7 @@
   "name": "Net Router",
   "slug": "net-router",
   "identifier": "local.netrouter.desktop",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "icon": "assets/icon.png",
   "main": "./cmd/net-router",
   "out": "build",

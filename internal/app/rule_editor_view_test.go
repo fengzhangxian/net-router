@@ -87,8 +87,14 @@ func TestSmallWindowRulePagesExposeLabelsAndDraftControls(t *testing.T) {
 		a.page = page
 		tester := ui.NewTester(a.view, 800, 560)
 		text := strings.Join(tester.Texts(), "\n")
-		if !strings.Contains(text, "添加到草稿") || !strings.Contains(text, "预览变更") {
-			t.Fatalf("small window page %d lacks controls", page)
+		if !strings.Contains(text, "添加或编辑规则") || !strings.Contains(text, "预览变更") {
+			t.Fatalf("small window page %d lacks fixed-list controls", page)
+		}
+		if err := tester.Click("添加或编辑规则"); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(tester.Texts(), "\n"), "添加到草稿") {
+			t.Fatalf("small window page %d did not expand the editor", page)
 		}
 	}
 }
