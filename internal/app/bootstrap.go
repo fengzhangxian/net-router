@@ -330,7 +330,21 @@ func Run() {
 	mygo.App.OnSecondInstance(func(_ []string, _ string) { app.showWindow() })
 	mygo.App.WhenReady(func() {
 		mygo.Theme.SetSource(mygo.ThemeDark)
-		app.win = mygo.NewWindow(mygo.WindowOptions{Title: "Net Router · 网络与路由管理", Width: 1180, Height: 820, MinWidth: 1040, MinHeight: 740, Hidden: *trayOnly, Content: ui.View(app.view)})
+		app.win = mygo.NewWindow(mygo.WindowOptions{
+			Title:     "Net Router · 网络与路由管理",
+			Width:     1220,
+			Height:    860,
+			MinWidth:  1080,
+			MinHeight: 760,
+			Hidden:    *trayOnly,
+			// 隐藏系统标题栏，由视图绘制带科技感的自定义顶栏；
+			// Acrylic 让窗口背景透出毛玻璃，内容区以半透明渐变覆盖。
+			TitleBarStyle:   mygo.TitleBarHidden,
+			TitleBarHeight:  barHeight,
+			Vibrancy:        mygo.VibrancyAcrylic,
+			BackgroundColor: "#070d13",
+			Content:         ui.View(app.view),
+		})
 		app.win.SetWindowButtonsTheme(mygo.ThemeDark)
 		if err := app.win.SetIcon(iconPNG); err != nil {
 			app.status = "窗口图标加载失败：" + err.Error()

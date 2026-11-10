@@ -39,8 +39,8 @@ func drawTopologyLane(p *ui.Painter, r ui.Rect, row TopologyRow, index int) {
 	p.Stroke(left, line, 8, 1)
 	p.Fill(ruleBox, raised, 8)
 	p.Stroke(ruleBox, line, 8, 1)
-	p.Fill(routeBox, ui.Hex("#17352d"), 8)
-	p.Stroke(routeBox, ui.Hex("#31594e"), 8, 1)
+	p.Fill(routeBox, ui.RGBA(26, 74, 62, 0.72), 8)
+	p.Stroke(routeBox, ui.RGBA(63, 232, 180, 0.28), 8, 1)
 	p.Fill(right, raised, 8)
 	p.Stroke(right, line, 8, 1)
 

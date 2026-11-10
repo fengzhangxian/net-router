@@ -13,7 +13,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 4
+const appSettingsVersion = 5
 
 type AppSettings struct {
 	Version                     int
@@ -36,6 +36,9 @@ type AppSettings struct {
 	DNS                         *DNSSettings
 	TunMTU                      int
 	TunStack                    string
+	// UIOverlayOpacity 是内容区覆盖层的不透明度，1 为完全不透明；
+	// 越低，窗口的毛玻璃材质透出越多。
+	UIOverlayOpacity float64
 }
 
 type AppSettingsStore struct {
@@ -54,6 +57,7 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 			SubscriptionIntervalMinutes: 30,
 			AutoStartFlClash:            true,
 			BlockIPv6Egress:             true,
+			UIOverlayOpacity:            defaultOverlayOpacity,
 		}, nil
 	}
 	if err != nil {
@@ -74,6 +78,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	}
 	if settings.Version < 4 {
 		settings.BlockIPv6Egress = true
+	}
+	if settings.Version < 5 {
+		settings.UIOverlayOpacity = defaultOverlayOpacity
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)

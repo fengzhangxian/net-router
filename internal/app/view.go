@@ -10,134 +10,205 @@ import (
 	"net-router/internal/network"
 )
 
-var ink = ui.Hex("#e8eef3")
-var muted = ui.Hex("#8fa3b2")
-var teal = ui.Hex("#5ee0b0")
-var blue = ui.Hex("#69b7ff")
-var warning = ui.Hex("#f5c86a")
-var danger = ui.Hex("#ff8a8a")
-var line = ui.Hex("#293b47")
-var panel = ui.Hex("#17232c")
-var raised = ui.Hex("#1d2c36")
-var sidebar = ui.Hex("#0b1117")
-
 func (a *App) view(c *ui.Context) {
-	theme := *ui.DarkTheme()
-	theme.Accent = teal
-	theme.AccentHover = ui.Hex("#82ebc4")
-	theme.AccentPressed = ui.Hex("#43c99a")
-	theme.AccentText = sidebar
-	theme.Focus = teal
-	theme.Surface = raised
-	theme.SurfaceHover = ui.Hex("#293b47")
-	theme.SurfacePressed = ui.Hex("#324956")
-	theme.Border = line
-	theme.TextMuted = muted
-	theme.FontSize = 14
-	theme.Radius = 8
-	theme.Background = ui.Hex("#0f171e")
-	theme.Text = ink
-	c.SetTheme(&theme)
-
-	titles := []string{"概览", "双线路", "程序分流", "域名分流", "访问规则", "路由分析", "网络诊断", "DNS 设置", "设置"}
+	c.SetTheme(appTheme())
+	a.bindShortcuts(c)
+	if c.Vibrancy() {
+		// 窗口启用了系统材质：根节点不画背景，让毛玻璃透出。
+		c.Root().Background(ui.Transparent)
+	} else {
+		c.Root().Background(deep)
+	}
+	bar := c.TitleBar()
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Width(212).FillHeight().Padding(20, 18).Gap(8).Background(sidebar).Children(func() {
-			ui.Row(c).Gap(11).AlignItems(ui.Center).Children(func() {
-				ui.Image(c, logo).Width(36).Height(36)
-				ui.Column(c).Gap(1).Children(func() {
-					ui.Text(c, "Net Router").FontSize(17).Bold()
-					ui.Text(c, "双线路智能管理").FontSize(11).TextColor(muted)
-				})
-			})
-			ui.Column(c).Height(14)
-			for index, title := range titles {
-				index, title := index, title
-				c.Key(title)
-				button := ui.Button(c, title).FillWidth().Height(42).Background(sidebar).Border(0, sidebar).TextColor(muted)
-				if index == a.page {
-					button.Background(ui.Hex("#17352d")).Border(1, ui.Hex("#31594e")).TextColor(teal)
-				}
-				button.OnClick(func() {
-					a.page = index
-					if index == pageDiagnostics {
-						a.topologyScroll.Y = 0
-						a.refreshTopology()
-					}
-				})
-			}
-			ui.Column(c).Grow(1)
-			mode, modeColor := a.modeStatus()
-			ui.Column(c).FillWidth().Padding(12).Radius(8).Background(raised).Gap(5).Children(func() {
-				ui.Text(c, "当前模式").FontSize(11).TextColor(muted)
-				ui.Text(c, mode).Bold().TextColor(modeColor)
-				ui.Text(c, "最后同步 "+fallbackText(a.lastSync, "尚未同步")).FontSize(10).TextColor(muted)
-			})
-			ui.Button(c, "收起到托盘").FillWidth().Disabled(a.tray == nil).OnClick(func() { a.win.Hide() })
-			ui.Text(c, "Net Router "+Version).FontSize(10).TextColor(muted)
-		})
+		a.sidebar(c, bar)
+		a.workspace(c, bar)
+	})
+}
 
-		ui.Column(c).Grow(1).FillHeight().Padding(24).Gap(14).Children(func() {
-			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Gap(2).Grow(1).Children(func() {
-					ui.Text(c, titles[a.page]).FontSize(27).Bold()
-					ui.Text(c, "访问目标、应用程序和多网卡线路由你配置，变更后自动同步。").FontSize(12).TextColor(muted)
-				})
-				if a.snapshot.Elevated {
-					ui.Text(c, "管理员").FontSize(11).TextColor(teal)
-				} else {
-					ui.Button(c, "启用管理员功能").OnClick(func() {
-						if err := requestElevation(a.engine.Store.Root); err != nil {
-							a.status = err.Error()
-						} else {
-							a.quit()
-						}
-					})
-				}
-				ui.Button(c, "刷新").Disabled(a.busy).OnClick(a.refresh)
+// sidebar 绘制左侧导航：品牌区、页面导航、当前模式与托盘操作。
+func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
+	side := ui.Column(c).Width(sideWidth).FillHeight().Shrink(0)
+	alpha := a.overlayAlpha()
+	if c.Vibrancy() {
+		side.LinearGradient(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+			{Color: ui.RGBA(9, 17, 24, alpha*0.98), At: 0},
+			{Color: ui.RGBA(6, 12, 17, alpha*0.92), At: 1},
+		}})
+	} else {
+		side.Background(ui.RGBA(10, 20, 27, alpha))
+	}
+	side.Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Line(r.X+r.W-1, r.Y, r.X+r.W-1, r.Y+r.H, 1, line)
+		p.FillRadialGradient(ui.Rect{X: r.X - 140, Y: r.Y + r.H - 400, W: 420, H: 420},
+			ui.RadialGradient{Stops: []ui.GradientStop{{Color: ui.RGBA(63, 232, 180, 0.08), At: 0}, {Color: ui.Transparent, At: 1}}}, 0)
+	})
+	side.Children(func() {
+		ui.Row(c).Height(barHeight).Shrink(0).Padding(0, 16, 0, 16+bar.Left).Gap(11).
+			AlignItems(ui.Center).DragWindow().Children(func() {
+			ui.Box(c).Size(32, 32).Radius(10).Center().
+				LinearGradient(ui.LinearGradient{Angle: 135, From: teal, To: blue}).
+				Shadow(0, 4, 18, 0, ui.RGBA(63, 232, 180, 0.35)).Children(func() {
+				ui.Image(c, logo).Width(22).Height(22)
 			})
-			ui.Column(c).Grow(1).FillWidth().Children(func() {
-				switch a.page {
-				case pageOverview:
-					a.overview(c)
-				case pageDualNetwork:
-					a.dualNetwork(c)
-				case pagePrograms:
-					a.programsPage(c)
-				case pageDomainRouting:
-					a.domainRulesPage(c)
-				case pageRules:
-					a.rulesPage(c)
-				case pageDiagnostics:
-					a.diagnostics(c)
-				case pageNetworkDiagnostics:
-					a.networkDiagnostics(c)
-				case pageDNS:
-					a.dnsPage(c)
-				case pageSettings:
-					a.settings(c)
-				}
+			ui.Column(c).Gap(0).Children(func() {
+				ui.Text(c, "Net Router").FontSize(15).Bold()
+				ui.Text(c, "双线路智能管理").FontSize(10).TextColor(muted)
 			})
-			ui.Row(c).FillWidth().Padding(12, 10).Gap(8).Radius(7).Background(panel).Border(1, line).Children(func() {
-				ui.Text(c, a.status).FontSize(12).Grow(1)
-				ui.Text(c, "更新 "+fallbackText(a.lastRefresh, "--:--:--")).FontSize(11).TextColor(muted)
-			})
+		})
+		ui.Column(c).Shrink(0).Padding(14, 12, 10).Gap(3).Children(func() {
+			for index, title := range pageTitles {
+				index, title := index, title
+				a.navItem(c, index, title)
+			}
+		})
+		ui.Column(c).Grow(1)
+		ui.Column(c).Shrink(0).Padding(0, 14, 0, 14).Gap(8).Children(func() {
+			a.modeCard(c)
+			ui.Button(c, "收起到托盘").FillWidth().Height(34).Radius(9).
+				Disabled(a.tray == nil).OnClick(func() { a.win.Hide() })
+			ui.Text(c, "Net Router "+Version).FontSize(10).TextColor(muted)
 		})
 	})
 }
 
+// workspace 绘制右侧工作区：顶栏、页面标题、页面内容与状态栏。
+func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
+	vibrant := c.Vibrancy()
+	main := ui.Column(c).Grow(1).MinWidth(0).FillHeight()
+	main.Draw(func(p *ui.Painter, r ui.Rect) { drawAmbient(p, r, vibrant, a.overlayAlpha()) })
+	main.Children(func() {
+		a.topBar(c, bar)
+		ui.Row(c).FillWidth().Shrink(0).Padding(18, pagePadding, 0).Gap(12).
+			AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Width(3).Height(24).Radius(2).
+				LinearGradient(ui.LinearGradient{Angle: 90, From: teal, To: cyan}).
+				Shadow(0, 0, 12, 0, ui.RGBA(63, 232, 180, 0.45))
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, pageTitles[a.page]).FontSize(23).Bold()
+				ui.Text(c, pageSubtitle(a.page)).FontSize(12).TextColor(muted).SingleLine()
+			})
+		})
+		ui.Column(c).Grow(1).FillWidth().Padding(16, pagePadding, 0).Children(func() {
+			switch a.page {
+			case pageOverview:
+				a.overview(c)
+			case pageDualNetwork:
+				a.dualNetwork(c)
+			case pagePrograms:
+				a.programsPage(c)
+			case pageDomainRouting:
+				a.domainRulesPage(c)
+			case pageRules:
+				a.rulesPage(c)
+			case pageDiagnostics:
+				a.diagnostics(c)
+			case pageNetworkDiagnostics:
+				a.networkDiagnostics(c)
+			case pageDNS:
+				a.dnsPage(c)
+			case pageSettings:
+				a.settings(c)
+			}
+		})
+		a.statusBar(c)
+	})
+}
+
+// topBar 是可拖动的标题栏：面包屑、线路状态灯、管理员与刷新操作。
+func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
+	ui.Row(c).Height(barHeight).Shrink(0).AlignItems(ui.Center).
+		Padding(0, 12+bar.Right, 0, pagePadding).Gap(8).Children(func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).DragWindow().Children(func() {
+			ui.Text(c, "NET ROUTER").FontSize(9.5).Bold().LetterSpacing(1.8).
+				TextColor(ui.RGBA(120, 220, 210, 0.75))
+			ui.Text(c, "/").FontSize(10).TextColor(ui.RGBA(140, 170, 185, 0.6))
+			ui.Text(c, pageTitles[a.page]).FontSize(11).TextColor(muted)
+		})
+		ui.Box(c).Grow(1).Height(barHeight).DragWindow()
+		connectionPill(c, "主线路", a.adapterUp(a.wired))
+		connectionPill(c, "无线", a.adapterUp(a.wifi))
+		if a.snapshot.Elevated {
+			ui.Row(c).Shrink(0).Gap(6).Padding(5, 10).Radius(10).AlignItems(ui.Center).
+				Background(ui.RGBA(63, 232, 180, 0.10)).Border(1, ui.RGBA(63, 232, 180, 0.28)).Children(func() {
+				statusLed(c, teal, 5)
+				ui.Text(c, "管理员").FontSize(11).TextColor(teal)
+			})
+		} else {
+			ui.Button(c, "启用管理员功能").Height(30).Radius(8).OnClick(func() {
+				if err := requestElevation(a.engine.Store.Root); err != nil {
+					a.status = err.Error()
+				} else {
+					a.quit()
+				}
+			})
+		}
+		ui.Button(c, "刷新").Height(30).Radius(8).Disabled(a.busy).Tooltip("F5").OnClick(a.refresh)
+	})
+}
+
+// statusBar 是底部状态条：状态灯、状态文字、快捷键提示与更新时间。
+func (a *App) statusBar(c *ui.Context) {
+	ui.Row(c).FillWidth().Shrink(0).Padding(10, pagePadding, 14, pagePadding).Children(func() {
+		ui.Row(c).FillWidth().Padding(9, 14).Gap(10).Radius(10).AlignItems(ui.Center).
+			Background(ui.RGBA(9, 18, 24, 0.72)).Border(1, ui.RGBA(120, 190, 214, 0.12)).Children(func() {
+			color := teal
+			text := strings.TrimSpace(a.status)
+			switch {
+			case a.busy:
+				color = warning
+				if text == "" {
+					text = "正在处理，请稍候…"
+				}
+			case text == "":
+				color = muted
+				text = "就绪 · 变更后自动同步"
+			}
+			statusLed(c, color, 6)
+			ui.Text(c, text).FontSize(11.5).TextColor(ink).Grow(1).SingleLine()
+			ui.Text(c, "Ctrl+1–9 切换 · F5 刷新").FontSize(10).TextColor(muted)
+			ui.Text(c, "更新 "+fallbackText(a.lastRefresh, "--:--:--")).FontSize(10).TextColor(muted)
+		})
+	})
+}
+
+// card 是页面中的玻璃面板：半透明底、渐变描边与柔和投影。
 func card(c *ui.Context, title, subtitle string, body func()) ui.Element {
-	return ui.Column(c).FillWidth().Padding(17).Gap(11).Radius(10).Background(panel).Border(1, line).Children(func() {
-		ui.Text(c, title).Bold().FontSize(17)
+	panelCard := ui.Column(c).FillWidth().Padding(18).Gap(12).Radius(14).
+		Background(panel).Border(1, line).
+		Shadow(0, 18, 44, -16, ui.RGBA(0, 0, 0, 0.55))
+	panelCard.BorderLinearGradient(ui.LinearGradient{Angle: 135, Stops: []ui.GradientStop{
+		{Color: ui.RGBA(120, 232, 220, 0.24), At: 0},
+		{Color: ui.RGBA(120, 190, 220, 0.08), At: 0.5},
+		{Color: ui.RGBA(80, 140, 220, 0.18), At: 1},
+	}})
+	panelCard.Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Width(3).Height(14).Radius(2).Background(teal)
+			ui.Text(c, title).Bold().FontSize(16).SingleLine()
+		})
 		if subtitle != "" {
 			ui.Text(c, subtitle).FontSize(12).TextColor(muted)
 		}
 		body()
 	})
+	return panelCard
 }
 
+// metric 是指标卡：顶部强调线、状态灯、数值与说明。
 func metric(c *ui.Context, title, value, detail string, color ui.Color) {
-	ui.Column(c).Grow(1).Padding(14).Gap(4).Radius(9).Background(raised).Border(1, line).Children(func() {
-		ui.Text(c, title).FontSize(11).TextColor(muted)
+	ui.Column(c).Grow(1).Padding(14).Gap(5).Radius(12).
+		Background(ui.RGBA(18, 32, 42, 0.70)).Border(1, ui.RGBA(120, 190, 214, 0.12)).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			p.FillGradient(ui.Rect{X: r.X + 14, Y: r.Y, W: 46, H: 2},
+				ui.LinearGradient{Angle: 90, From: color, To: ui.Transparent}, 1)
+			p.FillRadialGradient(ui.Rect{X: r.X + r.W - 90, Y: r.Y - 40, W: 180, H: 140},
+				ui.RadialGradient{Stops: []ui.GradientStop{{Color: color.Alpha(0.10), At: 0}, {Color: ui.Transparent, At: 1}}}, 0)
+		}).Children(func() {
+		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+			statusLed(c, color, 5)
+			ui.Text(c, title).FontSize(11).TextColor(muted).SingleLine()
+		})
 		ui.Text(c, value).FontSize(20).Bold().TextColor(color).SingleLine()
 		ui.Text(c, detail).FontSize(11).TextColor(muted).SingleLine()
 	})
@@ -156,7 +227,7 @@ func (a *App) overview(c *ui.Context) {
 			})
 			card(c, "一键切换", "切换会在数秒内保存方案并自动恢复专用路由。", func() {
 				ui.Row(c).FillWidth().Gap(10).Children(func() {
-					ui.PrimaryButton(c, "智能分流").Grow(1).Disabled(a.busy).OnClick(a.applyAndSaveScheme)
+					primaryButton(c, "智能分流").Grow(1).Disabled(a.busy).OnClick(a.applyAndSaveScheme)
 					ui.Button(c, "主线路优先").Grow(1).Disabled(a.busy).OnClick(a.applyWiredMode)
 				})
 				if a.currentEffectiveMode() == "wifi" {
@@ -244,7 +315,7 @@ func (a *App) dualNetwork(c *ui.Context) {
 					ui.Text(c, a.subscriptionDiff).FontSize(11).TextColor(muted)
 				}
 				ui.Row(c).Gap(8).Children(func() {
-					ui.PrimaryButton(c, "生成并自动应用").Disabled(a.busy).OnClick(a.generateProfileNow)
+					primaryButton(c, "生成并自动应用").Disabled(a.busy).OnClick(a.generateProfileNow)
 					ui.Button(c, "导出 YAML").Disabled(a.busy).OnClick(a.exportProfile)
 				})
 				ui.Text(c, "智能分流文件  "+filepath.Join(a.engine.Store.Root, "flclash-split-runtime.yaml")).FontSize(10).TextColor(muted)
@@ -260,7 +331,7 @@ func (a *App) dualNetwork(c *ui.Context) {
 					a.saveAppSettings()
 				}
 				ui.Row(c).Gap(10).Children(func() {
-					ui.PrimaryButton(c, "应用智能分流").Disabled(a.busy).OnClick(a.applyAndSaveScheme)
+					primaryButton(c, "应用智能分流").Disabled(a.busy).OnClick(a.applyAndSaveScheme)
 					ui.Button(c, "主线路优先").Disabled(a.busy).OnClick(a.applyWiredMode)
 				})
 				if a.currentEffectiveMode() == "wifi" {
@@ -306,7 +377,7 @@ func (a *App) programsPage(c *ui.Context) {
 				if a.programMode == "proxy" {
 					ui.Select(c, &a.programProxyGroup, a.proxyGroups).Label("代理组").Width(220)
 				}
-				ui.PrimaryButton(c, "添加并应用").Disabled(a.busy || a.programProcess == "" || (a.programMode == "proxy" && a.programProxyGroup == "")).OnClick(a.addProgramRule)
+				primaryButton(c, "添加并应用").Disabled(a.busy || a.programProcess == "" || (a.programMode == "proxy" && a.programProxyGroup == "")).OnClick(a.addProgramRule)
 			})
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 				ui.TextInput(c, &a.programPath).Label("完整路径（可选）").Placeholder(`C:\Program Files\App\app.exe`).Grow(1)
@@ -342,7 +413,7 @@ func (a *App) programsPage(c *ui.Context) {
 			{Title: "代理组", Width: 190},
 			{Title: "状态", Width: 80},
 		}
-		ui.Table(c, &a.programState, columns, len(programs), func(row, column int) {
+		table := ui.Table(c, &a.programState, columns, len(programs), func(row, column int) {
 			program := programs[row]
 			line := "直连"
 			if program.Mode == "proxy" {
@@ -350,7 +421,13 @@ func (a *App) programsPage(c *ui.Context) {
 			}
 			values := []string{program.Process, fallbackText(program.Path, "按进程名"), line, program.ProxyGroup, enabledText(program.Enabled)}
 			ui.Text(c, values[column]).SingleLine()
-		}).Grow(1).FillWidth()
+		}).FillWidth()
+		if len(programs) == 0 {
+			table.Height(120)
+			emptyState(c, "还没有程序分流规则", "填写程序名并选择线路，点击“添加并应用”即可创建。")
+		} else {
+			table.Grow(1)
+		}
 	})
 }
 
@@ -363,7 +440,7 @@ func (a *App) domainRulesPage(c *ui.Context) {
 				if a.domainMode == "proxy" {
 					ui.Select(c, &a.domainProxyGroup, a.proxyGroups).Label("代理组").Width(220)
 				}
-				ui.PrimaryButton(c, "添加并应用").
+				primaryButton(c, "添加并应用").
 					Disabled(a.busy || a.domainTarget == "" || (a.domainMode == "proxy" && a.domainProxyGroup == "")).
 					OnClick(a.addDomainRule)
 			})
@@ -390,7 +467,7 @@ func (a *App) domainRulesPage(c *ui.Context) {
 			{Title: "代理组", Width: 230},
 			{Title: "状态", Width: 90},
 		}
-		ui.Table(c, &a.domainState, columns, len(rules), func(row, column int) {
+		table := ui.Table(c, &a.domainState, columns, len(rules), func(row, column int) {
 			rule := rules[row]
 			line := "直连"
 			if rule.Mode == "proxy" {
@@ -398,7 +475,13 @@ func (a *App) domainRulesPage(c *ui.Context) {
 			}
 			values := []string{rule.Target, rule.Kind, line, rule.ProxyGroup, enabledText(rule.Enabled)}
 			ui.Text(c, values[column]).SingleLine()
-		}).Grow(1).FillWidth()
+		}).FillWidth()
+		if len(rules) == 0 {
+			table.Height(120)
+			emptyState(c, "还没有域名分流规则", "输入域名或 IP，选择线路后点击“添加并应用”。")
+		} else {
+			table.Grow(1)
+		}
 	})
 }
 
@@ -409,7 +492,7 @@ func (a *App) rulesPage(c *ui.Context) {
 				ui.TextInput(c, &a.ruleMatch).Label("域名或 IP").Placeholder("输入域名、单个 IP 或 CIDR").Width(310)
 				ui.Select(c, &a.ruleTarget, a.routeTargetNames()).Label("走哪张网卡").Width(210)
 				ui.TextInput(c, &a.ruleDNS).Label("解析 DNS").Placeholder("留空自动选择").Width(160)
-				ui.PrimaryButton(c, "添加并应用").Disabled(a.busy).OnClick(a.addAccessRule)
+				primaryButton(c, "添加并应用").Disabled(a.busy).OnClick(a.addAccessRule)
 			})
 			ui.Checkbox(c, &a.ruleAutoNetwork, "输入单个 IPv4 时自动补全网络位")
 		})
@@ -433,11 +516,17 @@ func (a *App) rulesPage(c *ui.Context) {
 			{Title: "线路", Width: 170},
 			{Title: "状态", Width: 82},
 		}
-		ui.Table(c, &a.ruleState, columns, len(rules), func(row, column int) {
+		table := ui.Table(c, &a.ruleState, columns, len(rules), func(row, column int) {
 			rule := rules[row]
 			values := []string{rule.Match, rule.Kind, a.displayAdapterName(rule.TargetName), ruleLine(rule), enabledText(rule.Enabled)}
 			ui.Text(c, values[column]).SingleLine()
-		}).Grow(1).FillWidth()
+		}).FillWidth()
+		if len(rules) == 0 {
+			table.Height(120)
+			emptyState(c, "还没有访问规则", "输入域名或 IP，选择出口网卡后点击“添加并应用”。")
+		} else {
+			table.Grow(1)
+		}
 		ui.Text(c, "预置网段可停用；OpenVPN 入口由软件自动发现。").FontSize(11).TextColor(muted)
 	})
 }
@@ -506,7 +595,7 @@ func (a *App) diagnostics(c *ui.Context) {
 		query := card(c, "查询实际线路", "输入域名或 IPv4，解析后按访问地址匹配规则并使用当前 Windows 最长前缀路由。", func() {
 			ui.Row(c).FillWidth().Gap(8).Children(func() {
 				ui.TextInput(c, &a.queryTarget).Label("目标").Placeholder("输入要查询的域名或 IP").Grow(1)
-				ui.PrimaryButton(c, "查询").Disabled(a.busy).OnClick(a.queryRoute)
+				primaryButton(c, "查询").Disabled(a.busy).OnClick(a.queryRoute)
 			})
 			if a.querySummary != "" {
 				ui.Text(c, a.querySummary).TextColor(teal)
@@ -538,6 +627,7 @@ func (a *App) settings(c *ui.Context) {
 
 	ui.Scroll(c).Fill().Children(func() {
 		ui.Column(c).FillWidth().Gap(14).Children(func() {
+			a.appearanceCard(c)
 			card(c, "启动与网卡名称", "显示名称只影响界面和图板，不改变 Windows 网卡名称或代理配置。", func() {
 				if ui.Checkbox(c, &a.startupEnabled, "登录 Windows 后自动应用 Net Router 方案").Disabled(a.busy || a.startup == nil).Changed() {
 					a.setStartup(a.startupEnabled)
@@ -607,7 +697,7 @@ func (a *App) settings(c *ui.Context) {
 				}
 				ui.Row(c).Gap(8).Children(func() {
 					ui.Button(c, "高级设置").OnClick(func() { a.showAdvanced = !a.showAdvanced })
-					ui.PrimaryButton(c, "保存应用设置").Disabled(a.busy).OnClick(a.saveAppSettings)
+					primaryButton(c, "保存应用设置").Disabled(a.busy).OnClick(a.saveAppSettings)
 				})
 				if a.showAdvanced {
 					ui.Text(c, "FlClash / Mihomo TUN 排除网段").FontSize(12).TextColor(muted)
@@ -616,7 +706,7 @@ func (a *App) settings(c *ui.Context) {
 			})
 			card(c, "配置备份与恢复", "包含应用设置、网卡方案和全部分流规则，不含代理节点 YAML与日志；备份中的订阅和控制设置可能含凭据，请妥善保管。", func() {
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					ui.PrimaryButton(c, "立即备份").Disabled(a.busy).OnClick(a.createConfigurationBackupNow)
+					primaryButton(c, "立即备份").Disabled(a.busy).OnClick(a.createConfigurationBackupNow)
 					ui.Button(c, "导出配置").Disabled(a.busy).OnClick(a.exportConfigurationBackup)
 					ui.Button(c, "导入并恢复").Disabled(a.busy).OnClick(a.importConfigurationBackup)
 				})
@@ -642,7 +732,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 		ui.Column(c).FillWidth().Gap(14).Children(func() {
 			card(c, "一键网络诊断", "检查网卡、IPv6 泄漏、DNS、专用路由、FlClash 控制器和 VPN/TUN 冲突。", func() {
 				ui.Row(c).Gap(10).Children(func() {
-					ui.PrimaryButton(c, "运行诊断").Disabled(a.diagnosticRunning).OnClick(a.runNetworkDiagnostics)
+					primaryButton(c, "运行诊断").Disabled(a.diagnosticRunning).OnClick(a.runNetworkDiagnostics)
 					if a.diagnosticReport.GeneratedAt != "" {
 						ui.Text(c, "生成于 "+a.diagnosticReport.GeneratedAt).FontSize(11).TextColor(muted)
 					}
@@ -730,7 +820,7 @@ func (a *App) advancedSettings(c *ui.Context) {
 			ui.Select(c, &a.routeNIC, a.routeTargetNames()).Width(150)
 			ui.TextInput(c, &a.routeMetric).Placeholder("跃点").Width(60)
 			ui.Button(c, "预览").Disabled(a.busy).OnClick(a.previewTemporaryRoute)
-			ui.PrimaryButton(c, "添加").Disabled(a.busy || a.routePlan == nil || !a.snapshot.Elevated).OnClick(func() {
+			primaryButton(c, "添加").Disabled(a.busy || a.routePlan == nil || !a.snapshot.Elevated).OnClick(func() {
 				if a.routePlan == nil {
 					return
 				}
@@ -771,7 +861,7 @@ func (a *App) advancedSettings(c *ui.Context) {
 		if a.restorePreview != "" {
 			ui.Text(c, a.restorePreview).TextColor(warning)
 			ui.Checkbox(c, &a.agreed, "确认执行以上恢复操作")
-			ui.PrimaryButton(c, "确认恢复").Disabled(a.busy || !a.snapshot.Elevated || !a.agreed).OnClick(func() {
+			primaryButton(c, "确认恢复").Disabled(a.busy || !a.snapshot.Elevated || !a.agreed).OnClick(func() {
 				id := strings.Split(a.backupChoice, " · ")[0]
 				a.operation("恢复备份", func() error { return a.engine.Restore(id) })
 			})

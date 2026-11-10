@@ -39,7 +39,7 @@ func (a *App) dnsPage(c *ui.Context) {
 				if a.busy {
 					buttonLabel = "正在处理，请稍候…"
 				}
-				ui.PrimaryButton(c, buttonLabel).Disabled(a.busy).OnClick(a.saveDNSSettings)
+				primaryButton(c, buttonLabel).Disabled(a.busy).OnClick(a.saveDNSSettings)
 				ui.Text(c, "线路名称随网卡自定义名称同步更新。").FontSize(11).TextColor(muted)
 			})
 		})

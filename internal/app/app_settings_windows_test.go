@@ -56,6 +56,25 @@ func TestAppSettingsDefaultsIPv6EgressGuard(t *testing.T) {
 	}
 }
 
+func TestAppSettingsOverlayOpacityMigratesAndPersists(t *testing.T) {
+	store := AppSettingsStore{Root: t.TempDir()}
+	if err := os.WriteFile(store.Path(), []byte(`{"Version":4,"SubscriptionIntervalMinutes":30}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load()
+	if err != nil || got.UIOverlayOpacity != defaultOverlayOpacity {
+		t.Fatalf("legacy settings did not get the default overlay opacity: %+v err=%v", got, err)
+	}
+	got.UIOverlayOpacity = 0.55
+	if err = store.Save(got); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.Load()
+	if err != nil || reloaded.UIOverlayOpacity != 0.55 {
+		t.Fatalf("overlay opacity was not preserved: %+v err=%v", reloaded, err)
+	}
+}
+
 func TestSubscriptionUpdateDue(t *testing.T) {
 	settings := AppSettings{SubscriptionIntervalMinutes: 30}
 	scheme := DesktopScheme{

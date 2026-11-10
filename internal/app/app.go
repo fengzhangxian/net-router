@@ -98,6 +98,8 @@ type App struct {
 	windowChoice           string
 	capturingWindow        bool
 	appSettings            AppSettings
+	uiOpacity              float64
+	appearanceSaving       bool
 	wiredDisplayName       string
 	wifiDisplayName        string
 	adapterLabelRevision   uint64
@@ -197,6 +199,7 @@ func newApp(e Engine) *App {
 		speedURL:       "https://speed.cloudflare.com/__down?bytes=5000000",
 		mtuHost:        "www.baidu.com",
 		simulationKind: "自动",
+		uiOpacity:      defaultOverlayOpacity,
 	}
 }
 
@@ -716,6 +719,10 @@ func (a *App) applyAppSettings(settings AppSettings) {
 		a.tunMTU = ""
 	}
 	a.tunStack = settings.TunStack
+	a.uiOpacity = settings.UIOverlayOpacity
+	if a.uiOpacity <= 0 {
+		a.uiOpacity = defaultOverlayOpacity
+	}
 	a.dnsSettings = defaultDNSSettings()
 	if settings.DNS != nil {
 		a.dnsSettings = *settings.DNS
@@ -818,6 +825,17 @@ func replaceAdapterLabel(value, oldLabel, newLabel, actualName string) string {
 	return value
 }
 
+// persistAppearance 只保存外观设置，拖动透明度滑块时不必同步网络方案。
+func (a *App) persistAppearance() {
+	settings := a.appSettings
+	settings.UIOverlayOpacity = a.uiOpacity
+	if err := a.appSettingsStore.Save(settings); err != nil {
+		a.status = "外观设置保存失败：" + err.Error()
+		return
+	}
+	a.appSettings = settings
+}
+
 func (a *App) saveAppSettings() {
 	if a.busy {
 		return
@@ -864,6 +882,7 @@ func (a *App) saveAppSettings() {
 		WifiAutoConnectSSID:         a.wifiAutoConnectSSID,
 		DNS:                         dns,
 		ProfileOverrides:            a.profileOverrides,
+		UIOverlayOpacity:            a.uiOpacity,
 	}
 	a.operation("保存应用设置", func() error {
 		if err := a.appSettingsStore.Save(settings); err != nil {
