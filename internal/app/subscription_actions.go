@@ -60,47 +60,39 @@ func (a *App) addSubscriptionSource() {
 	url := strings.TrimSpace(a.subscriptionFormURL)
 	local := strings.TrimSpace(a.subscriptionFormSource)
 	if url == "" && local == "" {
-		a.status = "请填写订阅地址或本地 YAML 路径"
+		a.ruleFormError = "请填写订阅地址或本地 YAML 路径"
+		a.status = a.ruleFormError
 		return
 	}
 	if url != "" && local != "" {
-		a.status = "订阅地址和本地 YAML 只能填写一项"
+		a.ruleFormError = "订阅地址和本地 YAML 只能填写一项"
+		a.status = a.ruleFormError
 		return
 	}
 	editing := a.subscriptionEditing
 	if editing >= 0 && editing < len(a.subscriptions) {
-		updated := append([]SubscriptionSource(nil), a.subscriptions...)
-		entry := updated[editing]
+		entry := a.subscriptions[editing]
 		entry.Name, entry.URL, entry.ProfileSource = name, url, local
-		entry.ID = ""
-		updated[editing] = entry
-		normalized := normalizeSubscriptionSources(updated)
-		if len(normalized) != len(updated) {
-			a.status = "修改后的订阅源与其他订阅源重复"
+		if _, err := a.UpdateSubscriptionDraft(entry.ID, entry); err != nil {
+			a.ruleFormError = err.Error()
+			a.status = a.ruleFormError
 			return
 		}
-		a.subscriptions = normalized
 		a.cancelSubscriptionEdit()
-		a.persistSubscriptionSources("订阅源已更新")
+		a.ruleFormError = ""
+		a.status = "订阅源修改已加入草稿，待预览后统一应用"
 		return
 	}
-	// A new source always goes last: give it a priority above every existing
-	// one so a tie cannot reorder sources by name and change the primary.
-	maxPriority := 0
-	for _, source := range a.subscriptions {
-		if source.Priority > maxPriority {
-			maxPriority = source.Priority
-		}
-	}
-	next := append(append([]SubscriptionSource(nil), a.subscriptions...), SubscriptionSource{Name: name, URL: url, ProfileSource: local, Enabled: true, Priority: maxPriority + 1})
-	normalized := normalizeSubscriptionSources(next)
-	if len(normalized) == len(a.subscriptions) {
-		a.status = "该订阅源已存在"
+	if _, err := a.AddSubscriptionDraft(SubscriptionSource{
+		Name: name, URL: url, ProfileSource: local, Enabled: true,
+	}); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	a.subscriptions = normalized
 	a.subscriptionFormName, a.subscriptionFormURL, a.subscriptionFormSource = "", "", ""
-	a.persistSubscriptionSources("订阅源已添加")
+	a.ruleFormError = ""
+	a.status = "订阅源已加入草稿，待预览后统一应用"
 }
 
 func (a *App) editSubscriptionSource(index int) {
@@ -112,51 +104,56 @@ func (a *App) editSubscriptionSource(index int) {
 	a.subscriptionFormName = source.Name
 	a.subscriptionFormURL = source.URL
 	a.subscriptionFormSource = source.ProfileSource
+	a.ruleFormError = ""
 	a.status = "正在编辑订阅源：" + source.Name
 }
 
 func (a *App) cancelSubscriptionEdit() {
 	a.subscriptionEditing = -1
 	a.subscriptionFormName, a.subscriptionFormURL, a.subscriptionFormSource = "", "", ""
+	a.ruleFormError = ""
 }
 
 func (a *App) removeSubscriptionSource(index int) {
 	if index < 0 || index >= len(a.subscriptions) {
 		return
 	}
-	a.subscriptions = append(append([]SubscriptionSource(nil), a.subscriptions[:index]...), a.subscriptions[index+1:]...)
+	source := a.subscriptions[index]
+	if _, err := a.BatchDeleteRules(RuleKindSubscription, []string{source.ID}); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
+		return
+	}
 	if a.subscriptionEditing == index {
 		a.cancelSubscriptionEdit()
 	} else if a.subscriptionEditing > index {
 		a.subscriptionEditing--
 	}
-	for i := range a.subscriptions {
-		a.subscriptions[i].Priority = i + 1
-	}
 	if len(a.subscriptions) == 0 {
 		a.subscriptionURL, a.source = "", ""
 	}
-	a.persistSubscriptionSources("订阅源已删除")
+	a.ruleFormError = ""
+	a.status = "订阅源删除已加入草稿，待预览后统一应用"
 }
 
 func (a *App) moveSubscriptionSource(index, delta int) {
-	other := index + delta
-	if index < 0 || index >= len(a.subscriptions) || other < 0 || other >= len(a.subscriptions) {
+	if index < 0 || index >= len(a.subscriptions) {
 		return
 	}
-	a.subscriptions[index], a.subscriptions[other] = a.subscriptions[other], a.subscriptions[index]
-	for i := range a.subscriptions {
-		a.subscriptions[i].Priority = i + 1
+	if err := a.MoveSubscriptionDraft(a.subscriptions[index].ID, delta); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
+		return
 	}
-	a.persistSubscriptionSources("订阅源优先级已保存")
+	a.ruleFormError = ""
+	a.status = "订阅源优先级修改已加入草稿，待预览后统一应用"
 }
 
+// persistSubscriptionSources is kept for callers that only need a status
+// message. Subscription edits now persist to the rule draft, never to the live
+// scheme, until ApplyRuleDraft succeeds.
 func (a *App) persistSubscriptionSources(message string) {
-	if _, err := a.saveCurrentSchemeSettings(); err != nil {
-		a.status = "保存订阅源失败：" + err.Error()
-		return
-	}
-	a.status = message
+	a.status = message + "（草稿，待统一应用）"
 }
 
 func (a *App) rollbackSubscription() {

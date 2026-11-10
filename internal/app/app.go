@@ -21,149 +21,173 @@ import (
 )
 
 type App struct {
-	win                    *mygo.Window
-	tray                   *mygo.Tray
-	trayMenu               *mygo.Menu
-	startup                Startup
-	startupItem            *mygo.MenuItem
-	startupEnabled         bool
-	startupNote            string
-	quitting               bool
-	engine                 Engine
-	snapshot               network.Snapshot
-	backups                []Backup
-	page                   int
-	busy                   bool
-	status                 string
-	lastRefresh            string
-	wired                  string
-	wifi                   string
-	wiredChoice            string
-	wifiChoice             string
-	priority               *network.PriorityPlan
-	agreed                 bool
-	preview                string
-	applyPreview           applyPreviewState
-	routeNIC               string
-	prefix                 string
-	gateway                string
-	routeMetric            string
-	routePlan              *network.Route
-	routeFilter            string
-	routeState             ui.ListState
-	source                 string
-	subscriptionURL        string
-	subscriptions          []SubscriptionSource
-	subscriptionFormName   string
-	subscriptionFormURL    string
-	subscriptionFormSource string
-	subscriptionDiff       string
-	subscriptionInfo       string
-	companyDNS             string
-	companyDNSManual       bool
-	subscriptionEditing    int
-	exclusions             string
-	profileReady           bool
-	profileInfo            string
-	backupChoice           string
-	restorePreview         string
-	schemeStore            SchemeStore
-	scheme                 *DesktopScheme
-	autoApply              bool
-	autoApplying           bool
-	routeWatch             bool
-	topologyWatch          bool
-	routeRules             []RouteRule
-	ruleStore              RouteRuleStore
-	routingPolicyStore     RoutingPolicyStore
-	appSettingsStore       AppSettingsStore
-	domainRules            []DomainRule
-	domainTarget           string
-	domainMode             string
-	domainProxyGroup       string
-	domainFilter           string
-	domainSelected         int
-	domainState            ui.ListState
-	programs               []ProgramRule
-	programProcess         string
-	programPath            string
-	programSHA256          string
-	programPublisher       string
-	programMode            string
-	programProxyGroup      string
-	programFilter          string
-	programSelected        int
-	programState           ui.ListState
-	windowChoices          []string
-	windowChoice           string
-	capturingWindow        bool
-	appSettings            AppSettings
-	uiOpacity              float64
-	uiTheme                string
-	appearanceSaving       bool
-	wiredDisplayName       string
-	wifiDisplayName        string
-	adapterLabelRevision   uint64
-	controllerURL          string
-	controllerSecret       string
-	controllerTest         string
-	defaultProxyGroup      string
-	autoFallback           bool
-	autoUpdateSubscription bool
-	forceReloadUnchanged   bool
-	protectProxyEgress     bool
-	blockIPv6Egress        bool
-	ipv6GuardStatus        string
-	ipv6GuardItem          *mygo.MenuItem
-	autoStartFlClash       bool
-	flClashExePath         string
-	autoConnectWifi        bool
-	wifiAutoConnectSSID    string
-	wifiLocationAllowed    bool
-	dnsSettings            DNSSettings
-	subscriptionInterval   string
-	profileOverrides       string
-	tunMTU                 string
-	tunStack               string
-	proxyGroups            []string
-	topologyFilter         string
-	topologyRows           []TopologyRow
-	topologyUpdated        string
-	topologyRefreshing     bool
-	topologyScroll         ui.ScrollState
-	topologyPage           int
-	ruleMatch              string
-	ruleTarget             string
-	ruleDNS                string
-	ruleAutoNetwork        bool
-	ruleChoice             string
-	ruleFilter             string
-	ruleState              ui.ListState
-	ruleSelected           int
-	queryTarget            string
-	queryResults           []RouteDecision
-	querySummary           string
-	showAdvanced           bool
-	showConfigOverrides    bool
-	configBackupInfo       string
-	diagnosticReport       DiagnosticReport
-	diagnosticRunning      bool
-	speedURL               string
-	speedProbe             SpeedProbe
-	mtuHost                string
-	mtuResult              string
-	simulationInput        string
-	simulationKind         string
-	simulationResult       SimulationResult
-	simulationRunning      bool
-	syncWarnings           []string
-	lastSync               string
-	networkRunner          *serialRunner
-	startupMu              sync.Mutex
-	routeWatchMu           sync.Mutex
-	topologyWatchMu        sync.Mutex
-	runtimeStateMu         sync.RWMutex
-	effectiveMode          string
+	win                         *mygo.Window
+	tray                        *mygo.Tray
+	trayMenu                    *mygo.Menu
+	startup                     Startup
+	startupItem                 *mygo.MenuItem
+	startupEnabled              bool
+	startupNote                 string
+	quitting                    bool
+	engine                      Engine
+	snapshot                    network.Snapshot
+	backups                     []Backup
+	page                        int
+	busy                        bool
+	status                      string
+	lastRefresh                 string
+	wired                       string
+	wifi                        string
+	wiredChoice                 string
+	wifiChoice                  string
+	priority                    *network.PriorityPlan
+	agreed                      bool
+	preview                     string
+	applyPreview                applyPreviewState
+	routeNIC                    string
+	prefix                      string
+	gateway                     string
+	routeMetric                 string
+	routePlan                   *network.Route
+	routeFilter                 string
+	routeState                  ui.ListState
+	source                      string
+	subscriptionURL             string
+	subscriptions               []SubscriptionSource
+	subscriptionFormName        string
+	subscriptionFormURL         string
+	subscriptionFormSource      string
+	subscriptionDiff            string
+	subscriptionInfo            string
+	companyDNS                  string
+	companyDNSManual            bool
+	subscriptionEditing         int
+	exclusions                  string
+	profileReady                bool
+	profileInfo                 string
+	backupChoice                string
+	restorePreview              string
+	schemeStore                 SchemeStore
+	scheme                      *DesktopScheme
+	autoApply                   bool
+	autoApplying                bool
+	routeWatch                  bool
+	topologyWatch               bool
+	routeRules                  []RouteRule
+	ruleStore                   RouteRuleStore
+	routingPolicyStore          RoutingPolicyStore
+	appSettingsStore            AppSettingsStore
+	domainRules                 []DomainRule
+	domainTarget                string
+	domainMode                  string
+	domainProxyGroup            string
+	domainFilter                string
+	domainSelected              int
+	domainState                 ui.ListState
+	programs                    []ProgramRule
+	programProcess              string
+	programPath                 string
+	programSHA256               string
+	programPublisher            string
+	programMode                 string
+	programProxyGroup           string
+	programFilter               string
+	programSelected             int
+	programState                ui.ListState
+	networkRecovery             networkRecoveryState
+	ruleSelection               map[RuleKind]map[string]bool
+	ruleEditingKind             RuleKind
+	ruleEditingID               string
+	rulePreviewOpen             bool
+	ruleFormError               string
+	windowPrograms              []WindowProgram
+	windowChoices               []string
+	windowChoice                string
+	capturingWindow             bool
+	appSettings                 AppSettings
+	uiOpacity                   float64
+	uiTheme                     string
+	appearanceSaving            bool
+	wiredDisplayName            string
+	wifiDisplayName             string
+	adapterLabelRevision        uint64
+	controllerURL               string
+	controllerSecret            string
+	controllerTest              string
+	defaultProxyGroup           string
+	autoFallback                bool
+	autoUpdateSubscription      bool
+	forceReloadUnchanged        bool
+	protectProxyEgress          bool
+	blockIPv6Egress             bool
+	ipv6GuardStatus             string
+	ipv6GuardItem               *mygo.MenuItem
+	autoStartFlClash            bool
+	flClashExePath              string
+	autoConnectWifi             bool
+	wifiAutoConnectSSID         string
+	wifiLocationAllowed         bool
+	dnsSettings                 DNSSettings
+	subscriptionInterval        string
+	profileOverrides            string
+	tunMTU                      string
+	tunStack                    string
+	proxyGroups                 []string
+	topologyFilter              string
+	topologyRows                []TopologyRow
+	topologyUpdated             string
+	topologyRefreshing          bool
+	topologyScroll              ui.ScrollState
+	topologyPage                int
+	ruleMatch                   string
+	ruleTarget                  string
+	ruleDNS                     string
+	ruleAutoNetwork             bool
+	ruleChoice                  string
+	ruleFilter                  string
+	ruleState                   ui.ListState
+	ruleSelected                int
+	queryTarget                 string
+	queryResults                []RouteDecision
+	querySummary                string
+	showAdvanced                bool
+	showConfigOverrides         bool
+	configurationHistory        *ConfigurationHistory
+	configurationHistoryPreview *ConfigurationHistoryPreview
+	configurationHistoryLimit   string
+	configBackupInfo            string
+	diagnosticReport            DiagnosticReport
+	diagnosticRunning           bool
+	speedURL                    string
+	speedProbe                  SpeedProbe
+	mtuHost                     string
+	mtuResult                   string
+	simulationInput             string
+	simulationKind              string
+	simulationResult            SimulationResult
+	simulationRunning           bool
+	syncWarnings                []string
+	lastSync                    string
+	networkRunner               *serialRunner
+	startupMu                   sync.Mutex
+	routeWatchMu                sync.Mutex
+	topologyWatchMu             sync.Mutex
+	runtimeStateMu              sync.RWMutex
+	effectiveMode               string
+
+	// Rule draft editor. All rule edits are staged here and only written to the
+	// live route/policy files by ApplyRuleDraft.
+	ruleEdit          RuleEditorState
+	ruleEditPreview   RuleEditPreview
+	ruleEditStatus    RuleApplyStatus
+	ruleEditConflicts []RuleConflict
+	ruleEditSession   ruleEditSession
+	ruleEditMu        sync.Mutex
+	// ruleEditSync is a test seam for the network synchronization step. Nil
+	// means use synchronizeSavedSchemeLocked.
+	ruleEditSync func(forceFetch, forceReload bool) (ConfigurationSyncResult, error)
+	// applyStatus covers every apply/save operation, not only rule drafts.
+	applyStatus ApplyStatusState
 }
 
 const (
@@ -189,7 +213,7 @@ type TopologyRow struct {
 }
 
 func newApp(e Engine) *App {
-	return &App{
+	a := &App{
 		engine: e, schemeStore: SchemeStore{Root: e.Store.Root}, ruleStore: RouteRuleStore{Root: e.Store.Root},
 		routingPolicyStore: RoutingPolicyStore{Root: e.Store.Root},
 		appSettingsStore:   AppSettingsStore{Root: e.Store.Root},
@@ -203,6 +227,15 @@ func newApp(e Engine) *App {
 		uiOpacity:      defaultOverlayOpacity,
 		uiTheme:        defaultSkinID,
 	}
+	settings, err := a.appSettingsStore.Load()
+	if err == nil {
+		a.configurationHistoryLimit = strconv.Itoa(settings.ConfigurationHistoryLimit)
+		a.configurationHistory, err = a.newConfigurationHistory(settings.ConfigurationHistoryLimit)
+	}
+	if err != nil {
+		a.status = "配置历史初始化失败：" + err.Error()
+	}
+	return a
 }
 
 func (a *App) refresh() {
@@ -223,13 +256,19 @@ func (a *App) refresh() {
 		networkPolicy, policyErr := a.routingPolicyStore.Load()
 		appSettings, settingsErr := a.appSettingsStore.Load()
 		proxyGroups := loadProxyGroups(a.engine.Store.Root)
+		// Build the persisted editor base before touching the UI. A dirty draft
+		// is kept as-is; only BaseStale is updated when disk content changed.
+		persistedRules := RuleEditSnapshot{
+			RouteRules: rules, DomainRules: networkPolicy.DomainRules, ProgramRules: networkPolicy.Programs,
+		}
+		if scheme != nil {
+			persistedRules.Subscriptions = schemeSubscriptionSources(*scheme, false)
+		}
+		effectiveRules, editErr := a.prepareRuleEditorRefresh(persistedRules)
 		a.win.Update(func() {
 			a.busy = false
 			a.startupEnabled = startupEnabled
 			a.scheme = scheme
-			a.routeRules = rules
-			a.domainRules = networkPolicy.DomainRules
-			a.programs = networkPolicy.Programs
 			a.applyAppSettings(appSettings)
 			a.proxyGroups = proxyGroups
 			if a.programProxyGroup == "" {
@@ -248,7 +287,6 @@ func (a *App) refresh() {
 				a.autoApply = scheme.StartOnLogin
 				a.wired = scheme.WiredName
 				a.wifi = scheme.WifiName
-				a.routeRules = bindBuiltInRules(a.routeRules, s, *scheme)
 				a.loadSchemeProfile(*scheme)
 			}
 			a.startupNote = ""
@@ -268,6 +306,9 @@ func (a *App) refresh() {
 			if settingsErr != nil {
 				loadNotes = append(loadNotes, settingsErr.Error())
 			}
+			if editErr != nil {
+				loadNotes = append(loadNotes, editErr.Error())
+			}
 			a.startupNote = strings.Join(loadNotes, "；")
 			if a.startupItem != nil {
 				a.syncStartupMenu()
@@ -279,6 +320,7 @@ func (a *App) refresh() {
 			a.snapshot = s
 			a.backups = backups
 			a.lastRefresh = time.Now().Format("15:04:05")
+			a.applyRuleEditorUI(effectiveRules, s, scheme)
 			a.refreshCompanyDNSDisplay()
 			a.priority = nil
 			a.routePlan = nil
@@ -316,18 +358,25 @@ func (a *App) refresh() {
 }
 
 func (a *App) refreshWindowPrograms() {
+	if a.busy {
+		return
+	}
+	a.busy = true
 	go func() {
-		programs, err := listWindowPrograms()
+		programs, err := listRunningPrograms()
 		a.win.Update(func() {
+			a.busy = false
 			if err != nil {
-				a.status = "读取运行窗口失败：" + err.Error()
+				a.status = "读取运行程序失败：" + err.Error()
 				return
 			}
-			a.windowChoices = a.windowChoices[:0]
+			a.windowPrograms = programs
+			a.windowChoice = ""
+			a.windowChoices = nil
 			for _, program := range programs {
-				a.windowChoices = append(a.windowChoices, program.Process+" · "+program.Title)
+				a.windowChoices = append(a.windowChoices, programChoiceLabel(program))
 			}
-			a.status = fmt.Sprintf("已识别 %d 个运行窗口", len(a.windowChoices))
+			a.status = fmt.Sprintf("已识别 %d 个运行程序", len(a.windowChoices))
 		})
 	}()
 }
@@ -337,11 +386,13 @@ func (a *App) useSelectedWindowProgram() {
 		a.status = "请先选择一个运行窗口"
 		return
 	}
-	process, _, ok := strings.Cut(a.windowChoice, " · ")
-	if ok {
-		a.programProcess = process
-		a.status = "已识别程序：" + process
+	for _, program := range a.windowPrograms {
+		if programChoiceLabel(program) == a.windowChoice {
+			a.setProgramSelection(program)
+			return
+		}
 	}
+	a.status = "程序列表已变化，请刷新后重新选择"
 }
 
 func (a *App) captureForegroundProgram() {
@@ -362,19 +413,13 @@ func (a *App) captureForegroundProgram() {
 				a.status = "窗口识别失败：" + err.Error()
 				return
 			}
-			a.programProcess = program.Process
-			a.status = "已识别程序：" + program.Process
+			a.setProgramSelection(program)
 		})
 	}()
 }
 
 func (a *App) addProgramRule() {
 	if a.busy {
-		return
-	}
-	policy, err := a.routingPolicyStore.Load()
-	if err != nil {
-		a.status = "读取程序分流配置失败：" + err.Error()
 		return
 	}
 	rule := ProgramRule{
@@ -387,7 +432,8 @@ func (a *App) addProgramRule() {
 	}
 	normalized, err := normalizeProgramRules([]ProgramRule{rule})
 	if err != nil {
-		a.status = "添加程序分流失败：" + err.Error()
+		a.ruleFormError = "添加程序分流失败：" + err.Error()
+		a.status = a.ruleFormError
 		return
 	}
 	rule = normalized[0]
@@ -399,53 +445,30 @@ func (a *App) addProgramRule() {
 			a.win.Update(func() {
 				a.busy = false
 				if verifyErr != nil {
-					a.status = "添加程序分流失败：" + verifyErr.Error()
+					a.ruleFormError = "添加程序分流失败：" + verifyErr.Error()
+					a.status = a.ruleFormError
 					return
 				}
-				latest, loadErr := a.routingPolicyStore.Load()
-				if loadErr != nil {
-					a.status = loadErr.Error()
-					return
-				}
-				a.saveVerifiedProgramRule(latest, rule)
+				a.saveVerifiedProgramRule(NetworkPolicy{}, rule)
 			})
 		}()
 		return
 	}
-	a.saveVerifiedProgramRule(policy, rule)
+	a.saveVerifiedProgramRule(NetworkPolicy{}, rule)
 }
 
-func (a *App) saveVerifiedProgramRule(policy NetworkPolicy, rule ProgramRule) {
-	var err error
-	replaced := false
-	for index := range policy.Programs {
-		if programRuleKey(policy.Programs[index]) == programRuleKey(rule) {
-			rule.ID = policy.Programs[index].ID
-			rule.CreatedAt = policy.Programs[index].CreatedAt
-			policy.Programs[index] = rule
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		policy.Programs = append(policy.Programs, rule)
-	}
-	policy.Programs, err = normalizeProgramRules(policy.Programs)
-	if err != nil {
-		a.status = err.Error()
+func (a *App) saveVerifiedProgramRule(_ NetworkPolicy, rule ProgramRule) {
+	if _, err := a.AddProgramRuleDraft(rule); err != nil {
+		a.ruleFormError = "添加程序分流失败：" + err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	if err = a.routingPolicyStore.Save(policy); err != nil {
-		a.status = "保存程序分流失败：" + err.Error()
-		return
-	}
-	a.programs = policy.Programs
 	a.programProcess = ""
 	a.programPath = ""
 	a.programSHA256 = ""
 	a.programPublisher = ""
-	a.status = "程序分流规则已保存，正在重新应用网络配置…"
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "程序分流规则已加入草稿，待预览后统一应用"
 }
 
 func (a *App) selectedProgramRule() (ProgramRule, error) {
@@ -472,11 +495,6 @@ func (a *App) addDomainRule() {
 	if a.busy {
 		return
 	}
-	policy, err := a.routingPolicyStore.Load()
-	if err != nil {
-		a.status = "读取域名分流规则失败：" + err.Error()
-		return
-	}
 	rule := DomainRule{
 		Target: a.domainTarget, Mode: a.domainMode, ProxyGroup: a.domainProxyGroup,
 		Enabled: true,
@@ -484,40 +502,14 @@ func (a *App) addDomainRule() {
 	if rule.Mode == "proxy" && rule.ProxyGroup == "" {
 		rule.ProxyGroup = a.defaultProxyGroup
 	}
-	normalized, err := normalizeDomainRules([]DomainRule{rule})
-	if err != nil {
-		a.status = "添加域名分流规则失败：" + err.Error()
+	if _, err := a.AddDomainRuleDraft(rule); err != nil {
+		a.ruleFormError = "添加域名分流规则失败：" + err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	rule = normalized[0]
-	replaced := false
-	for index := range policy.DomainRules {
-		if strings.EqualFold(policy.DomainRules[index].Target, rule.Target) &&
-			policy.DomainRules[index].Kind == rule.Kind {
-			rule.ID = policy.DomainRules[index].ID
-			rule.CreatedAt = policy.DomainRules[index].CreatedAt
-			policy.DomainRules[index] = rule
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		policy.DomainRules = append(policy.DomainRules, rule)
-	}
-	policy.DomainRules, err = normalizeDomainRules(policy.DomainRules)
-	if err != nil {
-		a.status = err.Error()
-		return
-	}
-	policy.DirectDomains = directDomainTargets(policy.DomainRules)
-	if err = a.routingPolicyStore.Save(policy); err != nil {
-		a.status = "保存域名分流规则失败：" + err.Error()
-		return
-	}
-	a.domainRules = policy.DomainRules
 	a.domainTarget = ""
-	a.status = "域名分流规则已保存，正在自动同步配置。"
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "域名分流规则已加入草稿，待预览后统一应用"
 }
 
 func (a *App) selectedDomainRule() (DomainRule, error) {
@@ -546,26 +538,17 @@ func (a *App) toggleSelectedDomainRule() {
 	}
 	selected, err := a.selectedDomainRule()
 	if err != nil {
-		a.status = err.Error()
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	policy, err := a.routingPolicyStore.Load()
-	if err != nil {
-		a.status = err.Error()
+	if _, err = a.BatchSetRulesEnabled(RuleKindDomain, []string{selected.ID}, !selected.Enabled); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	for index := range policy.DomainRules {
-		if policy.DomainRules[index].ID == selected.ID {
-			policy.DomainRules[index].Enabled = !policy.DomainRules[index].Enabled
-		}
-	}
-	policy.DirectDomains = directDomainTargets(policy.DomainRules)
-	if err = a.routingPolicyStore.Save(policy); err != nil {
-		a.status = err.Error()
-		return
-	}
-	a.domainRules = policy.DomainRules
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "域名分流规则状态已加入草稿，待预览后统一应用"
 }
 
 func (a *App) deleteSelectedDomainRule() {
@@ -574,29 +557,18 @@ func (a *App) deleteSelectedDomainRule() {
 	}
 	selected, err := a.selectedDomainRule()
 	if err != nil {
-		a.status = err.Error()
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	policy, err := a.routingPolicyStore.Load()
-	if err != nil {
-		a.status = err.Error()
+	if _, err = a.BatchDeleteRules(RuleKindDomain, []string{selected.ID}); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	next := make([]DomainRule, 0, len(policy.DomainRules))
-	for _, rule := range policy.DomainRules {
-		if rule.ID != selected.ID {
-			next = append(next, rule)
-		}
-	}
-	policy.DomainRules = next
-	policy.DirectDomains = directDomainTargets(policy.DomainRules)
-	if err = a.routingPolicyStore.Save(policy); err != nil {
-		a.status = err.Error()
-		return
-	}
-	a.domainRules = policy.DomainRules
 	a.domainSelected = 0
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "域名分流规则删除已加入草稿，待预览后统一应用"
 }
 
 func (a *App) toggleSelectedProgramRule() {
@@ -605,25 +577,17 @@ func (a *App) toggleSelectedProgramRule() {
 	}
 	selected, err := a.selectedProgramRule()
 	if err != nil {
-		a.status = err.Error()
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	policy, err := a.routingPolicyStore.Load()
-	if err != nil {
-		a.status = err.Error()
+	if _, err = a.BatchSetRulesEnabled(RuleKindProgram, []string{selected.ID}, !selected.Enabled); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	for index := range policy.Programs {
-		if policy.Programs[index].ID == selected.ID {
-			policy.Programs[index].Enabled = !policy.Programs[index].Enabled
-		}
-	}
-	if err = a.routingPolicyStore.Save(policy); err != nil {
-		a.status = err.Error()
-		return
-	}
-	a.programs = policy.Programs
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "程序分流规则状态已加入草稿，待预览后统一应用"
 }
 
 func (a *App) deleteSelectedProgramRule() {
@@ -632,28 +596,18 @@ func (a *App) deleteSelectedProgramRule() {
 	}
 	selected, err := a.selectedProgramRule()
 	if err != nil {
-		a.status = err.Error()
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	policy, err := a.routingPolicyStore.Load()
-	if err != nil {
-		a.status = err.Error()
+	if _, err = a.BatchDeleteRules(RuleKindProgram, []string{selected.ID}); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	next := make([]ProgramRule, 0, len(policy.Programs))
-	for _, program := range policy.Programs {
-		if program.ID != selected.ID {
-			next = append(next, program)
-		}
-	}
-	policy.Programs = next
-	if err = a.routingPolicyStore.Save(policy); err != nil {
-		a.status = err.Error()
-		return
-	}
-	a.programs = policy.Programs
 	a.programSelected = 0
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "程序分流规则删除已加入草稿，待预览后统一应用"
 }
 
 func (a *App) loadSchemeProfile(scheme DesktopScheme) {
@@ -721,8 +675,10 @@ func (a *App) applyAppSettings(settings AppSettings) {
 		a.tunMTU = ""
 	}
 	a.tunStack = settings.TunStack
+	a.configurationHistoryLimit = strconv.Itoa(settings.ConfigurationHistoryLimit)
 	a.uiOpacity = settings.UIOverlayOpacity
 	a.uiTheme = skinByID(settings.UITheme).ID
+	setHighContrastRendering(settings.HighContrastBackground)
 	a.dnsSettings = defaultDNSSettings()
 	if settings.DNS != nil {
 		a.dnsSettings = *settings.DNS
@@ -866,6 +822,15 @@ func (a *App) saveAppSettings() {
 		a.status = "TUN 栈只能是 system、gvisor 或 mixed"
 		return
 	}
+	historyLimit := a.appSettings.ConfigurationHistoryLimit
+	if historyLimit < 1 {
+		historyLimit = defaultConfigurationHistoryLimit
+	}
+	if value := strings.TrimSpace(a.configurationHistoryLimit); value != "" {
+		if parsed, parseErr := strconv.Atoi(value); parseErr == nil {
+			historyLimit = parsed
+		}
+	}
 	dns := a.appSettings.DNS
 	settings := AppSettings{
 		Version: 1, WiredDisplayName: a.wiredDisplayName, WifiDisplayName: a.wifiDisplayName,
@@ -873,6 +838,7 @@ func (a *App) saveAppSettings() {
 		DefaultProxyGroup: a.defaultProxyGroup, AutoFallback: a.autoFallback,
 		AutoUpdateSubscription: a.autoUpdateSubscription, ForceReloadUnchanged: a.forceReloadUnchanged,
 		SubscriptionIntervalMinutes: interval,
+		ConfigurationHistoryLimit:   historyLimit,
 		ProtectProxyEgress:          a.protectProxyEgress,
 		BlockIPv6Egress:             a.blockIPv6Egress,
 		TunMTU:                      tunMTU,
@@ -885,9 +851,28 @@ func (a *App) saveAppSettings() {
 		ProfileOverrides:            a.profileOverrides,
 		UIOverlayOpacity:            a.uiOpacity,
 		UITheme:                     a.uiTheme,
+		HighContrastBackground:      a.highContrastBackground(),
+		WindowX:                     a.appSettings.WindowX,
+		WindowY:                     a.appSettings.WindowY,
+		WindowWidth:                 a.appSettings.WindowWidth,
+		WindowHeight:                a.appSettings.WindowHeight,
 	}
 	a.operation("保存应用设置", func() error {
-		if err := a.appSettingsStore.Save(settings); err != nil {
+		if err := a.networkRunner.Do("保存设置与方案", func() error {
+			if err := a.saveConfigurationHistoryBeforeApplyLocked("应用设置"); err != nil {
+				return err
+			}
+			if err := a.appSettingsStore.Save(settings); err != nil {
+				return err
+			}
+			scheme, err := a.schemeStore.Load()
+			if err != nil || scheme == nil {
+				return err
+			}
+			scheme.CompanyDNS = a.companyDNS
+			scheme.CompanyDNSManual = a.companyDNSManual
+			return a.schemeStore.Save(*scheme)
+		}); err != nil {
 			return err
 		}
 		saved, err := a.appSettingsStore.Load()
@@ -901,11 +886,6 @@ func (a *App) saveAppSettings() {
 		}
 		if scheme == nil {
 			return nil
-		}
-		scheme.CompanyDNS = a.companyDNS
-		scheme.CompanyDNSManual = a.companyDNSManual
-		if err := a.schemeStore.Save(*scheme); err != nil {
-			return err
 		}
 		result, err := a.synchronizeSavedScheme(false, true)
 		return configurationApplyError(result, err, profileConfigured(*scheme))
@@ -1147,11 +1127,13 @@ func (a *App) operation(label string, fn func() error) {
 	}
 	a.busy = true
 	a.status = label + "…"
+	scope := a.BeginApplyStatus(applyStatusKind(label), label)
 	go func() {
 		err := fn()
 		s, readErr := a.engine.Net.Snapshot()
 		backups, bErr := a.engine.Store.List()
 		a.win.Update(func() {
+			scope.Done(err)
 			a.busy = false
 			a.priority = nil
 			a.routePlan = nil
@@ -1277,18 +1259,30 @@ func (a *App) applyMode(mode string) {
 			}
 		}
 	}
+	savedSubscriptions := a.schemeSubscriptionsForSave()
 	profileMode := "local"
-	if primary := primarySubscriptionSource(a.subscriptions); primary != nil && primary.URL != "" {
+	if primary := primarySubscriptionSource(savedSubscriptions); primary != nil && primary.URL != "" {
 		profileMode = "subscription"
 	}
 	scheme := DesktopScheme{
 		ID: "default", Name: modeName(persistedMode), Mode: persistedMode, Enabled: true,
 		WiredID: wired.ID, WiredName: wired.Name, WifiID: wifi.ID, WifiName: wifi.Name,
 		ProfileMode: profileMode, SubscriptionURL: a.subscriptionURL, ProfileSource: a.source,
-		Subscriptions: append([]SubscriptionSource(nil), a.subscriptions...),
+		Subscriptions: append([]SubscriptionSource(nil), savedSubscriptions...),
 		CompanyDNS:    a.companyDNS, CompanyDNSManual: a.companyDNSManual, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
 	}
-	if err = a.schemeStore.Save(scheme); err != nil {
+	saveScheme := func() error {
+		if err := a.saveConfigurationHistoryBeforeApplyLocked("网络方案"); err != nil {
+			return err
+		}
+		return a.schemeStore.Save(scheme)
+	}
+	if a.networkRunner != nil {
+		err = a.networkRunner.Do("保存网络方案", saveScheme)
+	} else {
+		err = saveScheme()
+	}
+	if err != nil {
 		a.status = "保存网络方案失败：" + err.Error()
 		return
 	}
@@ -1629,6 +1623,14 @@ func (a *App) startRouteWatch() {
 			lastInspection = time.Now()
 			func() {
 				_ = a.networkRunner.Do("网络巡检", func() error {
+					now := time.Now()
+					a.observeProxySelections(now)
+					woke := a.networkRecovery.heartbeat(now, interval)
+					if woke {
+						// After sleep the saved retry window may still be open;
+						// reconnect and verify immediately instead of waiting.
+						nextWifiAttempt = time.Time{}
+					}
 					snapshot, err := a.engine.Net.Snapshot()
 					if err != nil || !snapshot.Elevated {
 						return nil
@@ -1647,11 +1649,17 @@ func (a *App) startRouteWatch() {
 							// Neither line can carry traffic. Reconnecting Wi-Fi is
 							// the only local remedy; applying a configuration now
 							// would only produce misleading failures.
+							a.networkRecovery.wait(now, offlineStatus)
 							if settings.AutoConnectWifi && strings.TrimSpace(settings.WifiAutoConnectSSID) != "" &&
 								time.Now().After(nextWifiAttempt) {
 								nextWifiAttempt = time.Now().Add(60 * time.Second)
-								if connectErr := connectWifiProfile(settings.WifiAutoConnectSSID, scheme.WifiID); connectErr != nil {
+								ssid := settings.WifiAutoConnectSSID
+								a.networkRecovery.wait(now, "正在重新连接无线网络："+ssid)
+								if connectErr := connectWifiProfile(ssid, scheme.WifiID); connectErr != nil {
+									a.networkRecovery.wait(now, "无线网络重连失败："+connectErr.Error())
 									logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+connectErr.Error())
+								} else {
+									a.networkRecovery.wait(time.Now(), "无线网络已连接，等待线路就绪："+ssid)
 								}
 							}
 							if offlineStatus != lastHealthError {
@@ -1677,19 +1685,44 @@ func (a *App) startRouteWatch() {
 							adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
 							if adapterErr != nil || !adapter.Up {
 								nextWifiAttempt = time.Now().Add(60 * time.Second)
-								if err := connectWifiProfile(settings.WifiAutoConnectSSID, scheme.WifiID); err != nil {
+								ssid := settings.WifiAutoConnectSSID
+								a.networkRecovery.wait(now, "正在重新连接无线网络："+ssid)
+								if err := connectWifiProfile(ssid, scheme.WifiID); err != nil {
 									logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+err.Error())
 								}
 							}
 						}
 						previousMode := a.currentEffectiveMode()
-						if desiredMode != previousMode || managedRoutesMissing(a.engine.Store.Root, snapshot) {
+						routeMissing := managedRoutesMissing(a.engine.Store.Root, snapshot)
+						fingerprint := networkFingerprint(*scheme, snapshot, desiredMode, fallbackReason)
+						needRuntime := a.networkRecovery.needsRecovery(fingerprint)
+						modeChanged := desiredMode != previousMode
+						forceApply := a.networkRecovery.needsForceApply()
+						if paused, pauseReason := a.networkRecovery.pausedNetworkApply(); paused {
+							// A restored configuration waits for the user's
+							// explicit apply. Keep guards and reconnect logic
+							// active, but do not change routes or FlClash.
+							a.networkRecovery.wait(now, pauseReason)
+							return nil
+						}
+						if !a.networkRecovery.ready(now) {
+							// A failed recovery is retried after a short delay;
+							// polling must not replay the same failed apply.
+							return nil
+						}
+						if modeChanged || routeMissing || needRuntime || forceApply {
+							a.networkRecovery.begin(now, recoveryEventReason(recoveryEvent{
+								previousMode: previousMode, desiredMode: desiredMode, fallbackReason: fallbackReason,
+								routeMissing: routeMissing, woke: woke, forceApply: forceApply,
+							}))
+						}
+						if modeChanged || routeMissing || forceApply || needRuntime {
 							var result ConfigurationSyncResult
 							var syncErr error
 							sync := func() error {
 								var innerErr error
 								result, innerErr = a.synchronizeSavedSchemeLocked(false, false)
-								return innerErr
+								return configurationApplyError(result, innerErr, profileConfigured(*scheme))
 							}
 							if desiredMode != "wifi" && previousMode != desiredMode {
 								// Entering a physical mode (including recovery from
@@ -1710,29 +1743,55 @@ func (a *App) startRouteWatch() {
 							err = syncErr
 							if err == nil {
 								lastHealthError = ""
+								message := fmt.Sprintf("网络变化后已重新计算并应用 %d 条专用路由", result.ManagedRoutes)
 								switch {
 								case result.FallbackReason != "":
-									a.setAutoStatus(result.FallbackReason, false)
+									message = result.FallbackReason
 								case previousMode == "wifi" && desiredMode != "wifi":
-									a.setAutoStatus("有线线路已恢复，已回到"+modeName(desiredMode), false)
-								default:
-									a.setAutoStatus(fmt.Sprintf("网络变化后已重新计算并应用 %d 条专用路由", result.ManagedRoutes), false)
+									message = "有线线路已恢复，已回到" + modeName(desiredMode)
 								}
+								a.networkRecovery.complete(time.Now(), fingerprint, message)
+								a.setAutoStatus(message, false)
+							} else {
+								a.networkRecovery.fail(time.Now(), "恢复网络配置失败："+err.Error())
 							}
 						} else {
 							var repaired int
 							repaired, err = EnsureManagedRoutes(a.engine.Store.Root, snapshot)
 							if err == nil && repaired > 0 {
 								lastHealthError = ""
-								a.setAutoStatus(fmt.Sprintf("已自动恢复 %d 条网络专用路由", repaired), false)
+								message := fmt.Sprintf("已自动恢复 %d 条网络专用路由", repaired)
+								a.networkRecovery.complete(time.Now(), fingerprint, message)
+								a.setAutoStatus(message, false)
 							} else if err == nil && lastHealthError == offlineStatus {
 								// The network came back in the same mode; clear the
 								// stale "no network" status.
 								lastHealthError = ""
-								a.setAutoStatus("网络已恢复，"+modeName(desiredMode)+"继续运行", false)
+								message := "网络已恢复，" + modeName(desiredMode) + "继续运行"
+								a.networkRecovery.complete(time.Now(), fingerprint, message)
+								a.setAutoStatus(message, false)
 							}
+							if err != nil {
+								a.networkRecovery.fail(time.Now(), "恢复专用路由失败："+err.Error())
+							}
+							// 核验运行配置可检测 FlClash 重启或外部配置变化；
+							// 控制器与哈希一致时 applyFlClashRuntime 会跳过重载。
 							if err == nil && (desiredMode == "split" || desiredMode == "wifi") {
 								err = a.verifyAndReloadFlClashRuntime(snapshot, desiredMode)
+								if err != nil {
+									a.networkRecovery.fail(time.Now(), "恢复代理运行配置失败："+err.Error())
+								}
+							}
+							if err == nil && needRuntime && repaired == 0 {
+								message := "网络已恢复，" + modeName(desiredMode) + "继续运行"
+								if fallbackReason != "" {
+									message = fallbackStatusMessage(desiredMode, fallbackReason)
+									if desiredMode == "wifi" {
+										message = wifiFallbackMessage(scheme.Mode)
+									}
+								}
+								a.networkRecovery.complete(time.Now(), fingerprint, message)
+								a.setAutoStatus(message, false)
 							}
 							if err == nil && settings.AutoUpdateSubscription && !subscriptionPinnedForScheme(a.engine.Store.Root, *scheme) &&
 								subscriptionUpdateDue(*scheme, settings) && time.Now().After(nextSubscriptionAttempt) {
@@ -2048,7 +2107,18 @@ func (a *App) saveCurrentSchemeSettings() (DesktopScheme, error) {
 	if err != nil {
 		return DesktopScheme{}, err
 	}
-	if err := a.schemeStore.Save(scheme); err != nil {
+	save := func() error {
+		if err := a.saveConfigurationHistoryBeforeApplyLocked("网络方案"); err != nil {
+			return err
+		}
+		return a.schemeStore.Save(scheme)
+	}
+	if a.networkRunner != nil {
+		err = a.networkRunner.Do("保存网络方案", save)
+	} else {
+		err = save()
+	}
+	if err != nil {
 		return DesktopScheme{}, err
 	}
 	a.scheme = &scheme
@@ -2072,22 +2142,27 @@ func (a *App) currentSchemeFromForm() (DesktopScheme, error) {
 		}
 	}
 	scheme := *current
-	if len(a.subscriptions) > 0 {
-		scheme.Subscriptions = normalizeSubscriptionSources(a.subscriptions)
-		a.subscriptionURL, a.source = "", ""
-		scheme.SubscriptionURL, scheme.ProfileSource = "", ""
-		if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil {
-			a.subscriptionURL = primary.URL
-			a.source = primary.ProfileSource
+	savedSubscriptions := a.schemeSubscriptionsForSave()
+	if len(savedSubscriptions) > 0 {
+		scheme.Subscriptions = normalizeSubscriptionSources(savedSubscriptions)
+		if !a.ruleEditHasSubscriptionDraft() {
+			a.subscriptionURL, a.source = "", ""
+			scheme.SubscriptionURL, scheme.ProfileSource = "", ""
+			if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil {
+				a.subscriptionURL = primary.URL
+				a.source = primary.ProfileSource
+			}
 		}
 	} else {
 		scheme.Subscriptions = nil
 		scheme.SubscriptionURL = a.subscriptionURL
 		scheme.ProfileSource = a.source
 	}
-	a.subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
-	if len(a.subscriptions) == 0 {
-		a.subscriptions = legacySubscriptionSources(scheme)
+	if !a.ruleEditHasSubscriptionDraft() {
+		a.subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
+		if len(a.subscriptions) == 0 {
+			a.subscriptions = legacySubscriptionSources(scheme)
+		}
 	}
 	scheme.WiredID, scheme.WiredName = wired.ID, wired.Name
 	if wifiErr == nil {
@@ -2261,84 +2336,64 @@ func (a *App) addAccessRule() {
 	}
 	target, err := a.named(a.ruleTarget)
 	if err != nil {
-		a.status = "请选择目标网卡"
+		a.ruleFormError = "请选择目标网卡"
+		a.status = a.ruleFormError
 		return
 	}
 	match := a.ruleMatch
 	if a.ruleAutoNetwork {
 		match, err = autoCompleteRuleNetwork(match, a.exclusions, a.routeRules)
 		if err != nil {
-			a.status = "计算访问目标网段失败：" + err.Error()
+			a.ruleFormError = "计算访问目标网段失败：" + err.Error()
+			a.status = a.ruleFormError
 			return
 		}
 		a.ruleMatch = match
 	}
-	rules, err := a.ruleStore.Upsert(RouteRule{
+	if _, err = a.AddAccessRuleDraft(RouteRule{
 		Match: match, TargetID: target.ID, TargetName: target.Name,
 		DNS: a.ruleDNS, Enabled: true,
-	})
-	if err != nil {
-		a.status = "添加访问规则失败：" + err.Error()
+	}); err != nil {
+		a.ruleFormError = "添加访问规则失败：" + err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	a.routeRules = bindBuiltInRules(rules, a.snapshot, schemeOrDefault(a.scheme))
 	a.ruleMatch = ""
-	a.status = "访问规则已保存，正在同步 Windows 路由和 FlClash 配置…"
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "访问规则已加入草稿，待预览后统一应用"
 }
 
 func (a *App) toggleSelectedRule() {
 	rule, err := a.selectedRule()
 	if err != nil {
-		a.status = err.Error()
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	rules, err := a.ruleStore.SetEnabled(rule.ID, !rule.Enabled)
-	if err != nil {
-		a.status = err.Error()
+	if _, err = a.BatchSetRulesEnabled(RuleKindAccess, []string{rule.ID}, !rule.Enabled); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	a.routeRules = bindBuiltInRules(rules, a.snapshot, schemeOrDefault(a.scheme))
-	a.status = "访问规则状态已保存，正在重新生成配置…"
-	a.applyRuleChanges()
+	a.ruleFormError = ""
+	a.status = "访问规则状态已加入草稿，待预览后统一应用"
 }
 
 func (a *App) deleteSelectedRule() {
 	rule, err := a.selectedRule()
 	if err != nil {
-		a.status = err.Error()
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	rules, err := a.ruleStore.Delete(rule.ID)
-	if err != nil {
-		a.status = err.Error()
+	if _, err = a.BatchDeleteRules(RuleKindAccess, []string{rule.ID}); err != nil {
+		a.ruleFormError = err.Error()
+		a.status = a.ruleFormError
 		return
 	}
-	a.routeRules = bindBuiltInRules(rules, a.snapshot, schemeOrDefault(a.scheme))
 	a.ruleChoice = ""
-	a.status = "访问规则已删除，正在清理对应路由…"
-	a.applyRuleChanges()
-}
-
-func (a *App) applyRuleChanges() {
-	if _, err := a.saveCurrentSchemeSettings(); err != nil {
-		a.status = "保存网络方案失败：" + err.Error()
-		return
-	}
-	a.operation("同步访问规则", func() error {
-		result, err := a.synchronizeSavedScheme(false, true)
-		if err != nil {
-			return err
-		}
-		if result.Generated {
-			if result.FlClashApplied {
-				a.profileInfo = "路由与 FlClash 运行配置已同步。"
-			} else {
-				a.profileInfo = "路由已同步；FlClash 运行配置已生成但尚未加载。"
-			}
-		}
-		return nil
-	})
+	a.ruleFormError = ""
+	a.status = "访问规则删除已加入草稿，待预览后统一应用"
 }
 
 func (a *App) selectedRule() (RouteRule, error) {

@@ -1,0 +1,94 @@
+package app
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+)
+
+func TestDomainEditorStagesBatchAndUndoWithoutNetworkWrites(t *testing.T) {
+	net := &fakeNetwork{State: fixture()}
+	a := newApp(Engine{Net: net, Store: Store{Root: t.TempDir()}})
+	a.snapshot = fixture()
+	a.page = pageDomainRouting
+	a.domainMode = "direct"
+	a.domainTarget = "https://example.com/path?q=1"
+	if err := a.LoadRuleDraft(); err != nil {
+		t.Fatal(err)
+	}
+	tester := ui.NewTester(a.view, 1220, 860)
+	if err := tester.Click("添加到草稿"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.domainRules) != 1 || a.domainRules[0].Target != "example.com" {
+		t.Fatalf("URL was not normalized into a draft: %+v / %s", a.domainRules, a.status)
+	}
+	if err := tester.Click("全选筛选结果"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.Click("停用"); err != nil {
+		t.Fatal(err)
+	}
+	if a.domainRules[0].Enabled {
+		t.Fatal("batch disable failed")
+	}
+	if err := tester.Click("撤销"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.domainRules[0].Enabled {
+		t.Fatal("undo did not restore enabled state")
+	}
+	if err := tester.Click("预览变更"); err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(tester.Texts(), "\n")
+	if !strings.Contains(text, "example.com") || !strings.Contains(text, "确认并统一应用") {
+		t.Fatal("preview not visible")
+	}
+	if net.Sets != 0 || a.busy {
+		t.Fatal("draft edits triggered network work")
+	}
+}
+
+func TestRuleEditorKeepsSelectionAcrossFilters(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	a.snapshot = fixture()
+	first, err := a.AddDomainRuleDraft(DomainRule{Target: "one.example", Mode: "direct", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.AddDomainRuleDraft(DomainRule{Target: "two.example", Mode: "direct", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.ruleSelection = map[RuleKind]map[string]bool{RuleKindDomain: {first: true}}
+	a.domainFilter = "two.example"
+	if ids := a.selectedRuleIDs(RuleKindDomain); len(ids) != 1 || ids[0] != first {
+		t.Fatal("filter changed stable selection")
+	}
+	if _, err = a.BatchSetRulesEnabled(RuleKindDomain, a.selectedRuleIDs(RuleKindDomain), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range a.domainRules {
+		if r.Target == "one.example" && r.Enabled {
+			t.Fatal("wrong selected rule updated")
+		}
+		if r.Target == "two.example" && !r.Enabled {
+			t.Fatal("visible unselected rule updated")
+		}
+	}
+}
+
+func TestSmallWindowRulePagesExposeLabelsAndDraftControls(t *testing.T) {
+	for _, page := range []int{pagePrograms, pageDomainRouting, pageRules} {
+		a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+		a.snapshot = fixture()
+		a.page = page
+		tester := ui.NewTester(a.view, 800, 560)
+		text := strings.Join(tester.Texts(), "\n")
+		if !strings.Contains(text, "添加到草稿") || !strings.Contains(text, "预览变更") {
+			t.Fatalf("small window page %d lacks controls", page)
+		}
+	}
+}

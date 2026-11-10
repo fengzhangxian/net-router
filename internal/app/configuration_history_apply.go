@@ -1,0 +1,22 @@
+package app
+
+func (a *App) applyRestoredConfiguration() {
+	if a.busy {
+		return
+	}
+	a.operation("应用恢复后的配置", func() error {
+		return a.networkRunner.Do("应用历史配置", func() error {
+			scheme, err := a.schemeStore.Load()
+			if err != nil {
+				return err
+			}
+			result, err := a.synchronizeSavedSchemeLocked(false, true)
+			configured := scheme != nil && profileConfigured(*scheme)
+			err = configurationApplyError(result, err, configured)
+			if err == nil {
+				a.networkAppliedExplicitly()
+			}
+			return err
+		})
+	})
+}

@@ -319,6 +319,18 @@ func Run() {
 	recoverOrphanedNetworkState(*dataDir)
 	app := newApp(Engine{Net: network.WindowsNetwork{}, Store: Store{Root: *dataDir}})
 	app.startup = startup
+	// Use the saved skin and contrast mode immediately, before refresh loads
+	// settings, so first paint and Acrylic edges match the saved appearance.
+	savedSettings, settingsErr := (AppSettingsStore{Root: *dataDir}).Load()
+	if settingsErr == nil {
+		app.appSettings = savedSettings
+		app.uiTheme = skinByID(savedSettings.UITheme).ID
+		setHighContrastRendering(savedSettings.HighContrastBackground)
+	}
+	savedWindow := WindowState{
+		X: savedSettings.WindowX, Y: savedSettings.WindowY,
+		Width: savedSettings.WindowWidth, Height: savedSettings.WindowHeight,
+	}
 	name := "Net Router"
 	if isElevated() {
 		name += " (管理员)"
@@ -330,21 +342,37 @@ func Run() {
 	mygo.App.OnSecondInstance(func(_ []string, _ string) { app.showWindow() })
 	mygo.App.WhenReady(func() {
 		mygo.Theme.SetSource(mygo.ThemeDark)
+		work := mygo.Screen.PrimaryDisplay().WorkArea
+		bounds := initialWindowBounds(work)
+		restored := false
+		if saved, ok := restoredWindowBounds(savedWindow, work); ok {
+			bounds, restored = saved, true
+		}
+		minWidth, minHeight := minimumWindowSize(work)
 		app.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "Net Router · 网络与路由管理",
-			Width:     1220,
-			Height:    860,
-			MinWidth:  1080,
-			MinHeight: 760,
+			X:         bounds.X,
+			Y:         bounds.Y,
+			Width:     bounds.Width,
+			Height:    bounds.Height,
+			MinWidth:  minWidth,
+			MinHeight: minHeight,
 			Hidden:    *trayOnly,
 			// 隐藏系统标题栏，由视图绘制带科技感的自定义顶栏；
 			// Acrylic 让窗口背景透出毛玻璃，内容区以半透明渐变覆盖。
 			TitleBarStyle:   mygo.TitleBarHidden,
 			TitleBarHeight:  barHeight,
 			Vibrancy:        mygo.VibrancyAcrylic,
-			BackgroundColor: "#070d13",
+			BackgroundColor: colorHex(skinByID(app.uiTheme).Deep),
 			Content:         ui.View(app.view),
 		})
+		// mygo centers a window whose X and Y are both zero. A genuinely saved
+		// top-left position of (0,0) needs an explicit bounds call.
+		if restored && bounds.X == 0 && bounds.Y == 0 {
+			app.win.SetBounds(bounds)
+		}
+		installDisplayAdaptation(app.win)
+		installWindowStatePersistence(app.win, app.saveWindowState, bounds)
 		app.win.SetWindowButtonsTheme(mygo.ThemeDark)
 		if err := app.win.SetIcon(iconPNG); err != nil {
 			app.status = "窗口图标加载失败：" + err.Error()

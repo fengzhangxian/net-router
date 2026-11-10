@@ -14,6 +14,7 @@ import (
 type WindowProgram struct {
 	Title   string
 	Process string
+	Path    string
 }
 
 var (
@@ -73,7 +74,8 @@ func foregroundWindowProgram() (WindowProgram, error) {
 	if strings.EqualFold(process, "Net Router.exe") {
 		return WindowProgram{}, fmt.Errorf("检测到 Net Router 自身；请在倒计时内切换到目标程序")
 	}
-	return WindowProgram{Title: windowText(hwnd), Process: process}, nil
+	path, _ := processImagePath(pid)
+	return WindowProgram{Title: windowText(hwnd), Process: process, Path: path}, nil
 }
 
 func windowText(hwnd uintptr) string {
@@ -87,12 +89,20 @@ func windowText(hwnd uintptr) string {
 }
 
 func processName(pid uint32) (string, error) {
+	path, err := processImagePath(pid)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Base(path), nil
+}
+
+func processImagePath(pid uint32) (string, error) {
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		return "", err
 	}
 	defer windows.CloseHandle(handle)
-	buffer := make([]uint16, windows.MAX_PATH)
+	buffer := make([]uint16, 32768)
 	size := uint32(len(buffer))
 	if err = windows.QueryFullProcessImageName(handle, 0, &buffer[0], &size); err != nil {
 		return "", err
@@ -101,5 +111,5 @@ func processName(pid uint32) (string, error) {
 	if name == "." || name == string(filepath.Separator) || name == "" {
 		return "", os.ErrInvalid
 	}
-	return name, nil
+	return windows.UTF16ToString(buffer[:size]), nil
 }

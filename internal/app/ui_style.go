@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -110,6 +111,38 @@ var (
 
 func init() { applySkin(skins[0]) }
 
+// highContrastRendering is the opt-in readability mode. It raises the opacity
+// of text-bearing surfaces while leaving the user's overlay transparency
+// setting and its 0..100% range untouched.
+var highContrastRendering atomic.Bool
+
+// setHighContrastRendering switches the mode for the next frame. The setting
+// is persisted with the other appearance options by App.setHighContrastBackground.
+func setHighContrastRendering(enabled bool) {
+	highContrastRendering.Store(enabled)
+}
+
+// colorHex formats a color for window APIs that take CSS-style colors.
+func colorHex(color ui.Color) string {
+	return fmt.Sprintf("#%02x%02x%02x", color.R, color.G, color.B)
+}
+
+// applyWindowSkin keeps the native window background behind Acrylic in step
+// with the selected skin, including resize flashes before the view repaints.
+func (a *App) applyWindowSkin() {
+	if a.win == nil {
+		return
+	}
+	_ = a.win.SetBackgroundColor(colorHex(skinByID(a.uiTheme).Deep))
+}
+
+// withAlpha replaces a color's alpha instead of multiplying it, so callers can
+// set an absolute readability floor.
+func withAlpha(color ui.Color, a float32) ui.Color {
+	color.A = uint8(max(0, min(a, 1))*255 + 0.5)
+	return color
+}
+
 // skinByID 返回标识对应的皮肤，未知标识退回默认皮肤。
 func skinByID(id string) skin {
 	for _, item := range skins {
@@ -127,7 +160,14 @@ func applySkin(item skin) {
 	warning, danger, deep = item.Warning, item.Danger, item.Deep
 	accentHover, accentPressed, accentText = item.AccentHover, item.AccentPressed, item.AccentText
 	line = item.Accent2.Alpha(0.14)
-	panel, raised = item.Panel, item.Raised
+	// Default is the original glass look: the overlay transparency alone decides
+	// how much desktop shows through. The opt-in contrast mode raises the
+	// opacity of surfaces that carry text, inputs and status information.
+	if highContrastRendering.Load() {
+		panel, raised = withAlpha(item.Panel, 0.92), withAlpha(item.Raised, 0.98)
+	} else {
+		panel, raised = item.Panel, item.Raised
+	}
 	glassHover = item.Accent2.Alpha(0.07)
 	glassTint = item.Accent.Alpha(0.13)
 	gridTint = item.Accent2.Alpha(0.035)
@@ -154,7 +194,7 @@ func appTheme() *ui.Theme {
 	theme.Warning = warning
 	theme.Success = teal
 	theme.Selection = teal.Alpha(0.28)
-	theme.Inverse = ui.Hex("#0b141b")
+	theme.Inverse = raised
 	theme.InverseText = ink
 	theme.Scrollbar = cyan.Alpha(0.35)
 	theme.ScrollbarWidth = 8
@@ -202,6 +242,16 @@ func (a *App) overlayAlpha() float32 {
 	return alpha
 }
 
+// readableChromeAlpha raises only side/top chrome backgrounds in contrast
+// mode. It never changes the content overlay slider or its full 0..1 range.
+func readableChromeAlpha(alpha float32) float32 {
+	alpha = max(0, min(alpha, 1))
+	if highContrastRendering.Load() {
+		return max(alpha, 0.92)
+	}
+	return alpha
+}
+
 // scheduleAppearanceSave 在拖动结束后保存一次外观设置，避免每一步都写文件。
 func (a *App) scheduleAppearanceSave() {
 	if a.appearanceSaving {
@@ -220,10 +270,33 @@ func (a *App) scheduleAppearanceSave() {
 	})
 }
 
+// highContrastBackground reports the opt-in readability mode.
+func (a *App) highContrastBackground() bool { return highContrastRendering.Load() }
+
+// setHighContrastBackground applies and persists the readability option
+// without changing the user's chosen overlay transparency.
+func (a *App) setHighContrastBackground(enabled bool) {
+	setHighContrastRendering(enabled)
+	if a.appSettings.Version == 0 {
+		if settings, err := a.appSettingsStore.Load(); err == nil {
+			a.appSettings = settings
+		}
+	}
+	a.appSettings.HighContrastBackground = enabled
+	a.persistAppearance()
+}
+
 // appearanceCard 提供皮肤切换与毛玻璃透明度调节。
 func (a *App) appearanceCard(c *ui.Context) {
 	vibrant := c.Vibrancy()
 	card(c, "外观", "选择皮肤，并拖动滑块调整内容区覆盖层的透明度：0% 完全透出桌面，100% 为纯色背景。", func() {
+		contrast := a.highContrastBackground()
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
+				a.setHighContrastBackground(contrast)
+			}
+			ui.Text(c, "提高卡片、输入框与状态条的不透明度，不缩小透明度滑块范围。").FontSize(11).TextColor(muted)
+		})
 		a.skinChips(c)
 		ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
 			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Width(360)
@@ -234,6 +307,9 @@ func (a *App) appearanceCard(c *ui.Context) {
 			ui.Button(c, "恢复默认").OnClick(func() {
 				a.uiOpacity = defaultOverlayOpacity
 				a.uiTheme = defaultSkinID
+				setHighContrastRendering(false)
+				a.appSettings.HighContrastBackground = false
+				a.applyWindowSkin()
 				a.persistAppearance()
 			})
 		})
@@ -273,6 +349,7 @@ func (a *App) skinChips(c *ui.Context) {
 			}
 			chip.OnClick(func() {
 				a.uiTheme = item.ID
+				a.applyWindowSkin()
 				a.scheduleAppearanceSave()
 			})
 			chip.Children(func() {
@@ -435,27 +512,26 @@ func (a *App) modeCard(c *ui.Context) {
 	})
 }
 
-// drawAmbient 绘制工作区背景：深色渐变、青绿与蓝色光晕和细网格。
-func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
-	base := ui.LinearGradient{Angle: 165, Stops: []ui.GradientStop{
-		{Color: ambientTop, At: 0},
-		{Color: ambientMid, At: 0.55},
-		{Color: ambientBottom, At: 1},
-	}}
-	if vibrant {
-		top := alpha * 0.95
-		bottom := min32(alpha+0.07, 1)
-		base.Stops = []ui.GradientStop{
-			{Color: ui.RGBA(11, 20, 27, top), At: 0},
-			{Color: ui.RGBA(7, 13, 18, bottom), At: 1},
+// ambientGradient uses the selected skin in both material and fallback modes.
+func ambientGradient(vibrant bool, alpha float32) ui.LinearGradient {
+	alpha = max(0, min(alpha, 1))
+	colors := []ui.Color{ambientTop, ambientMid, ambientBottom}
+	stops := make([]ui.GradientStop, len(colors))
+	for i, at := range []float32{0, 0.55, 1} {
+		color := colors[i].Alpha(alpha)
+		if !vibrant {
+			// Without system material there is an opaque themed base, not a
+			// simulated transparent window or a different fixed-color palette.
+			color = deep.Mix(colors[i], alpha).Alpha(1)
 		}
-	} else {
-		base.Stops = []ui.GradientStop{
-			{Color: ambientTop.Alpha(alpha), At: 0},
-			{Color: ambientMid.Alpha(min32(alpha+0.1, 1)), At: 0.55},
-			{Color: ambientBottom, At: 1},
-		}
+		stops[i] = ui.GradientStop{Color: color, At: at}
 	}
+	return ui.LinearGradient{Angle: 165, Stops: stops}
+}
+
+// drawAmbient 绘制工作区背景：深色渐变、皮肤光晕和细网格。
+func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
+	base := ambientGradient(vibrant, alpha)
 	p.FillGradient(r, base, 0)
 
 	p.FillRadialGradient(ui.Rect{X: r.X + r.W*0.42, Y: r.Y - r.H*0.38, W: r.W * 0.95, H: r.H * 0.95},
@@ -474,7 +550,7 @@ func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
 // primaryButton 是主操作按钮：在主题强调色的基础上加外发光和内高光。
 func primaryButton(c *ui.Context, label string) ui.Element {
 	return ui.PrimaryButton(c, label).Radius(9).
-		Shadow(0, 6, 18, -2, ui.RGBA(63, 232, 180, 0.30)).
+		Shadow(0, 6, 18, -2, teal.Alpha(0.30)).
 		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18))
 }
 
@@ -482,6 +558,6 @@ func primaryButton(c *ui.Context, label string) ui.Element {
 func emptyState(c *ui.Context, title, hint string) {
 	ui.Column(c).FillWidth().Shrink(0).Padding(22, 0).Gap(5).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, title).FontSize(12.5).TextColor(muted)
-		ui.Text(c, hint).FontSize(11).TextColor(ui.RGBA(138, 162, 179, 0.72))
+		ui.Text(c, hint).FontSize(11).TextColor(muted)
 	})
 }

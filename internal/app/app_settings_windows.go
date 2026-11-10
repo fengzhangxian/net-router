@@ -13,7 +13,9 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 6
+const appSettingsVersion = 8
+
+const defaultConfigurationHistoryLimit = 50
 
 type AppSettings struct {
 	Version                     int
@@ -32,6 +34,7 @@ type AppSettings struct {
 	AutoConnectWifi             bool
 	WifiAutoConnectSSID         string
 	SubscriptionIntervalMinutes int
+	ConfigurationHistoryLimit   int
 	ProfileOverrides            string
 	DNS                         *DNSSettings
 	TunMTU                      int
@@ -41,6 +44,14 @@ type AppSettings struct {
 	UIOverlayOpacity float64
 	// UITheme 是皮肤标识（见 skins），未知值回退默认皮肤。
 	UITheme string
+	// HighContrastBackground 提高卡片、输入框和状态条背景的不透明度，
+	// 便于在亮色桌面或低毛玻璃透明度下阅读；不影响透明度滑块范围。
+	HighContrastBackground bool
+	// 窗口最后的位置和大小（DIP）；全部为零表示首次启动，由显示器工作区决定。
+	WindowX      int
+	WindowY      int
+	WindowWidth  int
+	WindowHeight int
 }
 
 type AppSettingsStore struct {
@@ -57,6 +68,7 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 		return AppSettings{
 			Version: appSettingsVersion, WiredDisplayName: "主线路", WifiDisplayName: "无线线路",
 			SubscriptionIntervalMinutes: 30,
+			ConfigurationHistoryLimit:   defaultConfigurationHistoryLimit,
 			AutoStartFlClash:            true,
 			BlockIPv6Egress:             true,
 			UIOverlayOpacity:            defaultOverlayOpacity,
@@ -87,6 +99,14 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	}
 	if settings.Version < 6 {
 		settings.UITheme = defaultSkinID
+	}
+	if settings.Version < 7 {
+		settings.HighContrastBackground = false
+	}
+	if settings.Version < 8 {
+		if settings.ConfigurationHistoryLimit < 1 {
+			settings.ConfigurationHistoryLimit = defaultConfigurationHistoryLimit
+		}
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
@@ -160,6 +180,16 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	}
 	if settings.SubscriptionIntervalMinutes > 1440 {
 		return AppSettings{}, errors.New("订阅更新间隔不能超过 1440 分钟")
+	}
+	if settings.ConfigurationHistoryLimit < 1 {
+		settings.ConfigurationHistoryLimit = defaultConfigurationHistoryLimit
+	}
+	if settings.ConfigurationHistoryLimit > 1000 {
+		settings.ConfigurationHistoryLimit = 1000
+	}
+	if settings.WindowWidth <= 0 || settings.WindowHeight <= 0 {
+		settings.WindowX, settings.WindowY = 0, 0
+		settings.WindowWidth, settings.WindowHeight = 0, 0
 	}
 	settings.TunStack = strings.ToLower(strings.TrimSpace(settings.TunStack))
 	switch settings.TunStack {

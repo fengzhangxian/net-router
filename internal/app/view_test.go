@@ -19,9 +19,9 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 	tester := ui.NewTester(a.view, 1180, 820)
 	checks := []struct{ tab, text string }{
 		{"双线路", "实验性：自动探测并回退到主线路"},
-		{"程序分流", "应用程序分流"},
-		{"域名分流", "添加并应用"},
-		{"访问规则", "新增访问目标"},
+		{"程序分流", "运行中的程序"},
+		{"域名分流", "添加到草稿"},
+		{"访问规则", "出口网卡"},
 		{"路由分析", "活动流向"},
 		{"DNS 设置", "DNS 解析方案"},
 		{"设置", "启动与网卡名称"},

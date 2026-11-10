@@ -48,6 +48,10 @@ type configurationBundleEntry struct {
 }
 
 func createConfigurationBundle(root string) ([]byte, error) {
+	return createConfigurationBundleForFiles(root, configurationBundleFiles)
+}
+
+func createConfigurationBundleForFiles(root string, names []string) ([]byte, error) {
 	contents := make(map[string][]byte, len(configurationBundleFiles))
 	manifest := configurationBundleManifest{
 		Format:     configurationBundleFormat,
@@ -55,7 +59,7 @@ func createConfigurationBundle(root string) ([]byte, error) {
 		CreatedAt:  time.Now().Format(time.RFC3339),
 		AppVersion: Version,
 	}
-	for _, name := range configurationBundleFiles {
+	for _, name := range names {
 		raw, err := os.ReadFile(filepath.Join(root, name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -130,6 +134,8 @@ func createConfigurationBackup(root string) (string, error) {
 	for suffix := 2; ; suffix++ {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			break
+		} else if err != nil {
+			return "", err
 		}
 		path = filepath.Join(directory,
 			fmt.Sprintf("net-router-config-%s-%d.zip", time.Now().Format("20060102-150405"), suffix))
@@ -166,21 +172,21 @@ func latestConfigurationBackupInfo(root string) string {
 	return "最近备份：" + latest.ModTime().Format("2006-01-02 15:04:05") + " · " + latestPath
 }
 
-func restoreConfigurationBundle(root, archivePath string) (string, error) {
+func readConfigurationBundle(root, archivePath string) (map[string][]byte, error) {
 	info, err := os.Stat(archivePath)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if info.Size() <= 0 || info.Size() > 32*1024*1024 {
-		return "", errors.New("配置备份文件大小无效")
+		return nil, errors.New("配置备份文件大小无效")
 	}
 	raw, err := os.ReadFile(archivePath)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	reader, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
-		return "", errors.New("配置备份文件格式无效")
+		return nil, errors.New("配置备份文件格式无效")
 	}
 	files := make(map[string][]byte, len(reader.File))
 	var manifest configurationBundleManifest
@@ -191,68 +197,92 @@ func restoreConfigurationBundle(root, archivePath string) (string, error) {
 			continue
 		}
 		if name != filepath.Base(name) || file.FileInfo().IsDir() {
-			return "", errors.New("配置备份包含非法路径")
+			return nil, errors.New("配置备份包含非法路径")
 		}
 		if file.UncompressedSize64 > maxConfigurationFileSize {
-			return "", fmt.Errorf("配置备份文件 %s 超过大小限制", name)
+			return nil, fmt.Errorf("配置备份文件 %s 超过大小限制", name)
 		}
 		entry, openErr := file.Open()
 		if openErr != nil {
-			return "", openErr
+			return nil, openErr
 		}
 		body, readErr := io.ReadAll(io.LimitReader(entry, maxConfigurationFileSize+1))
 		closeErr := entry.Close()
 		if readErr != nil {
-			return "", readErr
+			return nil, readErr
 		}
 		if closeErr != nil {
-			return "", closeErr
+			return nil, closeErr
 		}
 		if len(body) > maxConfigurationFileSize {
-			return "", fmt.Errorf("配置备份文件 %s 超过大小限制", name)
+			return nil, fmt.Errorf("配置备份文件 %s 超过大小限制", name)
 		}
 		if name == configurationManifestName {
 			if manifestFound {
-				return "", errors.New("配置备份包含重复清单")
+				return nil, errors.New("配置备份包含重复清单")
 			}
 			if err = json.Unmarshal(body, &manifest); err != nil {
-				return "", errors.New("配置备份清单损坏")
+				return nil, errors.New("配置备份清单损坏")
 			}
 			manifestFound = true
 			continue
 		}
 		if _, exists := files[name]; exists {
-			return "", fmt.Errorf("配置备份包含重复文件 %s", name)
+			return nil, fmt.Errorf("配置备份包含重复文件 %s", name)
 		}
 		files[name] = body
 	}
 	if !manifestFound ||
 		manifest.Format != configurationBundleFormat ||
 		manifest.Version != configurationBundleVersion {
-		return "", errors.New("不支持的 Net Router 配置备份格式")
+		return nil, errors.New("不支持的 Net Router 配置备份格式")
 	}
 	listed := make(map[string]bool, len(manifest.Files))
 	for _, entry := range manifest.Files {
 		if !knownConfigurationFile(entry.Name) || listed[entry.Name] {
-			return "", errors.New("配置备份清单包含无效文件")
+			return nil, errors.New("配置备份清单包含无效文件")
 		}
 		body, exists := files[entry.Name]
 		if !exists || len(body) != entry.Size {
-			return "", fmt.Errorf("配置备份缺少文件 %s", entry.Name)
+			return nil, fmt.Errorf("配置备份缺少文件 %s", entry.Name)
 		}
 		sum := sha256.Sum256(body)
 		if !strings.EqualFold(hex.EncodeToString(sum[:]), entry.SHA256) {
-			return "", fmt.Errorf("配置备份文件校验失败：%s", entry.Name)
+			return nil, fmt.Errorf("配置备份文件校验失败：%s", entry.Name)
 		}
 		listed[entry.Name] = true
 	}
 	if len(listed) == 0 {
-		return "", errors.New("配置备份中没有配置文件")
+		return nil, errors.New("配置备份中没有配置文件")
 	}
 	if err = validateStagedConfiguration(root, files); err != nil {
-		return "", err
+		return nil, err
 	}
 
+	if len(files) != len(listed) {
+		return nil, errors.New("配置备份包含未列入清单的文件")
+	}
+	return files, nil
+}
+
+func restoreConfigurationBundle(root, archivePath string) (string, error) {
+	files, err := readConfigurationBundle(root, archivePath)
+	if err != nil {
+		return "", err
+	}
+	return restoreConfigurationFiles(root, files)
+}
+
+func restoreConfigurationFiles(root string, files map[string][]byte) (string, error) {
+	return restoreConfigurationFilesWithWriter(root, files, storage.WritePrivateFileAtomic)
+}
+
+func restoreConfigurationFilesWithWriter(root string, files map[string][]byte, write func(string, []byte) error) (string, error) {
+	var err error
+	listed := make(map[string]bool, len(files))
+	for name := range files {
+		listed[name] = true
+	}
 	safetyBackup, backupErr := createConfigurationBackup(root)
 	if backupErr != nil && !errors.Is(backupErr, errNoConfigurationToBackup) {
 		return "", fmt.Errorf("创建恢复前安全备份失败：%w", backupErr)
@@ -277,7 +307,7 @@ func restoreConfigurationBundle(root, archivePath string) (string, error) {
 			continue
 		}
 		body := files[name]
-		if err = storage.WritePrivateFileAtomic(filepath.Join(root, name), body); err != nil {
+		if err = write(filepath.Join(root, name), body); err != nil {
 			rollbackErr := rollbackConfigurationFiles(root, written, originals)
 			if rollbackErr != nil {
 				return safetyBackup, fmt.Errorf("恢复配置 %s 失败：%w；自动回滚失败：%v；请从安全备份恢复", name, err, rollbackErr)

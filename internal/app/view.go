@@ -29,7 +29,8 @@ func (a *App) view(c *ui.Context) {
 
 // sidebar 绘制左侧导航：品牌区、页面导航、当前模式与托盘操作。
 func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
-	side := ui.Column(c).Width(sideWidth).FillHeight().Shrink(0)
+	sidebarWidth, _ := pageLayout(c)
+	side := ui.Column(c).Width(sidebarWidth).FillHeight().Shrink(0)
 	alpha := a.overlayAlpha()
 	if c.Vibrancy() {
 		side.LinearGradient(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
@@ -74,11 +75,12 @@ func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
 // workspace 绘制右侧工作区：顶栏、页面标题、页面内容与状态栏。
 func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 	vibrant := c.Vibrancy()
+	_, padding := pageLayout(c)
 	main := ui.Column(c).Grow(1).MinWidth(0).FillHeight()
 	main.Draw(func(p *ui.Painter, r ui.Rect) { drawAmbient(p, r, vibrant, a.overlayAlpha()) })
 	main.Children(func() {
 		a.topBar(c, bar)
-		ui.Row(c).FillWidth().Shrink(0).Padding(18, pagePadding, 0).Gap(12).
+		ui.Row(c).FillWidth().Shrink(0).Padding(18, padding, 0).Gap(12).
 			AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Width(3).Height(24).Radius(2).
 				LinearGradient(ui.LinearGradient{Angle: 90, From: teal, To: cyan}).
@@ -88,7 +90,8 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 				ui.Text(c, pageSubtitle(a.page)).FontSize(12).TextColor(muted).SingleLine()
 			})
 		})
-		ui.Column(c).Grow(1).FillWidth().Padding(16, pagePadding, 0).Children(func() {
+		a.applyStatusBar(c)
+		adaptivePageBody(c, func() {
 			switch a.page {
 			case pageOverview:
 				a.overview(c)
@@ -249,6 +252,7 @@ func (a *App) overview(c *ui.Context) {
 					ui.Text(c, a.profileInfo).FontSize(12).TextColor(muted)
 				}
 			})
+			a.networkTimelineCard(c)
 			card(c, "快速开始", "", func() {
 				steps := []string{
 					"1. 在“双线路”选择主有线和备用无线，确认当前模式。",
@@ -278,8 +282,10 @@ func (a *App) dualNetwork(c *ui.Context) {
 						kind, detail = "动态订阅", source.URL
 					}
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						if ui.Checkbox(c, &source.Enabled, source.Name).Changed() {
-							a.persistSubscriptionSources("订阅源启用状态已保存")
+						a.ruleCheck(c, RuleKindSubscription, source.ID)
+						enabled := source.Enabled
+						if ui.Checkbox(c, &enabled, source.Name).Disabled(a.busy).Changed() {
+							a.ruleActionResult(a.BatchSetSubscriptionEnabled([]string{source.ID}, enabled))
 						}
 						ui.Text(c, kind).FontSize(11).TextColor(muted)
 						ui.Button(c, "编辑").Disabled(a.busy).OnClick(func() { a.editSubscriptionSource(index) })
@@ -287,12 +293,12 @@ func (a *App) dualNetwork(c *ui.Context) {
 						ui.Button(c, "下移").Disabled(a.busy || index == len(a.subscriptions)-1).OnClick(func() { a.moveSubscriptionSource(index, 1) })
 						ui.Button(c, "删除").Disabled(a.busy).OnClick(func() { a.removeSubscriptionSource(index) })
 					})
-					ui.Text(c, detail).FontSize(10).TextColor(muted).SingleLine()
+					ui.Text(c, detail).FontSize(10).TextColor(muted).SingleLine().Tooltip(detail).Selectable()
 				}
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-					ui.TextInput(c, &a.subscriptionFormName).Label("名称").Placeholder("可选").Width(130)
-					ui.TextInput(c, &a.subscriptionFormURL).Label("订阅地址").Placeholder("https://…").Grow(1)
-					ui.TextInput(c, &a.subscriptionFormSource).Label("本地 YAML").Placeholder("D:\\proxy.yaml").Grow(1)
+					formInput(c, &a.subscriptionFormName, "名称", "可选", 130)
+					formInput(c, &a.subscriptionFormURL, "订阅地址", "https://…", 0)
+					formInput(c, &a.subscriptionFormSource, "本地 YAML", "D:\\proxy.yaml", 0)
 					label := "添加"
 					if a.subscriptionEditing >= 0 {
 						label = "保存修改"
@@ -302,7 +308,13 @@ func (a *App) dualNetwork(c *ui.Context) {
 						ui.Button(c, "取消编辑").OnClick(a.cancelSubscriptionEdit)
 					}
 				})
-				ui.Text(c, "订阅地址默认隐藏敏感参数时不便核对，现已直接显示；点击“编辑”可修改现有订阅源。").FontSize(11).TextColor(muted)
+				ids := make([]string, len(a.subscriptions))
+				for i, source := range a.subscriptions {
+					ids[i] = source.ID
+				}
+				a.ruleBatchBar(c, RuleKindSubscription, ids)
+				a.ruleDraftBar(c)
+				ui.Text(c, "订阅修改先保存为草稿，预览后统一应用；列表中的地址可选中复制。").FontSize(11).TextColor(muted)
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 					ui.Button(c, "检查订阅").Disabled(a.busy).OnClick(a.validateProfile)
 					ui.Button(c, "回滚上一版").Disabled(a.busy).OnClick(a.rollbackSubscription)
@@ -364,169 +376,6 @@ func (a *App) nicSelectors(c *ui.Context) {
 				a.wifi = adapter.Name
 			}
 		}
-	})
-}
-
-func (a *App) programsPage(c *ui.Context) {
-	ui.Column(c).Fill().Gap(12).Children(func() {
-		card(c, "应用程序分流", "程序名精确匹配进程；选择“proxy”时使用指定代理组，选择“direct”时绕过代理。同名规则会自动更新。", func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-				ui.TextInput(c, &a.programProcess).Label("程序名").Placeholder("例如 app.exe").Width(230)
-				ui.Select(c, &a.programMode, []string{"direct", "proxy"}).Label("线路").Width(150)
-				if a.programMode == "proxy" {
-					ui.Select(c, &a.programProxyGroup, a.proxyGroups).Label("代理组").Width(220)
-				}
-				primaryButton(c, "添加并应用").Disabled(a.busy || a.programProcess == "" || (a.programMode == "proxy" && a.programProxyGroup == "")).OnClick(a.addProgramRule)
-			})
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-				ui.TextInput(c, &a.programPath).Label("完整路径（可选）").Placeholder(`C:\Program Files\App\app.exe`).Grow(1)
-				ui.TextInput(c, &a.programSHA256).Label("SHA-256（可选）").Width(280)
-				ui.TextInput(c, &a.programPublisher).Label("发布者（可选）").Width(200)
-			})
-			ui.Text(c, "完整路径按 PROCESS-PATH 匹配。SHA-256 与签名发布者在保存和生成配置时校验；发布者需填写证书 CN 或组织全名，如 Microsoft Corporation。").FontSize(11).TextColor(muted)
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-				ui.Select(c, &a.windowChoice, a.windowChoices).Label("从运行窗口识别").Grow(1)
-				ui.Button(c, "使用所选窗口").Disabled(a.windowChoice == "").OnClick(a.useSelectedWindowProgram)
-				ui.Button(c, "刷新窗口").OnClick(a.refreshWindowPrograms)
-				ui.Button(c, "3 秒后捕获").Disabled(a.busy || a.capturingWindow).OnClick(a.captureForegroundProgram)
-			})
-			ui.Text(c, "“3 秒后捕获”会隐藏本窗口；请在倒计时内切换到目标程序。").FontSize(11).TextColor(muted)
-		})
-		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			ui.TextInput(c, &a.programFilter).Placeholder("筛选程序、线路或代理组…").Grow(1)
-			ui.Button(c, "启用 / 停用").Disabled(a.busy).OnClick(a.toggleSelectedProgramRule)
-			ui.Button(c, "删除所选").Disabled(a.busy).OnClick(a.deleteSelectedProgramRule)
-		})
-		programs := a.filteredPrograms()
-		a.programState.Selected = &a.programSelected
-		a.programState.Key = func(row int) any {
-			if row >= 0 && row < len(programs) {
-				return programs[row].ID
-			}
-			return row
-		}
-		columns := []ui.TableColumn{
-			{Title: "程序", Width: 190},
-			{Title: "路径", Width: 300},
-			{Title: "线路", Width: 140},
-			{Title: "代理组", Width: 190},
-			{Title: "状态", Width: 80},
-		}
-		table := ui.Table(c, &a.programState, columns, len(programs), func(row, column int) {
-			program := programs[row]
-			line := "直连"
-			if program.Mode == "proxy" {
-				line = "FlClash 代理"
-			}
-			values := []string{program.Process, fallbackText(program.Path, "按进程名"), line, program.ProxyGroup, enabledText(program.Enabled)}
-			ui.Text(c, values[column]).SingleLine()
-		}).FillWidth()
-		if len(programs) == 0 {
-			table.Height(120)
-			emptyState(c, "还没有程序分流规则", "填写程序名并选择线路，点击“添加并应用”即可创建。")
-		} else {
-			table.Grow(1)
-		}
-	})
-}
-
-func (a *App) domainRulesPage(c *ui.Context) {
-	ui.Column(c).Fill().Gap(12).Children(func() {
-		card(c, "域名分流", "输入域名、单个 IPv4 或 CIDR，选择直连或指定 FlClash 代理组。域名规则会同时覆盖其子域名。", func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-				ui.TextInput(c, &a.domainTarget).Label("域名或 IP").Placeholder("例如 api.example.com 或 47.0.0.0/9").Width(330)
-				ui.Select(c, &a.domainMode, []string{"direct", "proxy"}).Label("线路").Width(150)
-				if a.domainMode == "proxy" {
-					ui.Select(c, &a.domainProxyGroup, a.proxyGroups).Label("代理组").Width(220)
-				}
-				primaryButton(c, "添加并应用").
-					Disabled(a.busy || a.domainTarget == "" || (a.domainMode == "proxy" && a.domainProxyGroup == "")).
-					OnClick(a.addDomainRule)
-			})
-			ui.Text(c, "单个 IP 会按 /32 匹配；CIDR 必须填写网络地址。保存后立即同步路由与代理配置。").
-				FontSize(11).TextColor(muted)
-		})
-		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			ui.TextInput(c, &a.domainFilter).Placeholder("筛选域名、IP、线路或代理组…").Grow(1)
-			ui.Button(c, "启用 / 停用").Disabled(a.busy).OnClick(a.toggleSelectedDomainRule)
-			ui.Button(c, "删除所选").Disabled(a.busy).OnClick(a.deleteSelectedDomainRule)
-		})
-		rules := a.filteredDomainRules()
-		a.domainState.Selected = &a.domainSelected
-		a.domainState.Key = func(row int) any {
-			if row >= 0 && row < len(rules) {
-				return rules[row].ID
-			}
-			return row
-		}
-		columns := []ui.TableColumn{
-			{Title: "目标", Width: 330},
-			{Title: "类型", Width: 90},
-			{Title: "线路", Width: 150},
-			{Title: "代理组", Width: 230},
-			{Title: "状态", Width: 90},
-		}
-		table := ui.Table(c, &a.domainState, columns, len(rules), func(row, column int) {
-			rule := rules[row]
-			line := "直连"
-			if rule.Mode == "proxy" {
-				line = "FlClash 代理"
-			}
-			values := []string{rule.Target, rule.Kind, line, rule.ProxyGroup, enabledText(rule.Enabled)}
-			ui.Text(c, values[column]).SingleLine()
-		}).FillWidth()
-		if len(rules) == 0 {
-			table.Height(120)
-			emptyState(c, "还没有域名分流规则", "输入域名或 IP，选择线路后点击“添加并应用”。")
-		} else {
-			table.Grow(1)
-		}
-	})
-}
-
-func (a *App) rulesPage(c *ui.Context) {
-	ui.Column(c).Fill().Gap(12).Children(func() {
-		card(c, "新增访问目标", "域名会包含所有子域名；IPv4 可自动补全为已配置网段或按地址边界计算 CIDR。保存后立即同步路由和代理配置。", func() {
-			ui.Row(c).FillWidth().Gap(8).Children(func() {
-				ui.TextInput(c, &a.ruleMatch).Label("域名或 IP").Placeholder("输入域名、单个 IP 或 CIDR").Width(310)
-				ui.Select(c, &a.ruleTarget, a.routeTargetNames()).Label("走哪张网卡").Width(210)
-				ui.TextInput(c, &a.ruleDNS).Label("解析 DNS").Placeholder("留空自动选择").Width(160)
-				primaryButton(c, "添加并应用").Disabled(a.busy).OnClick(a.addAccessRule)
-			})
-			ui.Checkbox(c, &a.ruleAutoNetwork, "输入单个 IPv4 时自动补全网络位")
-		})
-		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			ui.TextInput(c, &a.ruleFilter).Placeholder("筛选域名、IP 或网卡…").Grow(1)
-			ui.Button(c, "启用 / 停用").Disabled(a.busy).OnClick(a.toggleSelectedRule)
-			ui.Button(c, "删除所选").Disabled(a.busy).OnClick(a.deleteSelectedRule)
-		})
-		rules := a.filteredRules()
-		a.ruleState.Selected = &a.ruleSelected
-		a.ruleState.Key = func(row int) any {
-			if row >= 0 && row < len(rules) {
-				return rules[row].ID
-			}
-			return row
-		}
-		columns := []ui.TableColumn{
-			{Title: "目标", Width: 250},
-			{Title: "类型", Width: 90},
-			{Title: "出口网卡", Width: 150},
-			{Title: "线路", Width: 170},
-			{Title: "状态", Width: 82},
-		}
-		table := ui.Table(c, &a.ruleState, columns, len(rules), func(row, column int) {
-			rule := rules[row]
-			values := []string{rule.Match, rule.Kind, a.displayAdapterName(rule.TargetName), ruleLine(rule), enabledText(rule.Enabled)}
-			ui.Text(c, values[column]).SingleLine()
-		}).FillWidth()
-		if len(rules) == 0 {
-			table.Height(120)
-			emptyState(c, "还没有访问规则", "输入域名或 IP，选择出口网卡后点击“添加并应用”。")
-		} else {
-			table.Grow(1)
-		}
-		ui.Text(c, "预置网段可停用；OpenVPN 入口由软件自动发现。").FontSize(11).TextColor(muted)
 	})
 }
 
@@ -593,7 +442,7 @@ func (a *App) diagnostics(c *ui.Context) {
 
 		query := card(c, "查询实际线路", "输入域名或 IPv4，解析后按访问地址匹配规则并使用当前 Windows 最长前缀路由。", func() {
 			ui.Row(c).FillWidth().Gap(8).Children(func() {
-				ui.TextInput(c, &a.queryTarget).Label("目标").Placeholder("输入要查询的域名或 IP").Grow(1)
+				formInput(c, &a.queryTarget, "目标", "输入要查询的域名或 IP", 0)
 				primaryButton(c, "查询").Disabled(a.busy).OnClick(a.queryRoute)
 			})
 			if a.querySummary != "" {
@@ -627,20 +476,21 @@ func (a *App) settings(c *ui.Context) {
 	ui.Scroll(c).Fill().Children(func() {
 		ui.Column(c).FillWidth().Gap(14).Children(func() {
 			a.appearanceCard(c)
+			a.configurationHistoryCard(c)
 			card(c, "启动与网卡名称", "显示名称只影响界面和图板，不改变 Windows 网卡名称或代理配置。", func() {
 				if ui.Checkbox(c, &a.startupEnabled, "登录 Windows 后自动应用 Net Router 方案").Disabled(a.busy || a.startup == nil).Changed() {
 					a.setStartup(a.startupEnabled)
 				}
 				var wiredInput, wifiInput ui.Element
 				ui.Row(c).FillWidth().Gap(10).Children(func() {
-					wiredInput = ui.TextInput(c, &a.wiredDisplayName).Label("主有线显示名称").Placeholder(a.wired).Width(260)
-					wifiInput = ui.TextInput(c, &a.wifiDisplayName).Label("无线线路显示名称").Placeholder(a.wifi).Width(260)
+					wiredInput = formInput(c, &a.wiredDisplayName, "主有线显示名称", a.wired, 260)
+					wifiInput = formInput(c, &a.wifiDisplayName, "无线线路显示名称", a.wifi, 260)
 				})
 				if wiredInput.Changed() || wifiInput.Changed() {
 					a.onAdapterLabelsChanged()
 				}
 				ui.Checkbox(c, &a.autoConnectWifi, "自动连接指定的无线网络")
-				wifiNameInput := ui.TextInput(c, &a.wifiAutoConnectSSID).Label("开机自动连接的无线网络").Placeholder("留空则不自动连接").Grow(1)
+				wifiNameInput := formInput(c, &a.wifiAutoConnectSSID, "开机自动连接的无线网络", "留空则不自动连接", 0)
 				if wifiNameInput.Changed() && strings.TrimSpace(a.wifiAutoConnectSSID) != "" {
 					a.autoConnectWifi = true
 				}
@@ -654,8 +504,8 @@ func (a *App) settings(c *ui.Context) {
 			})
 			card(c, "FlClash 控制接口", "填写网页管理后台或控制器地址。保留空值时会自动读取本机 FlClash 设置。", func() {
 				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.End).Children(func() {
-					ui.TextInput(c, &a.controllerURL).Label("控制器地址").Placeholder("http://127.0.0.1:9090").Grow(1)
-					ui.TextInput(c, &a.controllerSecret).Label("访问密钥").Password().Width(240)
+					formInput(c, &a.controllerURL, "控制器地址", "http://127.0.0.1:9090", 0)
+					formInput(c, &a.controllerSecret, "访问密钥", "", 240).Password()
 					ui.Button(c, "测试连接").OnClick(a.testControllerConnection)
 					ui.Button(c, "读取代理组").OnClick(a.refreshProxyGroups)
 				})
@@ -663,13 +513,13 @@ func (a *App) settings(c *ui.Context) {
 				if a.controllerTest != "" {
 					ui.Text(c, a.controllerTest).FontSize(11).TextColor(muted)
 				}
-				ui.TextInput(c, &a.flClashExePath).Label("FlClash 程序路径").Placeholder("留空自动检测本机 FlClash").Grow(1)
+				formInput(c, &a.flClashExePath, "FlClash 程序路径", "留空自动检测本机 FlClash", 0)
 				ui.Checkbox(c, &a.autoStartFlClash, "自动应用时若 FlClash 未运行则自动启动")
 			})
 			card(c, "订阅与配置覆盖", "定时拉取订阅后，使用当前界面中的规则和下方覆盖内容重新生成运行配置。覆盖采用 YAML 合并：写入值可新增/修改，写入 null 可删除。", func() {
 				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.End).Children(func() {
 					ui.Checkbox(c, &a.autoUpdateSubscription, "定时自动更新订阅")
-					ui.TextInput(c, &a.subscriptionInterval).Label("更新间隔（分钟）").Width(180)
+					formInput(c, &a.subscriptionInterval, "更新间隔（分钟）", "", 180)
 				})
 				ui.Checkbox(c, &a.forceReloadUnchanged, "配置内容无变化时也强制重新加载 FlClash")
 				ui.Button(c, "高级配置覆盖").OnClick(func() { a.showConfigOverrides = !a.showConfigOverrides })
@@ -687,7 +537,7 @@ func (a *App) settings(c *ui.Context) {
 				ui.Text(c, "避免支持 IPv6 的程序绕过代理直连无线线路；关闭选项并保存会恢复原默认路由和网卡设置。").FontSize(11).TextColor(muted)
 				ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
 				if a.companyDNSManual {
-					ui.TextInput(c, &a.companyDNS).Label("回退 DNS").Placeholder("例如 192.168.1.1").Width(220)
+					formInput(c, &a.companyDNS, "回退 DNS", "例如 192.168.1.1", 220)
 					ui.Text(c, "手动地址在外出或更换网络后可能不可达，届时需要重新填写。").FontSize(11).TextColor(warning)
 				} else {
 					detected := a.detectCompanyDNS()
@@ -755,7 +605,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 			})
 			card(c, "规则模拟器", "输入域名、IP 或程序路径，查看 Net Router 规则会把它送到哪条线路。", func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-					ui.TextInput(c, &a.simulationInput).Label("目标").Placeholder("api.example.com / 1.1.1.0/24 / C:\\App\\app.exe").Grow(1)
+					formInput(c, &a.simulationInput, "目标", "api.example.com / 1.1.1.0/24 / C:\\App\\app.exe", 0)
 					ui.Select(c, &a.simulationKind, []string{"自动", "域名", "IP", "程序"}).Label("类型").Width(130)
 					ui.Button(c, "模拟").Disabled(a.simulationRunning).OnClick(a.runSimulation)
 				})
@@ -772,7 +622,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 			})
 			card(c, "路径测速", "分别通过系统路由和显式 HTTP 代理下载最多 5 MB；系统路由可能经过 TUN，两条结果显示在诊断列表。", func() {
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					ui.TextInput(c, &a.speedURL).Label("测速地址").Grow(1)
+					formInput(c, &a.speedURL, "测速地址", "", 0)
 					ui.Button(c, "开始测速").Disabled(a.diagnosticRunning).OnClick(a.runSpeedProbe)
 				})
 				if a.speedProbe.URL != "" {
@@ -785,7 +635,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 			})
 			card(c, "路径 MTU 探测", "使用 ping -f 二分探测目标的最大不分片包大小。", func() {
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					ui.TextInput(c, &a.mtuHost).Label("目标主机").Width(260)
+					formInput(c, &a.mtuHost, "目标主机", "", 260)
 					ui.Button(c, "开始探测").Disabled(a.diagnosticRunning).OnClick(a.runPathMTU)
 				})
 				if a.mtuResult != "" {
@@ -799,8 +649,8 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 func (a *App) advancedSettings(c *ui.Context) {
 	card(c, "TUN 参数", "留空沿用源配置；保存并应用后生效。MTU 建议 1400–1500，过大可能出现大流量卡顿。", func() {
 		ui.Row(c).FillWidth().Gap(10).Children(func() {
-			ui.TextInput(c, &a.tunMTU).Label("TUN MTU").Placeholder("1452").Width(180)
-			ui.TextInput(c, &a.tunStack).Label("TUN 栈").Placeholder("system / gvisor / mixed").Width(260)
+			formInput(c, &a.tunMTU, "TUN MTU", "1452", 180)
+			formInput(c, &a.tunStack, "TUN 栈", "system / gvisor / mixed", 260)
 		})
 	})
 	card(c, "Windows 路由表", "只读预览；日常新增目标请使用“访问规则”。", func() {

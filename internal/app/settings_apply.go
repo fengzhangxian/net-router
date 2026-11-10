@@ -35,7 +35,9 @@ func (a *App) saveDNSSettings() {
 			settings, loadErr = a.appSettingsStore.Load()
 			if loadErr == nil {
 				settings.DNS = &dns
-				loadErr = a.appSettingsStore.Save(settings)
+				if loadErr = a.saveConfigurationHistoryBeforeApplyLocked("DNS 设置"); loadErr == nil {
+					loadErr = a.appSettingsStore.Save(settings)
+				}
 			}
 			return loadErr
 		})

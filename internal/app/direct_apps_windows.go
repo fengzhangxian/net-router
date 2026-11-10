@@ -238,6 +238,7 @@ func normalizeDomainRules(values []DomainRule) ([]DomainRule, error) {
 }
 
 func normalizeDomainRuleTarget(value string) (string, string, error) {
+	value = normalizeRouteTarget(value)
 	if strings.Contains(value, "/") {
 		prefix, err := parseIPv4Target(value)
 		if err != nil {

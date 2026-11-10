@@ -84,6 +84,10 @@ func (a *App) importConfigurationBackup() {
 		var syncErr error
 		if err == nil && len(paths) > 0 {
 			_ = a.networkRunner.Do("导入配置", func() error {
+				if histErr := a.saveConfigurationHistoryBeforeApplyLocked("导入配置"); histErr != nil {
+					err = histErr
+					return nil
+				}
 				safetyBackup, err = restoreConfigurationBundle(a.engine.Store.Root, paths[0])
 				if err == nil {
 					scheme, loadErr := a.schemeStore.Load()
