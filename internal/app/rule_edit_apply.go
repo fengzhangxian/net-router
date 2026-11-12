@@ -307,6 +307,9 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 		}
 		a.publishRuleEditorLocked()
 		a.ruleEditMu.Unlock()
+		// 应用成功后草稿已清空，预览面板没有内容可展示。必须一并收起，
+		// 否则"预览变更"按钮会因没有待应用变更而禁用，面板无法关闭。
+		a.rulePreviewOpen = false
 		if loadedScheme, schemeErr := a.schemeStore.Load(); schemeErr == nil {
 			a.scheme = loadedScheme
 		}

@@ -51,6 +51,54 @@ func TestDomainEditorStagesBatchAndUndoWithoutNetworkWrites(t *testing.T) {
 	}
 }
 
+func TestRulePreviewClosesAfterSuccessfulApply(t *testing.T) {
+	a := newRuleEditTestApp(t)
+	root := a.ruleEditRoot()
+	seedRuleEditConfig(t, root, nil, NetworkPolicy{}, []SubscriptionSource{{Name: "A", URL: "https://example.com/a", Enabled: true}})
+	a.snapshot = testNetworkSnapshot()
+	if err := a.LoadRuleDraft(); err != nil {
+		t.Fatalf("load draft: %v", err)
+	}
+	if _, err := a.AddDomainRuleDraft(DomainRule{Target: "preview.example.com", Mode: "direct", Enabled: true}); err != nil {
+		t.Fatalf("add draft: %v", err)
+	}
+	a.rulePreviewOpen = true
+	a.ruleEditSync = func(forceFetch, forceReload bool) (ConfigurationSyncResult, error) {
+		return ConfigurationSyncResult{Generated: true, FlClashApplied: true}, nil
+	}
+	snapshot := a.ruleEditSession.Working.clone()
+	base := a.ruleEditSession.Base.clone()
+	pending := a.RulePendingChanges()
+	scope := a.BeginApplyStatus("rule", "应用规则变更")
+	a.busy = true
+	a.ruleEditStatus.Applying = true
+	a.runRuleDraftApply(snapshot, base, false, pending, "attempt-preview", scope)
+	if a.rulePreviewOpen {
+		t.Fatal("preview stayed open after a successful apply")
+	}
+	if a.RulePendingChanges() != 0 {
+		t.Fatalf("draft not cleared after apply: %d pending", a.RulePendingChanges())
+	}
+}
+
+func TestRulePreviewAutoClosesWhenDraftIsEmpty(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	a.snapshot = fixture()
+	a.page = pageDomainRouting
+	if err := a.LoadRuleDraft(); err != nil {
+		t.Fatalf("load draft: %v", err)
+	}
+	a.rulePreviewOpen = true
+	tester := ui.NewTester(a.view, 1220, 860)
+	text := strings.Join(tester.Texts(), "\n")
+	if a.rulePreviewOpen {
+		t.Fatal("preview stayed open without pending changes")
+	}
+	if strings.Contains(text, "确认并统一应用") {
+		t.Fatal("empty preview panel still rendered")
+	}
+}
+
 func TestRuleEditorKeepsSelectionAcrossFilters(t *testing.T) {
 	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 	a.snapshot = fixture()

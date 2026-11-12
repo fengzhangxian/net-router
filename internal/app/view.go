@@ -182,6 +182,9 @@ func (a *App) statusBar(c *ui.Context) {
 			}
 			statusLed(c, color, 6)
 			ui.Text(c, text).FontSize(11.5).TextColor(ink).Grow(1).SingleLine()
+			if strings.TrimSpace(a.status) != "" && !a.busy {
+				ui.Button(c, "关闭状态提示").OnClick(func() { a.status = "" })
+			}
 			ui.Text(c, "Ctrl+1–9 切换 · F5 刷新").FontSize(10).TextColor(muted)
 			ui.Text(c, "更新 "+fallbackText(a.lastRefresh, "--:--:--")).FontSize(10).TextColor(muted)
 		})
@@ -610,6 +613,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 					primaryButton(c, "运行诊断").Disabled(a.diagnosticRunning).OnClick(a.runNetworkDiagnostics)
 					if a.diagnosticReport.GeneratedAt != "" {
 						ui.Text(c, "生成于 "+a.diagnosticReport.GeneratedAt).FontSize(11).TextColor(muted)
+						ui.Button(c, "关闭诊断结果").Disabled(a.diagnosticRunning).OnClick(func() { a.diagnosticReport = DiagnosticReport{} })
 					}
 				})
 				for _, item := range a.diagnosticReport.Items {
@@ -636,6 +640,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 					ui.Button(c, "模拟").Disabled(a.simulationRunning).OnClick(a.runSimulation)
 				})
 				if a.simulationResult.Input != "" {
+					ui.Button(c, "关闭模拟结果").Disabled(a.simulationRunning).OnClick(func() { a.simulationResult = SimulationResult{} })
 					ui.Text(c, simulationSummary(a.simulationResult)).TextColor(teal)
 					ui.Text(c, "出口："+fallbackText(a.simulationResult.Adapter, "默认线路")).FontSize(12).TextColor(muted)
 					if a.simulationResult.Note != "" {
@@ -652,6 +657,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 					ui.Button(c, "开始测速").Disabled(a.diagnosticRunning).OnClick(a.runSpeedProbe)
 				})
 				if a.speedProbe.URL != "" {
+					ui.Button(c, "关闭测速结果").Disabled(a.diagnosticRunning).OnClick(func() { a.speedProbe = SpeedProbe{} })
 					if a.speedProbe.Error != "" {
 						ui.Text(c, "失败："+a.speedProbe.Error).TextColor(danger)
 					} else {
@@ -665,6 +671,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 					ui.Button(c, "开始探测").Disabled(a.diagnosticRunning).OnClick(a.runPathMTU)
 				})
 				if a.mtuResult != "" {
+					ui.Button(c, "关闭探测结果").Disabled(a.diagnosticRunning).OnClick(func() { a.mtuResult = "" })
 					ui.Text(c, a.mtuResult).FontSize(12).TextColor(muted)
 				}
 			})
@@ -695,6 +702,14 @@ func (a *App) advancedSettings(c *ui.Context) {
 			ui.Select(c, &a.routeNIC, a.routeTargetNames()).Width(150)
 			ui.TextInput(c, &a.routeMetric).Placeholder("跃点").Width(60)
 			ui.Button(c, "预览").Disabled(a.busy).OnClick(a.previewTemporaryRoute)
+			if a.routePlan != nil {
+				ui.Button(c, "取消添加").OnClick(func() {
+					a.routePlan = nil
+					if a.status == "临时路由检查通过，尚未添加" {
+						a.status = ""
+					}
+				})
+			}
 			primaryButton(c, "添加").Disabled(a.busy || a.routePlan == nil || !a.snapshot.Elevated).OnClick(func() {
 				if a.routePlan == nil {
 					return
@@ -734,6 +749,10 @@ func (a *App) advancedSettings(c *ui.Context) {
 			a.restorePreview = "未找到所选备份"
 		})
 		if a.restorePreview != "" {
+			ui.Button(c, "取消恢复").OnClick(func() {
+				a.restorePreview = ""
+				a.agreed = false
+			})
 			ui.Text(c, a.restorePreview).TextColor(warning)
 			ui.Checkbox(c, &a.agreed, "确认执行以上恢复操作")
 			primaryButton(c, "确认恢复").Disabled(a.busy || !a.snapshot.Elevated || !a.agreed).OnClick(func() {

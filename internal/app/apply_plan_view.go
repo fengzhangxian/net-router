@@ -8,10 +8,11 @@ import (
 )
 
 type applyPreviewState struct {
-	plan    ApplyPlan
-	err     string
-	running bool
-	ready   bool
+	plan      ApplyPlan
+	err       string
+	running   bool
+	ready     bool
+	dismissed bool
 }
 
 func (a *App) previewApplyPlan() {
@@ -40,7 +41,7 @@ func (a *App) previewApplyPlan() {
 			plan, err = BuildApplyPlan(a.engine.Store.Root, scheme, snapshot, mode)
 		}
 		a.win.Update(func() {
-			a.applyPreview = applyPreviewState{plan: plan, ready: true}
+			a.applyPreview = applyPreviewState{plan: plan, ready: true, dismissed: a.applyPreview.dismissed}
 			if err != nil {
 				a.applyPreview.err = err.Error()
 			}
@@ -62,7 +63,15 @@ func planRouteActionLabel(action string) string {
 func (a *App) renderApplyPlan(c *ui.Context) {
 	state := a.applyPreview
 	card(c, "应用前预览", "根据当前快照与本地订阅缓存生成；预览不会下载订阅或更改网络。应用时状态可能变化。", func() {
-		ui.Button(c, "生成 / 刷新预览").Disabled(state.running).OnClick(a.previewApplyPlan)
+		ui.Row(c).Gap(8).Children(func() {
+			ui.Button(c, "生成 / 刷新预览").Disabled(state.running).OnClick(a.previewApplyPlan)
+			if !state.dismissed && (state.running || state.ready) {
+				ui.Button(c, "收起预览").OnClick(func() { a.applyPreview.dismissed = true })
+			}
+		})
+		if state.dismissed {
+			return
+		}
 		if state.running {
 			ui.Text(c, "正在生成预览…").TextColor(muted)
 			return

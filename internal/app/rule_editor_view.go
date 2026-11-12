@@ -221,6 +221,14 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 			text = "已生效 · " + state.Status.LastAppliedAt
 		}
 		ui.Text(c, text).Grow(1).FontSize(12).Tooltip(text)
+		if state.Status.LastError != "" && !state.Status.Applying {
+			ui.Button(c, "关闭应用错误").OnClick(func() {
+				a.ruleEditMu.Lock()
+				a.ruleEditStatus.LastError = ""
+				a.publishRuleEditorLocked()
+				a.ruleEditMu.Unlock()
+			})
+		}
 		ui.Button(c, "撤销").Disabled(a.busy || !state.UndoAvailable).OnClick(func() { a.ruleActionResult(1, a.UndoRuleEdit()) })
 		ui.Button(c, "放弃草稿").Disabled(a.busy || !state.Draft.Dirty).OnClick(func() {
 			a.ruleActionResult(0, a.DiscardRuleDraft())
@@ -242,10 +250,26 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 		}
 	})
 	if a.ruleFormError != "" {
-		ui.Text(c, a.ruleFormError).TextColor(danger).Selectable()
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, a.ruleFormError).Grow(1).TextColor(danger).Selectable()
+			ui.Button(c, "关闭错误提示").OnClick(func() {
+				if a.status == a.ruleFormError {
+					a.status = ""
+				}
+				a.ruleFormError = ""
+			})
+		})
 	}
 	if a.ruleFormNotice != "" {
-		ui.Text(c, a.ruleFormNotice).FontSize(11).TextColor(warning)
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, a.ruleFormNotice).Grow(1).FontSize(11).TextColor(warning)
+			ui.Button(c, "关闭提示").OnClick(func() { a.ruleFormNotice = "" })
+		})
+	}
+	// 草稿被清空（应用成功、撤销到初始状态等）后预览没有内容可展示，
+	// 此时"预览变更"按钮是禁用的，必须在这里自动收起，避免面板卡住。
+	if a.rulePreviewOpen && state.Draft.PendingCount == 0 && !state.Status.Applying {
+		a.rulePreviewOpen = false
 	}
 	if !a.rulePreviewOpen {
 		return
@@ -275,11 +299,14 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 			}
 			ui.Text(c, conflict.Target+"："+conflict.Detail).FontSize(11).TextColor(color).Selectable()
 		}
-		if !preview.CanApply || preview.Pending == 0 {
-			ui.Button(c, "确认并统一应用").Disabled(true).Tooltip("请先解决阻断应用的冲突，或没有待应用变更")
-		} else {
-			primaryButton(c, "确认并统一应用").Disabled(a.busy || state.Status.Applying).OnClick(a.ApplyRuleDraft)
-		}
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			if !preview.CanApply || preview.Pending == 0 {
+				ui.Button(c, "确认并统一应用").Disabled(true).Tooltip("请先解决阻断应用的冲突，或没有待应用变更")
+			} else {
+				primaryButton(c, "确认并统一应用").Disabled(a.busy || state.Status.Applying).OnClick(a.ApplyRuleDraft)
+			}
+			ui.Button(c, "收起预览").OnClick(func() { a.rulePreviewOpen = false })
+		})
 	})
 }
 
