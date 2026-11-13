@@ -100,7 +100,7 @@ func Run() {
 		}
 		defer guard.Close()
 		report, cleanupErr := CleanupNetworkState(*dataDir, exe, snapshot)
-		text := fmt.Sprintf("ipv6=%t forwarding=%t routes=%d startup=%t", report.IPv6GuardRestored, report.ForwardingRestored, report.RoutesRemoved, report.StartupRemoved)
+		text := fmt.Sprintf("ipv6=%t forwarding=%t guards=%t routes=%d startup=%t", report.IPv6GuardRestored, report.ForwardingRestored, report.TargetGuardsRemoved, report.RoutesRemoved, report.StartupRemoved)
 		if cleanupErr != nil {
 			writeCleanupMarker(marker, "error: "+cleanupErr.Error())
 			fmt.Fprintln(os.Stderr, text)
@@ -324,6 +324,12 @@ func Run() {
 	savedSettings, settingsErr := (AppSettingsStore{Root: *dataDir}).Load()
 	if settingsErr == nil {
 		app.appSettings = savedSettings
+		app.settingsBaseline = savedSettings
+		app.settingsBaselineSet = true
+		app.tableDensity = savedSettings.TableDensity
+		if app.tableDensity == "" {
+			app.tableDensity = defaultTableDensity
+		}
 		app.uiTheme = skinByID(savedSettings.UITheme).ID
 		setHighContrastRendering(savedSettings.HighContrastBackground)
 	}

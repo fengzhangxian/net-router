@@ -21,6 +21,13 @@ func drawTopologyLane(p *ui.Painter, r ui.Rect, row TopologyRow, index int) {
 	p.Stroke(r, line, 10, 1)
 	p.Fill(ui.Rect{X: r.X, Y: r.Y + 10, W: 4, H: r.H - 20}, teal, 2)
 
+	// The page reserves 84 DIP per lane. Stack labels within that height when
+	// four side-by-side nodes would squeeze names into unreadable fragments.
+	if r.W < 900 {
+		drawCompactTopologyLane(p, r, row)
+		return
+	}
+
 	innerX := r.X + pad
 	innerW := r.W - pad*2
 	usableW := innerW - gap*3
@@ -72,6 +79,45 @@ func drawTopologyLane(p *ui.Painter, r ui.Rect, row TopologyRow, index int) {
 	p.Text(right.X+11, right.Y+45, "实时流向", 9, blue)
 
 	p.AnimationFrameRate(30)
+}
+
+// fitTopologyLabel uses measured glyph widths, including mixed CJK and Latin.
+func fitTopologyLabel(p *ui.Painter, value string, width, size float32) string {
+	measure := func(s string) float32 {
+		w, _ := p.MeasureText(100000, ui.Span{Text: s, Size: size})
+		return w
+	}
+	if measure(value) <= width {
+		return value
+	}
+	runes := []rune(value)
+	lo, hi := 0, len(runes)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if measure(string(runes[:mid])+"…") <= width {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return string(runes[:lo]) + "…"
+}
+
+func drawCompactTopologyLane(p *ui.Painter, r ui.Rect, row TopologyRow) {
+	labels := []struct{ title, value string }{
+		{"程序", row.Process + " · " + stringsUpper(row.Network)},
+		{"规则", row.Rule},
+		{"出口", row.Route + " · " + row.Egress},
+		{"目标", row.Destination},
+	}
+	for i, label := range labels {
+		y := r.Y + 7 + float32(i)*18
+		p.Text(r.X+14, y, label.title, 11, teal)
+		p.Text(r.X+50, y, fitTopologyLabel(p, label.value, max32(0, r.W-64), 11), 11, ink)
+		if i < len(labels)-1 {
+			p.Line(r.X+8, y+8, r.X+8, y+23, 1, line)
+		}
+	}
 }
 
 func flowPhase(now time.Time, index int) float32 {

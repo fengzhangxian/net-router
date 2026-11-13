@@ -1,6 +1,121 @@
 package app
 
-import "testing"
+import (
+	"errors"
+	"net/netip"
+	"reflect"
+	"testing"
+)
+
+func TestTargetGuardDisableFailureFailsApply(t *testing.T) {
+	tx, err := beginApplyTransaction(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cause := errors.New("delete denied")
+	old := targetGuardFilter{"target", netip.MustParsePrefix("192.0.2.0/24"), 11}
+	op := &fakeTargetGuardOperator{filters: []targetGuardFilter{old}, replaceErr: cause}
+	applied := false
+	err = applyConfigurationWithTargetGuard(tx, false, targetGuardActions{
+		Cleanup: func() error { return cleanupTargetGuards(op) },
+	}, func() error { applied = true; return nil })
+	if !errors.Is(err, cause) || applied {
+		t.Fatalf("disable reported success or continued: %v applied=%t", err, applied)
+	}
+	if !reflect.DeepEqual(op.filters, []targetGuardFilter{old}) {
+		t.Fatalf("failed deletion changed filters: %+v", op.filters)
+	}
+	_ = tx.Rollback(err)
+	journal, err := loadApplyJournal(tx.root)
+	if err != nil || journal.Result == "success" || journal.Steps[0].Status != "failed" {
+		t.Fatalf("journal=%+v err=%v", journal, err)
+	}
+}
+
+func TestTargetGuardPrecedesRuntimeRoutesAndResolvedAddresses(t *testing.T) {
+	for _, failGuard := range []bool{false, true} {
+		tx, err := beginApplyTransaction(t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var order []string
+		cause := errors.New("install failed")
+		err = applyConfigurationWithTargetGuard(tx, true, targetGuardActions{Reconcile: func() (func() error, error) {
+			order = append(order, "guard")
+			if failGuard {
+				return nil, cause
+			}
+			return func() error { return nil }, nil
+		}}, func() error {
+			for _, step := range []string{"runtime", "routes", "resolved-addresses"} {
+				if err := tx.Step(step, func() error { order = append(order, step); return nil }); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		want := []string{"guard", "runtime", "routes", "resolved-addresses"}
+		if failGuard {
+			want = []string{"guard"}
+			if !errors.Is(err, cause) {
+				t.Fatalf("error=%v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(order, want) {
+			t.Fatalf("order=%v want=%v", order, want)
+		}
+	}
+}
+
+func TestTargetGuardRollbackRestoresRoutesBeforeFilters(t *testing.T) {
+	for _, failRestore := range []bool{false, true} {
+		tx, err := beginApplyTransaction(t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var order []string
+		installed := false
+		restoreErr := errors.New("route restore failed")
+		tx.OnRollback(func() error { order = append(order, "capture"); return nil })
+		tx.OnRestore(func() error {
+			order = append(order, "routes")
+			if !installed {
+				t.Fatal("protection removed before route restore")
+			}
+			if failRestore {
+				return restoreErr
+			}
+			return nil
+		})
+		cause := errors.New("apply failed")
+		err = applyConfigurationWithTargetGuard(tx, true, targetGuardActions{Reconcile: func() (func() error, error) {
+			installed = true
+			return func() error { order = append(order, "filters"); installed = false; return nil }, nil
+		}}, func() error { return cause })
+		err = tx.Rollback(err)
+		if !errors.Is(err, cause) {
+			t.Fatalf("lost original failure: %v", err)
+		}
+		want := []string{"capture", "routes", "filters"}
+		result := "rolled-back"
+		if failRestore {
+			want = []string{"capture", "routes"}
+			result = "rollback-failed"
+			if !errors.Is(err, restoreErr) {
+				t.Fatalf("lost restore failure: %v", err)
+			}
+		}
+		if installed != failRestore || !reflect.DeepEqual(order, want) {
+			t.Fatalf("installed=%t order=%v", installed, order)
+		}
+		journal, err := loadApplyJournal(tx.root)
+		if err != nil || journal.Result != result {
+			t.Fatalf("journal=%+v err=%v", journal, err)
+		}
+	}
+}
 
 func TestApplyDefaultRuleDNSUsesTargetAdapter(t *testing.T) {
 	snapshot := fixture()

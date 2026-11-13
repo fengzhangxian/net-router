@@ -21,6 +21,8 @@ import (
 )
 
 type App struct {
+	adapterBoard                adapterBoardState
+	egressEdit                  *DefaultEgressEditor
 	win                         *mygo.Window
 	tray                        *mygo.Tray
 	trayMenu                    *mygo.Menu
@@ -111,6 +113,9 @@ type App struct {
 	programsLoading             bool
 	programsAutoLoaded          bool
 	appSettings                 AppSettings
+	settingsBaseline            AppSettings
+	settingsBaselineSet         bool
+	tableDensity                string
 	uiOpacity                   float64
 	uiTheme                     string
 	appearanceSaving            bool
@@ -126,6 +131,7 @@ type App struct {
 	forceReloadUnchanged        bool
 	protectProxyEgress          bool
 	blockIPv6Egress             bool
+	targetGuard                 bool
 	ipv6GuardStatus             string
 	ipv6GuardItem               *mygo.MenuItem
 	autoStartFlClash            bool
@@ -258,6 +264,12 @@ func (a *App) refresh() {
 			startupEnabled, startupErr = a.startup.Enabled()
 		}
 		scheme, schemeErr := a.schemeStore.Load()
+		var egressApplied []EgressPreference
+		if scheme != nil {
+			egressApplied = scheme.DefaultEgress
+		}
+		egressEditor, egressErr := OpenDefaultEgressEditor(a.engine.Store.Root, egressApplied)
+		boardHidden, boardSort := loadBoardView(a.engine.Store.Root)
 		rules, rulesErr := a.ruleStore.Load()
 		networkPolicy, policyErr := a.routingPolicyStore.Load()
 		appSettings, settingsErr := a.appSettingsStore.Load()
@@ -275,6 +287,9 @@ func (a *App) refresh() {
 			a.busy = false
 			a.startupEnabled = startupEnabled
 			a.scheme = scheme
+			a.egressEdit = egressEditor
+			a.adapterBoard.Hidden = boardHidden
+			a.adapterBoard.Sort = boardSort
 			a.applyAppSettings(appSettings)
 			a.proxyGroups = proxyGroups
 			if a.programProxyGroup == "" {
@@ -315,6 +330,9 @@ func (a *App) refresh() {
 			if editErr != nil {
 				loadNotes = append(loadNotes, editErr.Error())
 			}
+			if egressErr != nil {
+				loadNotes = append(loadNotes, "默认出口顺序草稿读取失败："+egressErr.Error())
+			}
 			a.startupNote = strings.Join(loadNotes, "；")
 			if a.startupItem != nil {
 				a.syncStartupMenu()
@@ -328,6 +346,13 @@ func (a *App) refresh() {
 			a.lastRefresh = time.Now().Format("15:04:05")
 			a.applyRuleEditorUI(effectiveRules, s, scheme)
 			a.refreshCompanyDNSDisplay()
+			if s.Elevated {
+				// Persistent guards survive this process, so a start must always
+				// reconcile them: remove them when the feature is off, and rebuild
+				// them against the current LUIDs when it is on. Otherwise a filter
+				// left over from an older adapter would keep blocking traffic.
+				go a.refreshTargetGuardsWith(ReconcileTargetGuards, CleanupTargetGuards)
+			}
 			a.priority = nil
 			a.routePlan = nil
 			a.agreed = false
@@ -648,9 +673,7 @@ func (a *App) loadSchemeProfile(scheme DesktopScheme) {
 		a.companyDNS = effectiveCompanyDNS(scheme, a.snapshot, a.currentModeOrDefault(scheme))
 	}
 	a.companyDNSManual = scheme.CompanyDNSManual
-	if scheme.ProfileExclusions != "" {
-		a.exclusions = scheme.ProfileExclusions
-	}
+	a.exclusions = scheme.ProfileExclusions
 	if scheme.LastProfileSync != "" {
 		a.lastSync = scheme.LastProfileSync
 	}
@@ -668,6 +691,12 @@ func firstIPv4DNS(adapter network.Adapter) string {
 
 func (a *App) applyAppSettings(settings AppSettings) {
 	a.appSettings = settings
+	a.settingsBaseline = settings
+	a.settingsBaselineSet = true
+	a.tableDensity = settings.TableDensity
+	if a.tableDensity == "" {
+		a.tableDensity = defaultTableDensity
+	}
 	a.wiredDisplayName = settings.WiredDisplayName
 	a.wifiDisplayName = settings.WifiDisplayName
 	a.controllerURL = settings.ControllerURL
@@ -678,6 +707,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.forceReloadUnchanged = settings.ForceReloadUnchanged
 	a.protectProxyEgress = settings.ProtectProxyEgress
 	a.blockIPv6Egress = settings.BlockIPv6Egress
+	a.targetGuard = settings.TargetGuardEnabled
 	a.refreshIPv6GuardStatus()
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.flClashExePath = settings.FlClashExePath
@@ -780,6 +810,8 @@ func (a *App) onAdapterLabelsChanged() {
 			}
 			a.appSettings.WiredDisplayName = settings.WiredDisplayName
 			a.appSettings.WifiDisplayName = settings.WifiDisplayName
+			a.settingsBaseline = settings
+			a.settingsBaselineSet = true
 			a.status = "网卡显示名称已实时保存"
 		})
 	})
@@ -803,77 +835,87 @@ func (a *App) persistAppearance() {
 	settings := a.appSettings
 	settings.UIOverlayOpacity = a.uiOpacity
 	settings.UITheme = a.uiTheme
+	settings.HighContrastBackground = a.highContrastBackground()
+	settings.TableDensity = a.effectiveTableDensity()
 	if err := a.appSettingsStore.Save(settings); err != nil {
 		a.status = "外观设置保存失败：" + err.Error()
 		return
 	}
 	a.appSettings = settings
+	a.settingsBaseline = settings
+	a.settingsBaselineSet = true
+}
+
+// Reload inside the network queue: an earlier refresh must never reinstall
+// filters from settings or adapter identities captured before a later save.
+func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRule, []ResolvedRouteRule) (func() error, error), cleanup func() error) error {
+	err := a.networkRunner.Do("刷新目标断线保护", func() error {
+		settings, err := a.appSettingsStore.Load()
+		if err != nil {
+			return err
+		}
+		snapshot, err := a.engine.Net.Snapshot()
+		if err != nil {
+			return err
+		}
+		if !snapshot.Elevated {
+			return ErrElevationRequired
+		}
+		if !settings.TargetGuardEnabled {
+			return cleanup()
+		}
+		rules, err := a.ruleStore.Load()
+		if err != nil {
+			return err
+		}
+		_, err = reconcile(snapshot, rules, nil)
+		return err
+	})
+	if err != nil {
+		message := "刷新目标断线保护失败：" + err.Error()
+		logging.AppendRuntimeLog(a.engine.Store.Root, message)
+		update := func() { a.status = message }
+		if a.win != nil {
+			a.win.Update(update)
+		} else {
+			update()
+		}
+	}
+	return err
+}
+
+func (a *App) saveSettingsSchemeFields(companyDNS string, companyDNSManual bool, exclusions string) error {
+	scheme, err := a.schemeStore.Load()
+	if err != nil || scheme == nil {
+		return err
+	}
+	scheme.CompanyDNS = strings.TrimSpace(companyDNS)
+	scheme.CompanyDNSManual = companyDNSManual
+	scheme.ProfileExclusions = strings.TrimSpace(exclusions)
+	return a.schemeStore.Save(*scheme)
 }
 
 func (a *App) saveAppSettings() {
 	if a.busy {
 		return
 	}
-	interval, err := strconv.Atoi(strings.TrimSpace(a.subscriptionInterval))
-	if err != nil {
-		a.status = "订阅更新间隔必须是整数分钟"
+	if !a.settingsBaselineSet {
+		a.status = "设置尚未加载完成，请稍后再试"
 		return
 	}
-	controllerURL, err := validateControllerURL(a.controllerURL)
-	if err != nil {
-		a.status = err.Error()
+	issues := a.settingsValidation()
+	if len(issues) > 0 {
+		a.status = fmt.Sprintf("有 %d 项设置需要修正，请查看设置页顶部的错误汇总", len(issues))
 		return
 	}
-	tunMTU := 0
-	if value := strings.TrimSpace(a.tunMTU); value != "" {
-		tunMTU, err = strconv.Atoi(value)
-		if err != nil || tunMTU < 576 || tunMTU > 9000 {
-			a.status = "TUN MTU 须在 576–9000 之间，或留空"
-			return
-		}
-	}
-	tunStack := strings.ToLower(strings.TrimSpace(a.tunStack))
-	switch tunStack {
-	case "", "system", "gvisor", "mixed":
-	default:
-		a.status = "TUN 栈只能是 system、gvisor 或 mixed"
+	if !a.settingsDirtyGiven(issues) {
+		a.status = "没有未保存的更改"
 		return
 	}
-	historyLimit := a.appSettings.ConfigurationHistoryLimit
-	if historyLimit < 1 {
-		historyLimit = defaultConfigurationHistoryLimit
-	}
-	if value := strings.TrimSpace(a.configurationHistoryLimit); value != "" {
-		if parsed, parseErr := strconv.Atoi(value); parseErr == nil {
-			historyLimit = parsed
-		}
-	}
+	settings := a.settingsDraft()
 	dns := a.appSettings.DNS
-	settings := AppSettings{
-		Version: 1, WiredDisplayName: a.wiredDisplayName, WifiDisplayName: a.wifiDisplayName,
-		ControllerURL: controllerURL, ControllerSecret: a.controllerSecret,
-		DefaultProxyGroup: a.defaultProxyGroup, AutoFallback: a.autoFallback,
-		AutoUpdateSubscription: a.autoUpdateSubscription, ForceReloadUnchanged: a.forceReloadUnchanged,
-		SubscriptionIntervalMinutes: interval,
-		ConfigurationHistoryLimit:   historyLimit,
-		ProtectProxyEgress:          a.protectProxyEgress,
-		BlockIPv6Egress:             a.blockIPv6Egress,
-		TunMTU:                      tunMTU,
-		TunStack:                    tunStack,
-		AutoStartFlClash:            a.autoStartFlClash,
-		FlClashExePath:              a.flClashExePath,
-		AutoConnectWifi:             a.autoConnectWifi,
-		WifiAutoConnectSSID:         a.wifiAutoConnectSSID,
-		DNS:                         dns,
-		ProfileOverrides:            a.profileOverrides,
-		UIOverlayOpacity:            a.uiOpacity,
-		UITheme:                     a.uiTheme,
-		HighContrastBackground:      a.highContrastBackground(),
-		WindowX:                     a.appSettings.WindowX,
-		WindowY:                     a.appSettings.WindowY,
-		WindowWidth:                 a.appSettings.WindowWidth,
-		WindowHeight:                a.appSettings.WindowHeight,
-	}
+	settings.DNS = dns
+	companyDNS, companyDNSManual, exclusions := a.companyDNS, a.companyDNSManual, a.exclusions
 	a.operation("保存应用设置", func() error {
 		if err := a.networkRunner.Do("保存设置与方案", func() error {
 			if err := a.saveConfigurationHistoryBeforeApplyLocked("应用设置"); err != nil {
@@ -882,13 +924,7 @@ func (a *App) saveAppSettings() {
 			if err := a.appSettingsStore.Save(settings); err != nil {
 				return err
 			}
-			scheme, err := a.schemeStore.Load()
-			if err != nil || scheme == nil {
-				return err
-			}
-			scheme.CompanyDNS = a.companyDNS
-			scheme.CompanyDNSManual = a.companyDNSManual
-			return a.schemeStore.Save(*scheme)
+			return a.saveSettingsSchemeFields(companyDNS, companyDNSManual, exclusions)
 		}); err != nil {
 			return err
 		}
@@ -896,11 +932,16 @@ func (a *App) saveAppSettings() {
 		if err != nil {
 			return err
 		}
-		a.win.Update(func() { a.applyAppSettings(saved) })
 		scheme, err := a.schemeStore.Load()
 		if err != nil {
 			return err
 		}
+		a.win.Update(func() {
+			a.applyAppSettings(saved)
+			if scheme != nil {
+				a.scheme = scheme
+			}
+		})
 		if scheme == nil {
 			return nil
 		}
@@ -1287,6 +1328,7 @@ func (a *App) applyMode(mode string) {
 		ProfileMode: profileMode, SubscriptionURL: a.subscriptionURL, ProfileSource: a.source,
 		Subscriptions: append([]SubscriptionSource(nil), savedSubscriptions...),
 		CompanyDNS:    a.companyDNS, CompanyDNSManual: a.companyDNSManual, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
+		DefaultEgress: a.egressAppliedOrderForSave(a.snapshot),
 	}
 	saveScheme := func() error {
 		if err := a.saveConfigurationHistoryBeforeApplyLocked("网络方案"); err != nil {
@@ -1359,6 +1401,13 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 	case "wifi":
 		return sync()
 	case "wired":
+		if len(scheme.DefaultEgress) > 0 {
+			// The cable the user picked must keep metric 1 even when a VPN was
+			// ranked first for split mode.
+			if order := EgressOrderWithFirst(scheme.DefaultEgress, scheme.WiredID); len(order) > 0 {
+				return a.applyEgressOrder(order, snapshot, sync)
+			}
+		}
 		original, err := snapshot.Adapter(scheme.WiredID)
 		if err != nil {
 			return err
@@ -1370,6 +1419,9 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 			return sync()
 		})
 	default:
+		if len(scheme.DefaultEgress) > 0 {
+			return a.applyEgressOrder(scheme.DefaultEgress, snapshot, sync)
+		}
 		original, err := snapshot.Adapter(scheme.WiredID)
 		if err != nil {
 			return err
@@ -1385,6 +1437,40 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 			return sync()
 		})
 	}
+}
+
+// applyEgressOrder writes the user's default-egress priority and commits the
+// matching draft only after the metric changes and the configuration sync both
+// succeed. Entries that cannot take part (offline, removed, no default route)
+// keep their slot so they return to the same position once reachable again.
+func (a *App) applyEgressOrder(order []EgressPreference, snapshot network.Snapshot, sync func() error) error {
+	result, err := ApplyDefaultEgressWithSync(snapshot, order, a.engine.Net.SetMetric, sync)
+	if err != nil {
+		return err
+	}
+	if a.egressEdit != nil {
+		if adoptErr := a.egressEdit.AdoptApplied(order); adoptErr != nil {
+			a.status = "默认出口顺序已生效，但草稿清理失败：" + adoptErr.Error()
+			return nil
+		}
+	}
+	if len(result.Skipped) > 0 {
+		notes := make([]string, 0, len(result.Skipped))
+		for _, skip := range result.Skipped {
+			notes = append(notes, egressLabel(skip.Preference)+"："+skip.Reason)
+		}
+		a.status = "默认出口顺序已应用；本次跳过 " + strings.Join(notes, "；")
+	}
+	return nil
+}
+
+// egressAppliedOrderForSave persists the user-ranked order, appending newly
+// attached physical adapters so the next start shows what is really in effect.
+func (a *App) egressAppliedOrderForSave(snapshot network.Snapshot) []EgressPreference {
+	if a.egressEdit == nil {
+		return nil
+	}
+	return a.egressEdit.AppliedOrderForSave(snapshot)
 }
 
 func (a *App) waitAndApplyScheme() {
@@ -2191,6 +2277,7 @@ func (a *App) currentSchemeFromForm() (DesktopScheme, error) {
 	scheme.CompanyDNS = a.companyDNS
 	scheme.CompanyDNSManual = a.companyDNSManual
 	scheme.ProfileExclusions = a.exclusions
+	scheme.DefaultEgress = a.egressAppliedOrderForSave(a.snapshot)
 	if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil {
 		scheme.SubscriptionURL, scheme.ProfileSource = primary.URL, primary.ProfileSource
 	}

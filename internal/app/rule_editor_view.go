@@ -83,7 +83,7 @@ func (a *App) ruleActionResult(n int, err error) {
 func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 	ids := a.selectedRuleIDs(kind)
 	ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Button(c, "全选筛选结果").Disabled(a.busy || len(visible) == 0).OnClick(func() {
+		iconButton(c, iconCheck, "全选筛选结果").Disabled(a.busy || len(visible) == 0).OnClick(func() {
 			if a.ruleSelection == nil {
 				a.ruleSelection = map[RuleKind]map[string]bool{}
 			}
@@ -94,11 +94,11 @@ func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 				a.ruleSelection[kind][id] = true
 			}
 		})
-		ui.Button(c, "清空选择").Disabled(len(ids) == 0).OnClick(func() { delete(a.ruleSelection, kind) })
+		iconButton(c, iconClose, "清空选择").Disabled(len(ids) == 0).OnClick(func() { delete(a.ruleSelection, kind) })
 		ui.Text(c, fmt.Sprintf("选中 %d 项（含筛选外）", len(ids))).FontSize(11).TextColor(muted)
-		ui.Button(c, "启用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, true)) })
-		ui.Button(c, "停用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, false)) })
-		ui.Button(c, "删除").TextColor(danger).Disabled(a.busy || len(ids) == 0).OnClick(func() {
+		iconButton(c, iconPlay, "启用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, true)) })
+		iconButton(c, iconPower, "停用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, false)) })
+		iconButton(c, iconClose, "删除").TextColor(danger).Disabled(a.busy || len(ids) == 0).OnClick(func() {
 			n, err := a.BatchDeleteRules(kind, ids)
 			a.ruleActionResult(n, err)
 			if err == nil {
@@ -106,10 +106,10 @@ func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 			}
 		})
 		if kind != RuleKindSubscription {
-			ui.Button(c, "编辑").Disabled(a.busy || len(ids) != 1).OnClick(func() { a.editRuleForm(kind, ids[0]) })
+			iconButton(c, iconEdit, "编辑").Disabled(a.busy || len(ids) != 1).OnClick(func() { a.editRuleForm(kind, ids[0]) })
 		}
 		if kind == RuleKindDomain || kind == RuleKindProgram {
-			ui.Button(c, "应用线路到所选草稿").Tooltip("使用编辑表单所选的线路及代理组").Disabled(a.busy || len(ids) == 0).OnClick(func() {
+			iconButton(c, iconRoute, "应用线路到所选草稿").Tooltip("使用编辑表单所选的线路及代理组").Disabled(a.busy || len(ids) == 0).OnClick(func() {
 				mode, group := a.domainMode, a.domainProxyGroup
 				if kind == RuleKindProgram {
 					mode, group = a.programMode, a.programProxyGroup
@@ -118,7 +118,7 @@ func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 			})
 		}
 		if kind == RuleKindAccess {
-			ui.Button(c, "使用上方网卡").Tooltip("将所选规则的出口网卡改为编辑表单所选网卡").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetAccessTarget(ids, a.ruleTarget)) })
+			iconButton(c, iconPlug, "使用上方网卡").Tooltip("将所选规则的出口网卡改为编辑表单所选网卡").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetAccessTarget(ids, a.ruleTarget)) })
 		}
 	})
 }
@@ -184,24 +184,35 @@ func (a *App) ruleEditorTakesPriority(c *ui.Context) bool {
 // 小窗口默认收起，把空间留给可内部滚动的规则表格。
 func (a *App) ruleFormSection(c *ui.Context, title, subtitle string, body func()) {
 	open := a.ruleFormVisible(c)
-	cardPanel(c, 10, 8).Shrink(0).Children(func() {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			label := "添加或编辑规则"
+	render := func() {
+		cardPanel(c, 10, 8).Shrink(0).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				label := "添加或编辑规则"
+				if open {
+					label = "收起编辑表单"
+				}
+				ui.Text(c, title).Bold().FontSize(14).SingleLine()
+				detail := subtitle
+				if a.ruleEditingID != "" {
+					detail = "正在编辑：" + a.ruleEditingLabel
+				}
+				ui.Text(c, detail).Grow(1).MinWidth(0).FontSize(11).TextColor(muted).SingleLine().Tooltip(detail)
+				toggle := iconPlus
+				if open {
+					toggle = iconUp
+				}
+				iconButton(c, toggle, label).OnClick(func() { a.toggleRuleForm(c) })
+			})
 			if open {
-				label = "收起编辑表单"
+				body()
 			}
-			ui.Text(c, title).Bold().FontSize(14).SingleLine()
-			detail := subtitle
-			if a.ruleEditingID != "" {
-				detail = "正在编辑：" + a.ruleEditingLabel
-			}
-			ui.Text(c, detail).Grow(1).MinWidth(0).FontSize(11).TextColor(muted).SingleLine().Tooltip(detail)
-			ui.Button(c, label).OnClick(func() { a.toggleRuleForm(c) })
 		})
-		if open {
-			body()
-		}
-	})
+	}
+	if a.ruleEditorTakesPriority(c) {
+		ui.Scroll(c).Fill().Padding(0, 12, 0, 0).Children(render)
+		return
+	}
+	render()
 }
 
 func (a *App) ruleDraftBar(c *ui.Context) {
@@ -229,8 +240,8 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 				a.ruleEditMu.Unlock()
 			})
 		}
-		ui.Button(c, "撤销").Disabled(a.busy || !state.UndoAvailable).OnClick(func() { a.ruleActionResult(1, a.UndoRuleEdit()) })
-		ui.Button(c, "放弃草稿").Disabled(a.busy || !state.Draft.Dirty).OnClick(func() {
+		iconButton(c, iconUndo, "撤销").Disabled(a.busy || !state.UndoAvailable).OnClick(func() { a.ruleActionResult(1, a.UndoRuleEdit()) })
+		iconButton(c, iconRestore, "放弃草稿").Disabled(a.busy || !state.Draft.Dirty).OnClick(func() {
 			a.ruleActionResult(0, a.DiscardRuleDraft())
 			a.ruleEditingID = ""
 			a.ruleEditingLabel = ""
@@ -238,9 +249,9 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 			a.rulePreviewOpen = false
 		})
 		if state.Draft.PendingCount == 0 {
-			ui.Button(c, "预览变更").Disabled(true).Tooltip("没有待应用的草稿变更")
+			iconButton(c, iconEye, "预览变更").Disabled(true).Tooltip("没有待应用的草稿变更")
 		} else {
-			primaryButton(c, "预览变更").Disabled(a.busy).OnClick(func() {
+			iconButton(c, iconEye, "预览变更").TextColor(teal).Disabled(a.busy).OnClick(func() {
 				a.RefreshRuleEditPreview()
 				a.rulePreviewOpen = !a.rulePreviewOpen
 				if a.rulePreviewOpen {
@@ -305,7 +316,7 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 			} else {
 				primaryButton(c, "确认并统一应用").Disabled(a.busy || state.Status.Applying).OnClick(a.ApplyRuleDraft)
 			}
-			ui.Button(c, "收起预览").OnClick(func() { a.rulePreviewOpen = false })
+			iconButton(c, iconCollapse, "收起预览").OnClick(func() { a.rulePreviewOpen = false })
 		})
 	})
 }
@@ -452,13 +463,13 @@ func ruleEmpty(c *ui.Context, kind, filter string) {
 	}
 }
 
-func ruleCell(c *ui.Context, text string) { ui.Text(c, text).SingleLine().Tooltip(text).Selectable() }
+func (a *App) ruleCell(c *ui.Context, text string) { a.tableCell(c, text) }
 
 func (a *App) programsPage(c *ui.Context) {
 	a.ensureRunningPrograms()
 	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
-		a.ruleFormSection(c, "添加或编辑程序分流", "填写完整路径时仅匹配该路径；路径留空时匹配所有同名进程。", func() {
+		a.ruleFormSection(c, "添加或编辑程序分流", "路径留空匹配同名进程", func() {
 			if wide {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 					formInput(c, &a.programProcess, "程序名称", "例如 app.exe", 170)
@@ -524,9 +535,9 @@ func (a *App) programsPage(c *ui.Context) {
 		compact := compactChrome(c)
 		var columns []ui.TableColumn
 		if compact {
-			columns = []ui.TableColumn{{Title: "选择", Width: 52}, {Title: "程序", Width: 130}, {Title: "完整路径", Width: 180}, {Title: "线路", Width: 100}, {Title: "状态", Width: 54}}
+			columns = []ui.TableColumn{{Title: "选择", Width: 52, Align: ui.Center}, {Title: "程序", Width: 130}, {Title: "完整路径", Width: 180}, {Title: "线路", Width: 100}, {Title: "状态", Width: 54, Align: ui.Center}}
 		} else {
-			columns = []ui.TableColumn{{Title: "选择", Width: 52}, {Title: "程序", Width: 160}, {Title: "完整路径", Width: 270}, {Title: "线路", Width: 90}, {Title: "代理组", Width: 160}, {Title: "状态", Width: 65}}
+			columns = []ui.TableColumn{{Title: "选择", Width: 52, Align: ui.Center}, {Title: "程序", Width: 160}, {Title: "完整路径", Width: 270}, {Title: "线路", Width: 90}, {Title: "代理组", Width: 160}, {Title: "状态", Width: 65, Align: ui.Center}}
 		}
 		a.programState.Key = func(i int) any {
 			if i >= 0 && i < len(rules) {
@@ -545,10 +556,10 @@ func (a *App) programsPage(c *ui.Context) {
 				line += " · " + r.ProxyGroup
 			}
 			if compact {
-				ruleCell(c, []string{r.Process, fallbackText(r.Path, "按名称匹配"), line, enabledText(r.Enabled)}[col-1])
+				a.ruleCell(c, []string{r.Process, fallbackText(r.Path, "按名称匹配"), line, enabledText(r.Enabled)}[col-1])
 				return
 			}
-			ruleCell(c, []string{r.Process, fallbackText(r.Path, "按名称匹配"), r.Mode, r.ProxyGroup, enabledText(r.Enabled)}[col-1])
+			a.ruleCell(c, []string{r.Process, fallbackText(r.Path, "按名称匹配"), r.Mode, r.ProxyGroup, enabledText(r.Enabled)}[col-1])
 		}).FillWidth().MinHeight(100).Grow(1)
 		if len(rules) == 0 {
 			table.Height(100)
@@ -560,7 +571,7 @@ func (a *App) programsPage(c *ui.Context) {
 func (a *App) domainRulesPage(c *ui.Context) {
 	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
-		a.ruleFormSection(c, "添加或编辑域名分流", "域名包含其子域名；支持粘贴完整网址、单个 IPv4 或 CIDR。", func() {
+		a.ruleFormSection(c, "添加或编辑域名分流", "含子域名 · 支持网址、IPv4 / CIDR", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 				formInput(c, &a.domainTarget, "域名、网址或 IP", "api.example.com 或粘贴完整网址", 280)
 				formSelect(c, &a.domainMode, "线路", []string{"direct", "proxy"}, 110)
@@ -597,9 +608,9 @@ func (a *App) domainRulesPage(c *ui.Context) {
 		compact := compactChrome(c)
 		var columns []ui.TableColumn
 		if compact {
-			columns = []ui.TableColumn{{Title: "选择", Width: 52}, {Title: "目标（含子域名）", Width: 190}, {Title: "类型", Width: 60}, {Title: "线路", Width: 110}, {Title: "状态", Width: 54}}
+			columns = []ui.TableColumn{{Title: "选择", Width: 52, Align: ui.Center}, {Title: "目标（含子域名）", Width: 190}, {Title: "类型", Width: 60}, {Title: "线路", Width: 110}, {Title: "状态", Width: 54, Align: ui.Center}}
 		} else {
-			columns = []ui.TableColumn{{Title: "选择", Width: 52}, {Title: "目标（含子域名）", Width: 280}, {Title: "类型", Width: 95}, {Title: "线路", Width: 90}, {Title: "代理组", Width: 180}, {Title: "状态", Width: 65}}
+			columns = []ui.TableColumn{{Title: "选择", Width: 52, Align: ui.Center}, {Title: "目标（含子域名）", Width: 280}, {Title: "类型", Width: 95}, {Title: "线路", Width: 90}, {Title: "代理组", Width: 180}, {Title: "状态", Width: 65, Align: ui.Center}}
 		}
 		a.domainState.Key = func(i int) any {
 			if i >= 0 && i < len(rules) {
@@ -618,10 +629,10 @@ func (a *App) domainRulesPage(c *ui.Context) {
 				line += " · " + r.ProxyGroup
 			}
 			if compact {
-				ruleCell(c, []string{r.Target, r.Kind, line, enabledText(r.Enabled)}[col-1])
+				a.ruleCell(c, []string{r.Target, r.Kind, line, enabledText(r.Enabled)}[col-1])
 				return
 			}
-			ruleCell(c, []string{r.Target, r.Kind, r.Mode, r.ProxyGroup, enabledText(r.Enabled)}[col-1])
+			a.ruleCell(c, []string{r.Target, r.Kind, r.Mode, r.ProxyGroup, enabledText(r.Enabled)}[col-1])
 		}).FillWidth().MinHeight(100).Grow(1)
 		if len(rules) == 0 {
 			table.Height(100)
@@ -633,7 +644,7 @@ func (a *App) domainRulesPage(c *ui.Context) {
 func (a *App) rulesPage(c *ui.Context) {
 	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
-		a.ruleFormSection(c, "添加或编辑访问规则", "指定目标流量的出口网卡。预置网段可停用，不能删除。", func() {
+		a.ruleFormSection(c, "添加或编辑访问规则", "指定出口网卡 · 预置规则仅可停用", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", 240)
 				formSelect(c, &a.ruleTarget, "出口网卡", a.routeTargetNames(), 180)
@@ -669,9 +680,9 @@ func (a *App) rulesPage(c *ui.Context) {
 		compact := compactChrome(c)
 		var columns []ui.TableColumn
 		if compact {
-			columns = []ui.TableColumn{{Title: "选择", Width: 52}, {Title: "目标", Width: 160}, {Title: "类型", Width: 56}, {Title: "出口网卡", Width: 105}, {Title: "线路", Width: 100}, {Title: "状态", Width: 50}}
+			columns = []ui.TableColumn{{Title: "选择", Width: 52, Align: ui.Center}, {Title: "目标", Width: 160}, {Title: "类型", Width: 56}, {Title: "出口网卡", Width: 105}, {Title: "线路", Width: 100}, {Title: "状态", Width: 50, Align: ui.Center}}
 		} else {
-			columns = []ui.TableColumn{{Title: "选择", Width: 52}, {Title: "目标", Width: 250}, {Title: "类型", Width: 95}, {Title: "出口网卡", Width: 160}, {Title: "线路", Width: 160}, {Title: "状态", Width: 65}}
+			columns = []ui.TableColumn{{Title: "选择", Width: 52, Align: ui.Center}, {Title: "目标", Width: 250}, {Title: "类型", Width: 95}, {Title: "出口网卡", Width: 160}, {Title: "线路", Width: 160}, {Title: "状态", Width: 65, Align: ui.Center}}
 		}
 		a.ruleState.Key = func(i int) any {
 			if i >= 0 && i < len(rules) {
@@ -685,7 +696,7 @@ func (a *App) rulesPage(c *ui.Context) {
 				a.ruleCheck(c, RuleKindAccess, r.ID)
 				return
 			}
-			ruleCell(c, []string{r.Match, r.Kind, a.displayAdapterName(r.TargetName), ruleLine(r), enabledText(r.Enabled)}[col-1])
+			a.ruleCell(c, []string{r.Match, r.Kind, a.displayAdapterName(r.TargetName), ruleLine(r), enabledText(r.Enabled)}[col-1])
 		}).FillWidth().MinHeight(100).Grow(1)
 		if len(rules) == 0 {
 			table.Height(100)

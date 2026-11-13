@@ -8,11 +8,14 @@ import (
 )
 
 type applyPreviewState struct {
-	plan      ApplyPlan
-	err       string
-	running   bool
-	ready     bool
-	dismissed bool
+	plan            ApplyPlan
+	err             string
+	running         bool
+	ready           bool
+	dismissed       bool
+	errorOpen       bool
+	statusError     string
+	statusErrorOpen bool
 }
 
 func (a *App) previewApplyPlan() {
@@ -62,22 +65,24 @@ func planRouteActionLabel(action string) string {
 
 func (a *App) renderApplyPlan(c *ui.Context) {
 	state := a.applyPreview
-	card(c, "应用前预览", "根据当前快照与本地订阅缓存生成；预览不会下载订阅或更改网络。应用时状态可能变化。", func() {
-		ui.Row(c).Gap(8).Children(func() {
-			ui.Button(c, "生成 / 刷新预览").Disabled(state.running).OnClick(a.previewApplyPlan)
-			if !state.dismissed && (state.running || state.ready) {
-				ui.Button(c, "收起预览").OnClick(func() { a.applyPreview.dismissed = true })
-			}
-		})
+	secondaryCard(c, iconEye, "应用前预览", "不会下载订阅或更改网络", func() {
+		iconButton(c, iconRefresh, "生成 / 刷新预览").Disabled(state.running).OnClick(a.previewApplyPlan)
+		if !state.dismissed && (state.running || state.ready) {
+			iconButton(c, iconCollapse, "收起预览").OnClick(func() { a.applyPreview.dismissed = true })
+		}
+	}, func() {
 		if state.dismissed {
 			return
 		}
 		if state.running {
-			ui.Text(c, "正在生成预览…").TextColor(muted)
+			secondaryPoint(c, iconRefresh, "正在生成预览…", blue)
 			return
 		}
 		if state.err != "" {
-			ui.Text(c, state.err).TextColor(danger)
+			secondaryPoint(c, iconWarning, "预览失败", danger)
+			ui.Collapsible(c, "错误原文", &a.applyPreview.errorOpen, func() {
+				ui.Text(c, state.err).FillWidth().TextColor(danger).Selectable()
+			})
 			return
 		}
 		if !state.ready {
@@ -89,9 +94,14 @@ func (a *App) renderApplyPlan(c *ui.Context) {
 		if modeLabel == "" {
 			modeLabel = applyPlanModeLabel(plan.EffectiveMode)
 		}
-		ui.Text(c, fmt.Sprintf("%s · %s · %s / %s · 可应用：%t", plan.GeneratedAt, modeLabel, plan.Wired, plan.Wifi, plan.CanApply)).TextColor(muted)
+		if plan.CanApply {
+			secondaryPoint(c, iconCheck, "可应用 · "+modeLabel, teal)
+		} else {
+			secondaryPoint(c, iconWarning, "暂不可应用 · "+modeLabel, warning)
+		}
+		ui.Text(c, plan.Wired+" / "+plan.Wifi).FontSize(12).TextColor(muted).Tooltip("生成时间：" + plan.GeneratedAt)
 		if plan.EffectiveMode == "wifi" {
-			ui.Text(c, "仅无线临时模式：主有线不可用，直连与代理流量全部通过 "+fallbackText(plan.Wifi, "无线网卡")+"；应用会清除旧专用路由并继续保护 IPv6 出口。").FontSize(12).TextColor(blue)
+			ui.Text(c, "仅无线 · 出口 "+fallbackText(plan.Wifi, "无线网卡")).FontSize(12).TextColor(blue).Tooltip("主有线不可用，直连与代理流量全部通过无线；应用会清除旧专用路由并继续保护 IPv6 出口。")
 		} else {
 			metricStatus := "保持现状"
 			if plan.MetricChanged {
@@ -134,10 +144,10 @@ func (a *App) renderApplyPlan(c *ui.Context) {
 		ui.Text(c, fmt.Sprintf("%s %s · 节点 %d · %s", profileTitle, plan.Profile.Runtime, plan.Profile.Nodes, profileStatus)).FontSize(12)
 		ui.Text(c, "SHA-256："+fallbackText(plan.Profile.SHA256, "缓存不可用，无法计算")).FontSize(11).TextColor(muted)
 		for _, conflict := range plan.Conflicts {
-			ui.Text(c, "冲突 ["+conflict.Severity+"] "+conflict.Adapter+"："+conflict.Detail).FontSize(12).TextColor(warning)
+			secondaryPoint(c, iconWarning, "冲突 ["+conflict.Severity+"] "+conflict.Adapter+"："+conflict.Detail, warning)
 		}
 		for _, warningText := range plan.Warnings {
-			ui.Text(c, "注意："+warningText).FontSize(12).TextColor(warning)
+			secondaryPoint(c, iconWarning, warningText, warning)
 		}
 	})
 }

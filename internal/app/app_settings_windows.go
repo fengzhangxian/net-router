@@ -9,13 +9,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 8
+const appSettingsVersion = 9
 
 const defaultConfigurationHistoryLimit = 50
+
+const (
+	tableDensityCompact     = "compact"
+	tableDensityComfortable = "comfortable"
+	defaultTableDensity     = tableDensityComfortable
+)
 
 type AppSettings struct {
 	Version                     int
@@ -47,6 +54,11 @@ type AppSettings struct {
 	// HighContrastBackground 提高卡片、输入框和状态条背景的不透明度，
 	// 便于在亮色桌面或低毛玻璃透明度下阅读；不影响透明度滑块范围。
 	HighContrastBackground bool
+	// TableDensity controls data-table row spacing: compact or comfortable.
+	TableDensity string
+	// TargetGuardEnabled 决定是否为访问规则安装持久 WFP 断线保护过滤器。
+	// 该过滤器会跨进程存活，网卡重建后可能切断仍可用的隧道，因此默认关闭。
+	TargetGuardEnabled bool
 	// 窗口最后的位置和大小（DIP）；全部为零表示首次启动，由显示器工作区决定。
 	WindowX      int
 	WindowY      int
@@ -73,6 +85,7 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 			BlockIPv6Egress:             true,
 			UIOverlayOpacity:            defaultOverlayOpacity,
 			UITheme:                     defaultSkinID,
+			TableDensity:                defaultTableDensity,
 		}, nil
 	}
 	if err != nil {
@@ -107,6 +120,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 		if settings.ConfigurationHistoryLimit < 1 {
 			settings.ConfigurationHistoryLimit = defaultConfigurationHistoryLimit
 		}
+	}
+	if settings.Version < 9 {
+		settings.TableDensity = defaultTableDensity
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
@@ -144,22 +160,30 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	if skinByID(settings.UITheme).ID != settings.UITheme {
 		settings.UITheme = defaultSkinID
 	}
-	if len(settings.WiredDisplayName) > 80 || len(settings.WifiDisplayName) > 80 {
+	switch settings.TableDensity {
+	case tableDensityCompact, tableDensityComfortable:
+	default:
+		settings.TableDensity = defaultTableDensity
+	}
+	// Count characters, not UTF-8 bytes: the settings form validates user-facing
+	// names by rune count, so a Chinese label that fits on screen must not make
+	// Save fail after validation already accepted it.
+	if utf8.RuneCountInString(settings.WiredDisplayName) > 80 || utf8.RuneCountInString(settings.WifiDisplayName) > 80 {
 		return AppSettings{}, errors.New("网卡显示名称不能超过 80 个字符")
 	}
 	if strings.ContainsAny(settings.WiredDisplayName+settings.WifiDisplayName, "\r\n") {
 		return AppSettings{}, errors.New("网卡显示名称不能包含换行")
 	}
-	if len(settings.DefaultProxyGroup) > 200 {
+	if utf8.RuneCountInString(settings.DefaultProxyGroup) > 200 {
 		return AppSettings{}, errors.New("代理组名称不能超过 200 个字符")
 	}
 	if len(settings.ProfileOverrides) > 1024*1024 {
 		return AppSettings{}, errors.New("配置覆盖内容超过 1 MB")
 	}
-	if len(settings.FlClashExePath) > 1024 {
+	if utf8.RuneCountInString(settings.FlClashExePath) > 1024 {
 		return AppSettings{}, errors.New("FlClash 程序路径过长")
 	}
-	if len(settings.WifiAutoConnectSSID) > 80 {
+	if utf8.RuneCountInString(settings.WifiAutoConnectSSID) > 80 {
 		return AppSettings{}, errors.New("无线网络名称过长")
 	}
 	if strings.ContainsAny(settings.WifiAutoConnectSSID, "\r\n") {

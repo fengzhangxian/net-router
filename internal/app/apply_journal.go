@@ -36,11 +36,12 @@ type applyJournalState struct {
 }
 
 type applyTransaction struct {
-	root        string
-	backupDir   string
-	state       applyJournalState
-	undo        []func() error
-	postRestore []func() error
+	root         string
+	backupDir    string
+	state        applyJournalState
+	undo         []func() error
+	postRestore  []func() error
+	afterRestore []func() error
 }
 
 func beginApplyTransaction(root string, files []string) (*applyTransaction, error) {
@@ -131,6 +132,14 @@ func (t *applyTransaction) OnRestore(fn func() error) {
 	}
 }
 
+// OnRestored releases protection only after files and network state were restored
+// successfully. Failure in any earlier recovery phase retains the active guards.
+func (t *applyTransaction) OnRestored(fn func() error) {
+	if fn != nil {
+		t.afterRestore = append(t.afterRestore, fn)
+	}
+}
+
 func (t *applyTransaction) Complete() error {
 	t.state.Result = "success"
 	t.state.FinishedAt = time.Now().Format(time.RFC3339)
@@ -152,7 +161,9 @@ func (t *applyTransaction) Rollback(cause error) error {
 		backup := filepath.Join(t.backupDir, name)
 		raw, err := os.ReadFile(backup)
 		if errors.Is(err, os.ErrNotExist) {
-			_ = os.Remove(filepath.Join(t.root, name))
+			if removeErr := os.Remove(filepath.Join(t.root, name)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				rollbackErrors = append(rollbackErrors, removeErr)
+			}
 			continue
 		}
 		if err != nil {
@@ -168,7 +179,18 @@ func (t *applyTransaction) Rollback(cause error) error {
 			rollbackErrors = append(rollbackErrors, err)
 		}
 	}
+	if len(rollbackErrors) == 0 {
+		for index := len(t.afterRestore) - 1; index >= 0; index-- {
+			if err := t.afterRestore[index](); err != nil {
+				rollbackErrors = append(rollbackErrors, err)
+				break
+			}
+		}
+	}
 	t.state.Result = "rolled-back"
+	if len(rollbackErrors) > 0 {
+		t.state.Result = "rollback-failed"
+	}
 	t.state.FinishedAt = time.Now().Format(time.RFC3339)
 	_ = t.save()
 	// A rolled-back transaction no longer needs its backup. Prune here too,

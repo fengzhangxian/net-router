@@ -12,7 +12,7 @@ import (
 func (a *App) networkTimelineCard(c *ui.Context) ui.Element {
 	phase, reason := a.networkRecovery.status()
 	events := a.networkRecovery.snapshot()
-	return card(c, "网络恢复时间线", "记录等待网络、恢复应用和完成结果，最多保留 "+strconv.Itoa(networkTimelineLimit)+" 条事件。", func() {
+	return secondaryCard(c, iconPulse, "网络恢复时间线", "最近 "+strconv.Itoa(networkTimelineLimit)+" 条事件；网络变化、休眠唤醒和恢复结果会显示在这里。", nil, func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			statusLed(c, timelinePhaseColor(phase), 7)
 			ui.Text(c, phase).FontSize(12).Bold().TextColor(timelinePhaseColor(phase))
@@ -21,10 +21,10 @@ func (a *App) networkTimelineCard(c *ui.Context) ui.Element {
 			}
 		})
 		if len(events) == 0 {
-			emptyState(c, "还没有网络巡检记录", "网络变化、休眠唤醒和恢复结果会显示在这里。")
+			ui.Text(c, "还没有网络巡检记录").FontSize(12).TextColor(muted)
 			return
 		}
-		ui.Scroll(c).Height(220).FillWidth().Children(func() {
+		ui.Scroll(c).Height(float32(min(len(events), 7) * 32)).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				for index := len(events) - 1; index >= 0; index-- {
 					event := events[index]

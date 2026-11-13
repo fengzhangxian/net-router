@@ -43,8 +43,8 @@ func seedRuleEditConfig(t *testing.T, root string, routes []RouteRule, policy Ne
 
 func testNetworkSnapshot() network.Snapshot {
 	return network.Snapshot{Adapters: []network.Adapter{
-		{ID: "nic-1", Name: "Ethernet", Kind: "Ethernet", Up: true},
-		{ID: "nic-2", Name: "Wi-Fi", Kind: "Wi-Fi", Up: true},
+		{ID: "nic-1", Name: "Ethernet", Kind: "Ethernet", Up: true, Addresses: []string{"192.168.20.5/24"}},
+		{ID: "nic-2", Name: "Wi-Fi", Kind: "Wi-Fi", Up: true, Addresses: []string{"192.168.31.10/24"}},
 	}}
 }
 

@@ -22,7 +22,7 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 		{"程序分流", "运行中的程序"},
 		{"域名分流", "添加到草稿"},
 		{"访问规则", "出口网卡"},
-		{"路由分析", "活动流向"},
+		{"路由分析", "分流拓扑"},
 		{"DNS 设置", "DNS 解析方案"},
 		{"设置", "启动与网卡名称"},
 		{"概览", "一键切换"},
@@ -107,6 +107,181 @@ func TestModeStatusShowsConfiguredSplitDuringTemporaryFallback(t *testing.T) {
 	}
 }
 
+func TestSidebarScrollsToVersionAtMinimumSize(t *testing.T) {
+	a := newAcceptanceApp(t)
+	a.page = pageSettings
+	tester := ui.NewTester(a.view, 800, 560)
+	version := "Net Router " + Version
+	nodes := readLayoutNodes(t, tester)
+	if node, ok := findText(nodes, version); ok && node.bottom() <= 561 {
+		t.Fatalf("minimum window should exercise the sidebar scroller, version already visible at %.1f", node.Y)
+	}
+	sidebarWidth := layoutSidebarWidth(800)
+	scrollers := 0
+	for _, n := range nodes {
+		if n.visible() && n.Flags&layoutFlagScrollY != 0 && n.X+n.W <= sidebarWidth+1 && n.ContentH > float64(n.H) {
+			scrollers++
+		}
+	}
+	if scrollers != 1 {
+		t.Fatalf("expected exactly one overflowing sidebar scroller, found %d", scrollers)
+	}
+	layoutEnsureReachable(t, tester, 800, 560, "sidebar version", func(n layoutNode) bool {
+		return n.Text == version && n.X < sidebarWidth
+	})
+	for _, label := range []string{"当前模式", "设置"} {
+		layoutEnsureReachable(t, tester, 800, 560, "sidebar "+label, func(n layoutNode) bool {
+			return n.Text == label && n.X < sidebarWidth
+		})
+	}
+}
+
+func TestSidebarKeepsBottomInfoAlignedOnTallWindows(t *testing.T) {
+	a := newAcceptanceApp(t)
+	for _, height := range []int{800, 900} {
+		tester := ui.NewTester(a.view, 1440, height)
+		nodes := readLayoutNodes(t, tester)
+		version, ok := findText(nodes, "Net Router "+Version)
+		if !ok {
+			t.Fatal("missing sidebar version")
+		}
+		if version.bottom() > float32(height) || version.Y < float32(height)-80 {
+			t.Fatalf("height %d: sidebar footer not pinned near viewport bottom: %.1f", height, version.Y)
+		}
+		for _, n := range nodes {
+			if n.Flags&layoutFlagScrollY != 0 && n.X+n.W <= layoutSidebarWidth(1440)+1 && n.ContentH > float64(n.H) {
+				t.Fatalf("height %d: tall sidebar should not need scrolling", height)
+			}
+		}
+	}
+}
+
+func TestTopologyLegendNarrowLayout(t *testing.T) {
+	for _, width := range []int{800, 899, 900, 1179, 1180, 1440} {
+		a := newAcceptanceApp(t)
+		a.page = pageDiagnostics
+		tester := ui.NewTester(a.view, width, 820)
+		labels := []string{"拓扑图例：程序", "拓扑图例：规则", "拓扑图例：出口", "拓扑图例：目标", "拓扑条目统计"}
+		var boxes []ui.Rect
+		for _, label := range labels {
+			box, ok := tester.Find(label)
+			if !ok || box.W < 40 || box.X < 0 || box.X+box.W > float32(width) {
+				t.Fatalf("width %d: unreadable %s: %v", width, label, box)
+			}
+			for i, other := range boxes {
+				if box.X < other.X+other.W && box.X+box.W > other.X && box.Y < other.Y+other.H && box.Y+box.H > other.Y {
+					t.Fatalf("width %d: %s overlaps %s", width, label, labels[i])
+				}
+			}
+			boxes = append(boxes, box)
+		}
+		if width < 900 && boxes[2].Y <= boxes[0].Y {
+			t.Fatalf("width %d: legend must use two rows", width)
+		}
+		if width >= 900 && boxes[2].Y != boxes[0].Y {
+			t.Fatalf("width %d: legend should fit one row", width)
+		}
+		if width < 1180 && boxes[4].Y <= boxes[3].Y {
+			t.Fatalf("width %d: count must follow legend", width)
+		}
+		title, _ := tester.Find("分流拓扑")
+		query, _ := tester.Find("查询实际线路")
+		refresh, _ := tester.Find("刷新拓扑")
+		if query.X < title.X+title.W || refresh.X < query.X+query.W || refresh.X+refresh.W > float32(width) || query.Y != refresh.Y {
+			t.Fatalf("width %d: title actions overlap: %v / %v / %v", width, title, query, refresh)
+		}
+	}
+}
+
+func TestDiagnosticsQueryColumns(t *testing.T) {
+	for _, width := range []int{800, 1179, 1180, 1440} {
+		a := newAcceptanceApp(t)
+		a.queryResults = []RouteDecision{{Target: "example.com", Adapter: "Ethernet", MatchedRule: "example.com", Reason: "最长前缀匹配"}}
+		tester := ui.NewTester(a.networkDiagnostics, width, 1800)
+		left, ok := tester.Find("一键网络诊断")
+		if !ok {
+			t.Fatal("missing diagnostics")
+		}
+		right, ok := tester.Find("查询实际线路")
+		if !ok {
+			t.Fatal("missing query")
+		}
+		if width >= 1180 && (right.X <= left.X || right.Y != left.Y) {
+			t.Fatalf("width %d: query must be in right column: %v / %v", width, left, right)
+		}
+		if width < 1180 && (right.X != left.X || right.Y <= left.Y) {
+			t.Fatalf("width %d: query must stack below tools: %v / %v", width, left, right)
+		}
+		rule, _ := tester.Find("规则 / 目标")
+		exit, _ := tester.Find("当前出口 / 命中说明")
+		if width >= 1180 && (exit.X <= rule.X || exit.Y != rule.Y) {
+			t.Fatalf("width %d: route result columns: %v / %v", width, rule, exit)
+		}
+		if width < 1180 && (exit.X != rule.X || exit.Y <= rule.Y) {
+			t.Fatalf("width %d: route result stack: %v / %v", width, rule, exit)
+		}
+	}
+}
+
+func TestCompactChromeAndSettingsCardBounds(t *testing.T) {
+	for _, width := range []int{800, 1179, 1180, 1440} {
+		a := newAcceptanceApp(t)
+		a.status = strings.Repeat("较长的网络状态提示", 30)
+		for _, page := range []int{pageOverview, pageDualNetwork, pageNetworkDiagnostics, pageSettings} {
+			a.page = page
+			tester := ui.NewTester(a.view, width, 820)
+			for _, label := range []string{"关闭状态提示", "刷新 · F5", "更新 " + a.lastRefresh} {
+				box, ok := tester.Find(label)
+				if !ok || box.X < 0 || box.X+box.W > float32(width) || box.Y+box.H > 820 {
+					t.Fatalf("width %d page %d: %s outside chrome: %v", width, page, label, box)
+				}
+			}
+		}
+		tester := ui.NewTester(a.settings, width, 2400)
+		guard, ok := tester.Find("目标断线保护（实验性）")
+		if !ok {
+			t.Fatal("missing guard")
+		}
+		backup, _ := tester.Find("配置备份与恢复")
+		if backup.Y <= guard.Y+guard.H {
+			t.Fatalf("width %d: network and backup cards overlap", width)
+		}
+		startup, _ := tester.Find("启动与网卡名称")
+		controller, _ := tester.Find("FlClash 控制接口")
+		if width >= 1180 && startup.Y != controller.Y {
+			t.Fatalf("width %d: settings column tops differ", width)
+		}
+	}
+}
+
+func TestTargetGuardCheckboxPersistsDraft(t *testing.T) {
+	a := newAcceptanceApp(t)
+	a.applyAppSettings(testSettingsBaseline())
+	tester := ui.NewTester(a.settingsNetworkCard, 520, 700)
+	for _, enabled := range []bool{true, false} {
+		if err := tester.Click("目标断线保护（实验性）"); err != nil {
+			t.Fatal(err)
+		}
+		if a.targetGuard != enabled || !a.settingsDirty() {
+			t.Fatal("checkbox did not change settings draft")
+		}
+		// Exercise the same draft and store used by saveAppSettings, without
+		// starting the native window or applying a real network scheme.
+		if err := a.appSettingsStore.Save(a.settingsDraft()); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := a.appSettingsStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.TargetGuardEnabled != enabled {
+			t.Fatalf("persisted guard = %v", saved.TargetGuardEnabled)
+		}
+		a.applyAppSettings(saved)
+		tester.Frame()
+	}
+}
+
 func TestSubscriptionSourceShowsURLEditing(t *testing.T) {
 	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 	a.snapshot = fixture()
@@ -121,13 +296,13 @@ func TestSubscriptionSourceShowsURLEditing(t *testing.T) {
 	if !strings.Contains(texts, "https://sub.example/config") {
 		t.Fatal("subscription URL is not shown")
 	}
-	if err := tester.Click("编辑"); err != nil {
+	if err := tester.Click("编辑订阅"); err != nil {
 		t.Fatal(err)
 	}
 	if a.subscriptionEditing != 0 || a.subscriptionFormURL != "https://sub.example/config" {
 		t.Fatalf("edit action did not load the source: %d %q", a.subscriptionEditing, a.subscriptionFormURL)
 	}
-	if !strings.Contains(strings.Join(tester.Texts(), "\n"), "保存修改") {
+	if _, ok := tester.Find("保存修改"); !ok {
 		t.Fatal("save-edit button missing")
 	}
 }

@@ -42,8 +42,12 @@ type DesktopScheme struct {
 	ProfileExclusions string
 	FailoverToWired   bool
 	StartOnLogin      bool
-	LastProfileSync   string
-	UpdatedAt         string
+	// DefaultEgress is the user-ordered default egress priority. Adapter IDs
+	// are authoritative; Name only keeps an offline adapter recognizable.
+	// An empty list keeps the legacy wired/Wi-Fi priority plan in charge.
+	DefaultEgress   []EgressPreference
+	LastProfileSync string
+	UpdatedAt       string
 }
 
 type SchemeStore struct {
@@ -94,6 +98,7 @@ func (s SchemeStore) Load() (*DesktopScheme, error) {
 	if scheme.Mode == "split" && scheme.WifiID == "" {
 		return nil, errors.New("智能分流方案缺少 Wi-Fi 网卡")
 	}
+	scheme.DefaultEgress = normalizeEgressPreferences(scheme.DefaultEgress)
 	return &scheme, nil
 }
 
@@ -109,6 +114,7 @@ func (s SchemeStore) Save(scheme DesktopScheme) error {
 		scheme.Mode = "split"
 	}
 	scheme.Subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
+	scheme.DefaultEgress = normalizeEgressPreferences(scheme.DefaultEgress)
 	if len(scheme.Subscriptions) == 0 {
 		scheme.Subscriptions = legacySubscriptionSources(scheme)
 	}

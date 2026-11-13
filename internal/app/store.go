@@ -75,7 +75,8 @@ func (s Store) List() ([]Backup, error) {
 		}
 		if file.Name() == schemeFileName || file.Name() == routeRulesFileName || file.Name() == proxyRoutesFileName ||
 			file.Name() == routingPolicyFileName || file.Name() == appSettingsFileName || file.Name() == flClashAppliedRuntimeFileName ||
-			file.Name() == forwardingGuardFileName || file.Name() == ipv6EgressGuardFileName || file.Name() == applyJournalFileName {
+			file.Name() == forwardingGuardFileName || file.Name() == ipv6EgressGuardFileName || file.Name() == applyJournalFileName ||
+			file.Name() == defaultEgressDraftName || file.Name() == boardViewFileName {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(s.Root, file.Name()))

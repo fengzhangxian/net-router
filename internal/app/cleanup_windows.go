@@ -18,12 +18,21 @@ type CleanupReport struct {
 	RoutesRemoved      int
 	StartupRemoved     bool
 	MetricRestored     bool
+	TargetGuardsRemoved bool
 	Errors             []string
 }
 
 func CleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot) (CleanupReport, error) {
 	report := CleanupReport{}
 	var errs []error
+	// Target guards are persistent firewall filters; removing the application
+	// must release them or the protected targets stay unreachable.
+	if err := CleanupTargetGuards(); err != nil {
+		report.Errors = append(report.Errors, "移除目标断线保护失败："+err.Error())
+		errs = append(errs, err)
+	} else {
+		report.TargetGuardsRemoved = true
+	}
 	if err := reconcileIPv6EgressGuard(dataRoot, false, nil, windowsIPv6EgressOps()); err != nil {
 		report.Errors = append(report.Errors, err.Error())
 		errs = append(errs, err)

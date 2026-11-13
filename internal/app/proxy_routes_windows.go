@@ -31,34 +31,13 @@ type proxyRouteState struct {
 }
 
 func desiredRoutes(snapshot network.Snapshot, interfaceName, scope string, endpoints []string, exactOnly bool) ([]ManagedNetworkRoute, error) {
-	var adapter *network.Adapter
-	for i := range snapshot.Adapters {
-		if snapshot.Adapters[i].Name == interfaceName && snapshot.Adapters[i].Up {
-			adapter = &snapshot.Adapters[i]
-			break
-		}
-	}
-	if adapter == nil {
-		return nil, fmt.Errorf("%s 网卡未连接", interfaceName)
-	}
-	gateway := ""
-	bestCost := ^uint32(0)
-	for _, route := range snapshot.Routes {
-		if route.InterfaceID != adapter.ID || route.Prefix != "0.0.0.0/0" {
-			continue
-		}
-		address, err := netip.ParseAddr(route.NextHop)
-		if err != nil || !address.Is4() || address.IsUnspecified() {
-			continue
-		}
-		cost := route.Metric + adapter.Metric
-		if cost < bestCost {
-			gateway = address.String()
-			bestCost = cost
-		}
-	}
-	if gateway == "" {
-		return nil, fmt.Errorf("%s 没有 IPv4 默认网关", interfaceName)
+	return desiredRoutesForAdapter(snapshot, "", interfaceName, scope, endpoints, exactOnly)
+}
+
+func desiredRoutesForAdapter(snapshot network.Snapshot, interfaceID, interfaceName, scope string, endpoints []string, exactOnly bool) ([]ManagedNetworkRoute, error) {
+	adapter, err := stableRouteAdapter(snapshot, interfaceID, interfaceName)
+	if err != nil {
+		return nil, err
 	}
 	seen := make(map[string]bool)
 	routes := make([]ManagedNetworkRoute, 0, len(endpoints))
@@ -73,6 +52,10 @@ func desiredRoutes(snapshot network.Snapshot, interfaceName, scope string, endpo
 			continue
 		}
 		seen[key] = true
+		gateway, err := routeGatewayForPrefix(snapshot, adapter, prefix)
+		if err != nil {
+			return nil, err
+		}
 		routes = append(routes, ManagedNetworkRoute{
 			Scope: scope, Prefix: key, NextHop: gateway, InterfaceID: adapter.ID, InterfaceName: adapter.Name, InterfaceIndex: adapter.Index,
 		})
@@ -100,7 +83,7 @@ func desiredRuleRoutes(snapshot network.Snapshot, rules []ResolvedRouteRule) ([]
 	warnings := []string{}
 	for _, resolved := range rules {
 		scope := "rule:" + resolved.Rule.ID
-		next, err := desiredRoutes(snapshot, resolved.Rule.TargetName, scope, resolved.Prefixes, false)
+		next, err := desiredRoutesForAdapter(snapshot, resolved.Rule.TargetID, resolved.Rule.TargetName, scope, resolved.Prefixes, false)
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s：%s", resolved.Rule.Match, err))
 			continue
@@ -210,7 +193,7 @@ func wifiRouteRules(snapshot network.Snapshot, wired string, rules []ResolvedRou
 				targetID = adapter.ID
 			}
 		}
-		if strings.EqualFold(strings.TrimSpace(resolved.Rule.TargetName), strings.TrimSpace(wired)) && wired != "" {
+		if resolved.Rule.TargetID == "" && strings.EqualFold(strings.TrimSpace(resolved.Rule.TargetName), strings.TrimSpace(wired)) && wired != "" {
 			continue
 		}
 		if wiredErr == nil && targetID == wiredAdapter.ID {
@@ -233,32 +216,46 @@ func reconcileManagedRoutesWithOperator(
 	if !snapshot.Elevated {
 		return nil, ErrElevationRequired
 	}
-	desired, warnings, err := desiredManagedRoutes(snapshot, mode, wifi, wired, proxyEndpoints, resolvedRules)
+	statePath := filepath.Join(dataRoot, proxyRoutesFileName)
+	previous := loadProxyRouteState(statePath)
+	planning := snapshotWithoutManagedRoutes(snapshot, previous.Routes)
+	desired, warnings, err := desiredManagedRoutes(planning, mode, wifi, wired, proxyEndpoints, resolvedRules)
 	if err != nil {
 		return nil, err
 	}
-	statePath := filepath.Join(dataRoot, proxyRoutesFileName)
-	previous := loadProxyRouteState(statePath)
+	return reconcileDesiredRoutesWithOperator(statePath, snapshot, desired, previous, warnings, preserveProxyRoutes && len(proxyEndpoints) == 0, operator)
+}
+
+func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snapshot, desired []ManagedNetworkRoute, previous proxyRouteState, warnings []string, preserveProxyRoutes bool, operator managedRouteOperator) ([]string, error) {
+	for _, conflict := range DetectManagedRouteConflicts(snapshot, desired, previous.Routes) {
+		warnings = append(warnings, conflict.String())
+	}
 	desiredByKey := make(map[string]ManagedNetworkRoute, len(desired))
 	for _, route := range desired {
-		desiredByKey[route.Scope+"|"+route.Prefix] = route
+		desiredByKey[managedPhysicalKey(route)] = route
 	}
 	previousByKey := make(map[string]ManagedNetworkRoute, len(previous.Routes))
 	for _, route := range previous.Routes {
 		if route.Scope == "" {
 			route.Scope = "proxy"
 		}
-		previousByKey[route.Scope+"|"+route.Prefix] = route
+		previousByKey[managedPhysicalKey(route)] = route
 	}
-	if preserveProxyRoutes && len(proxyEndpoints) == 0 {
+	if preserveProxyRoutes {
 		for _, route := range previous.Routes {
 			if route.Scope == "proxy" || route.Scope == "" {
 				if route.Scope == "" {
 					route.Scope = "proxy"
 				}
 				desired = append(desired, route)
-				desiredByKey[route.Scope+"|"+route.Prefix] = route
+				desiredByKey[managedPhysicalKey(route)] = route
 			}
+		}
+	}
+	liveOwned := make(map[string]ManagedNetworkRoute)
+	for _, route := range previous.Routes {
+		if routeInSnapshot(snapshot, route) {
+			liveOwned[managedPhysicalKey(route)] = route
 		}
 	}
 	var undo []func() error
@@ -275,48 +272,77 @@ func reconcileManagedRoutesWithOperator(
 		if len(rollbackErrors) == 0 {
 			return fmt.Errorf("%w；已回滚本次路由变更", cause)
 		}
+		// Keep ownership of any additions whose rollback failed, so the next
+		// reconciliation can remove them instead of mistaking them for external routes.
+		remaining := make([]ManagedNetworkRoute, 0, len(liveOwned))
+		for _, route := range liveOwned {
+			remaining = append(remaining, route)
+		}
+		sort.Slice(remaining, func(i, j int) bool { return managedPhysicalKey(remaining[i]) < managedPhysicalKey(remaining[j]) })
+		if err := saveProxyRouteState(statePath, remaining); err != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("保存回滚后所有权失败：%w", err))
+		}
 		return errors.Join(cause, fmt.Errorf("路由回滚失败：%w", errors.Join(rollbackErrors...)))
 	}
 
+	deletedKeys := make(map[string]bool)
 	for _, route := range previous.Routes {
-		scope := route.Scope
-		if scope == "" {
-			scope = "proxy"
-		}
-		key := scope + "|" + route.Prefix
-		if current, ok := desiredByKey[key]; ok && sameManagedRoute(current, route) {
+		key := managedPhysicalKey(route)
+		if _, ok := desiredByKey[key]; ok || deletedKeys[key] {
 			continue
 		}
+		deletedKeys[key] = true
 		existed := routeInSnapshot(snapshot, route)
+		if !existed {
+			continue
+		}
 		if err := operator.Delete(snapshot, route); err != nil {
 			return warnings, rollback(fmt.Errorf("删除旧路由 %s 失败：%w", route.Prefix, err))
 		}
+		delete(liveOwned, key)
 		if existed {
 			deleted := route
 			undo = append(undo, func() error {
-				return operator.Add(snapshot, deleted)
+				if err := operator.Add(snapshot, deleted); err != nil {
+					return err
+				}
+				liveOwned[managedPhysicalKey(deleted)] = deleted
+				return nil
 			})
 		}
 	}
 	managed := make([]ManagedNetworkRoute, 0, len(desired))
+	addedKeys := make(map[string]bool)
 	for _, route := range desired {
-		if previous, ok := previousByKey[route.Scope+"|"+route.Prefix]; ok && sameManagedRoute(previous, route) && routeInSnapshot(snapshot, route) {
+		key := managedPhysicalKey(route)
+		_, owned := previousByKey[key]
+		if addedKeys[key] || (owned && routeInSnapshot(snapshot, route)) {
 			managed = append(managed, route)
 			continue
 		}
 		if routeInSnapshot(snapshot, route) {
-			managed = append(managed, route)
+			// An external route satisfies the rule but never becomes ours to delete.
 			continue
 		}
 		if err := operator.Add(snapshot, route); err != nil {
 			return warnings, rollback(fmt.Errorf("添加路由 %s 失败：%w", route.Prefix, err))
 		}
+		addedKeys[key] = true
+		liveOwned[key] = route
 		added := route
 		undo = append(undo, func() error {
+			var err error
 			if forceDeleter, ok := operator.(managedRouteForceDeleter); ok {
-				return forceDeleter.ForceDelete(snapshot, added)
+				err = forceDeleter.ForceDelete(snapshot, added)
+			} else {
+				current := snapshot
+				current.Routes = append(append([]network.Route{}, snapshot.Routes...), network.Route{InterfaceID: added.InterfaceID, Prefix: added.Prefix, NextHop: added.NextHop})
+				err = operator.Delete(current, added)
 			}
-			return operator.Delete(snapshot, added)
+			if err == nil {
+				delete(liveOwned, managedPhysicalKey(added))
+			}
+			return err
 		})
 		managed = append(managed, route)
 	}
@@ -327,24 +353,36 @@ func reconcileManagedRoutesWithOperator(
 }
 
 func EnsureManagedRoutes(dataRoot string, snapshot network.Snapshot) (int, error) {
+	return ensureManagedRoutesWithOperator(dataRoot, snapshot, windowsManagedRouteOperator{})
+}
+
+func ensureManagedRoutesWithOperator(dataRoot string, snapshot network.Snapshot, operator managedRouteOperator) (int, error) {
 	if !snapshot.Elevated {
 		return 0, ErrElevationRequired
 	}
 	statePath := filepath.Join(dataRoot, proxyRoutesFileName)
 	state := loadProxyRouteState(statePath)
-	repaired := 0
-	var repairErrors []error
+	planning := snapshotWithoutManagedRoutes(snapshot, state.Routes)
+	desired := make([]ManagedNetworkRoute, 0, len(state.Routes))
+	changes := make(map[string]bool)
 	for _, route := range state.Routes {
-		if routeInSnapshot(snapshot, route) {
-			continue
+		next, err := desiredRoutesForAdapter(planning, route.InterfaceID, route.InterfaceName, route.Scope, []string{route.Prefix}, false)
+		if err != nil {
+			return 0, fmt.Errorf("刷新托管路由 %s 失败：%w", route.Prefix, err)
 		}
-		if err := addManagedRoute(snapshot, route); err != nil {
-			repairErrors = append(repairErrors, err)
-			continue
+		if len(next) != 1 {
+			return 0, fmt.Errorf("无效托管路由 %s", route.Prefix)
 		}
-		repaired++
+		desired = append(desired, next[0])
+		if !routeInSnapshot(snapshot, next[0]) {
+			changes[managedPhysicalKey(next[0])] = true
+		}
 	}
-	return repaired, errors.Join(repairErrors...)
+	_, err := reconcileDesiredRoutesWithOperator(statePath, snapshot, desired, state, nil, false, operator)
+	if err != nil {
+		return 0, err
+	}
+	return len(changes), nil
 }
 
 // peekProxyRouteState reads the managed route list without quarantining it.

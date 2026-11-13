@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,7 +34,16 @@ type RouteRule struct {
 	CreatedAt   string
 	UpdatedAt   string
 	LastAddress []string
+	OfflinePolicy string
+	FallbackID string
+	FallbackName string
 }
+
+const (
+	OfflineBlock = "block"
+	OfflineDefault = "default"
+	OfflineBackup = "backup"
+)
 
 type RouteRulesState struct {
 	Version int
@@ -197,6 +207,18 @@ func normalizeRouteRule(rule RouteRule) (RouteRule, error) {
 	if strings.TrimSpace(rule.TargetName) == "" {
 		return RouteRule{}, errors.New("请选择目标网卡")
 	}
+	if rule.OfflinePolicy == "" {
+		rule.OfflinePolicy = OfflineBlock
+	}
+	switch rule.OfflinePolicy {
+	case OfflineBlock, OfflineDefault:
+	case OfflineBackup:
+		if rule.FallbackID == "" || rule.FallbackName == "" || rule.FallbackID == rule.TargetID {
+			return RouteRule{}, errors.New("请选择与目标不同的备用网卡")
+		}
+	default:
+		return RouteRule{}, errors.New("未知的目标断线策略")
+	}
 	if rule.Kind == "domain" && rule.DNS != "" {
 		address, err := netip.ParseAddr(strings.TrimSpace(rule.DNS))
 		if err != nil || !address.Is4() || address.IsUnspecified() {
@@ -341,6 +363,38 @@ type ResolvedRouteRule struct {
 type DomainLookup func(context.Context, string, string) ([]netip.Addr, error)
 
 func ResolveRouteRules(snapshot network.Snapshot, rules []RouteRule, lookup DomainLookup) ([]ResolvedRouteRule, []string) {
+	// Bound concurrent DNS work and share answers for identical domain/server pairs.
+	// Results are consumed in rule order so previews and warnings stay deterministic.
+	type answer struct {
+		addresses []netip.Addr
+		err error
+	}
+	answers := make(map[string]*answer)
+	var pending sync.WaitGroup
+	slots := make(chan struct{}, 8)
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Kind == "ip" {
+			continue
+		}
+		target, err := effectiveRuleAdapter(snapshot, rule)
+		if err != nil || !target.Up {
+			continue
+		}
+		key := rule.Match + "\x00" + rule.DNS
+		if _, exists := answers[key]; exists {
+			continue
+		}
+		result := &answer{}
+		answers[key] = result
+		slots <- struct{}{}
+		pending.Add(1)
+		go func(rule RouteRule) {
+			defer pending.Done()
+			defer func() { <-slots }()
+			result.addresses, result.err = lookupDomain(lookup, rule.Match, rule.DNS)
+		}(rule)
+	}
+	pending.Wait()
 	resolved := make([]ResolvedRouteRule, 0, len(rules))
 	warnings := []string{}
 	for index := range rules {
@@ -348,19 +402,24 @@ func ResolveRouteRules(snapshot network.Snapshot, rules []RouteRule, lookup Doma
 		if !rule.Enabled {
 			continue
 		}
-		target, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
+		target, err := effectiveRuleAdapter(snapshot, rule)
 		if err != nil || !target.Up {
 			warnings = append(warnings, fmt.Sprintf("%s：目标网卡 %s 未连接", rule.Match, rule.TargetName))
 			continue
 		}
+		if target.ID != rule.TargetID && rule.OfflinePolicy == OfflineBackup {
+			warnings = append(warnings, fmt.Sprintf("%s：主连接离线，正在使用备用网卡 %s", rule.Match, target.Name))
+		}
+		rule.TargetID, rule.TargetName = target.ID, target.Name
 		prefixes := []string{}
 		if rule.Kind == "ip" {
 			prefixes = append(prefixes, rule.Match)
 		} else {
-			addresses, err := lookupDomain(lookup, rule.Match, rule.DNS)
+			answer := answers[rule.Match+"\x00"+rule.DNS]
+			addresses, err := answer.addresses, answer.err
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("%s：解析失败", rule.Match))
-				continue
+				warnings = append(warnings, fmt.Sprintf("%s：解析失败，保留上次已知地址", rule.Match))
+				prefixes = append(prefixes, rule.LastAddress...)
 			}
 			for _, address := range addresses {
 				if address.Unmap().Is4() && !address.IsUnspecified() && !address.IsLoopback() {
@@ -398,6 +457,32 @@ func lookupDomain(lookup DomainLookup, domain, dns string) ([]netip.Addr, error)
 	return resolver.LookupNetIP(ctx, "ip4", domain)
 }
 
+func effectiveOfflinePolicy(rule RouteRule) string {
+	if rule.OfflinePolicy == "" { return OfflineBlock }
+	return rule.OfflinePolicy
+}
+
+func effectiveRuleAdapter(snapshot network.Snapshot, rule RouteRule) (network.Adapter, error) {
+	adapter, err := routeRuleAdapter(snapshot, rule.TargetID, rule.TargetName)
+	if err == nil && adapter.Up {
+		return adapter, nil
+	}
+	if rule.OfflinePolicy == OfflineBackup {
+		return routeRuleAdapter(snapshot, rule.FallbackID, rule.FallbackName)
+	}
+	return adapter, err
+}
+
+// routeRuleAdapter never transfers an explicit binding to a reused display name.
+func routeRuleAdapter(snapshot network.Snapshot, id, name string) (network.Adapter, error) {
+	for _, adapter := range snapshot.Adapters {
+		if (id != "" && adapter.ID == id) || (id == "" && adapter.Name == name) {
+			return adapter, nil
+		}
+	}
+	return network.Adapter{}, errors.New("目标网卡身份已变化，请重新关联目标连接")
+}
+
 func adapterByIDOrName(snapshot network.Snapshot, id, name string) (network.Adapter, error) {
 	for _, adapter := range snapshot.Adapters {
 		if (id != "" && adapter.ID == id) || (id == "" && adapter.Name == name) {
@@ -407,6 +492,11 @@ func adapterByIDOrName(snapshot network.Snapshot, id, name string) (network.Adap
 	if name != "" {
 		for _, adapter := range snapshot.Adapters {
 			if adapter.Name == name {
+				// Virtual adapter names can be reused by a different VPN profile.
+				// A missing saved identity requires explicit reassociation.
+				if id != "" && (adapter.Kind == "Virtual" || network.IsVPN(adapter.Name)) {
+					return network.Adapter{}, errors.New("VPN 网卡身份已变化，请重新关联目标连接")
+				}
 				return adapter, nil
 			}
 		}

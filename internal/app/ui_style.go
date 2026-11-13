@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -218,7 +219,86 @@ var (
 	iconMonitor  = lineIcon(`<rect x="3" y="4" width="14" height="10" rx="2"/><path d="M7 17h6M10 14v3"/><path d="M6.5 9.5l1.6 1.6 2-3 2 2.4 1.6-1.6"/>`)
 	iconServer   = lineIcon(`<rect x="3" y="3" width="14" height="5.4" rx="1.6"/><rect x="3" y="11.6" width="14" height="5.4" rx="1.6"/><path d="M6.2 5.7h.01M6.2 14.3h.01"/>`)
 	iconGear     = lineIcon(`<circle cx="10" cy="10" r="2.6"/><path d="M10 3v2M10 15v2M3 10h2M15 10h2M5.2 5.2l1.4 1.4M13.4 13.4l1.4 1.4M14.8 5.2l-1.4 1.4M6.6 13.4l-1.4 1.4"/>`)
+
+	iconPower    = lineIcon(`<path d="M10 3v7"/><path d="M6 5.4a6.5 6.5 0 1 0 8 0"/>`)
+	iconPlug     = lineIcon(`<path d="M7 3v4M13 3v4"/><path d="M5 7h10v2a5 5 0 0 1-5 5 5 5 0 0 1-5-5z"/><path d="M10 14v3"/>`)
+	iconCloud    = lineIcon(`<path d="M6.5 16h7a3.5 3.5 0 0 0 .4-7 5 5 0 0 0-9.6 1.2A3 3 0 0 0 6.5 16z"/><path d="M10 8v5M8 11l2 2 2-2"/>`)
+	iconUndo     = lineIcon(`<path d="M7 5 4 8l3 3"/><path d="M4 8h7a5 5 0 0 1 0 10H8"/>`)
+	iconArchive  = lineIcon(`<rect x="3" y="3.5" width="14" height="4" rx="1.2"/><path d="M4.5 7.5V16a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V7.5"/><path d="M8 11h4"/>`)
+	iconInfo     = lineIcon(`<circle cx="10" cy="10" r="7"/><path d="M10 9v5M10 6.4h.01"/>`)
+	iconSliders  = lineIcon(`<path d="M4 5h12M4 10h12M4 15h12"/><circle cx="7" cy="5" r="1.6"/><circle cx="13" cy="10" r="1.6"/><circle cx="8" cy="15" r="1.6"/>`)
+	iconTable    = lineIcon(`<rect x="3" y="3.5" width="14" height="13" rx="1.8"/><path d="M3 8h14M3 12.2h14M8 3.5v13"/>`)
+	iconRoute    = lineIcon(`<circle cx="4.5" cy="5" r="1.8"/><circle cx="15.5" cy="15" r="1.8"/><path d="M6.3 5H9a2 2 0 0 1 2 2v6a2 2 0 0 0 2 2h.7"/>`)
+	iconRestore  = lineIcon(`<path d="M4 10a6 6 0 1 0 2-4.5"/><path d="M4 4v4h4"/><path d="M10 7v3.5l2.5 1.5"/>`)
+	iconSave     = lineIcon(`<path d="M4 3.5h9l3 3V16a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 4 16z"/><path d="M7 3.5v5h6v-5M7 16.5v-5h6v5"/>`)
+	iconClose    = lineIcon(`<path d="M5 5l10 10M15 5 5 15"/>`)
+	iconRefresh  = lineIcon(`<path d="M16 10a6 6 0 0 1-10.4 4.1"/><path d="M4 10a6 6 0 0 1 10.4-4.1"/><path d="M14.5 3v3h-3M5.5 17v-3h3"/>`)
+	iconEdit     = lineIcon(`<path d="M4 16l3.5-.7L16 6.8a1.8 1.8 0 0 0-2.5-2.5L5 12.5z"/><path d="M11.5 5.5l3 3"/>`)
+	iconUp       = lineIcon(`<path d="M5 12l5-5 5 5"/>`)
+	iconDown     = lineIcon(`<path d="M5 8l5 5 5-5"/>`)
+	iconPlus     = lineIcon(`<path d="M10 4v12M4 10h12"/>`)
+	iconDownload = lineIcon(`<path d="M10 3v9M6.5 9 10 12.5 13.5 9"/><path d="M4 14v2.5h12V14"/>`)
+	iconUpload   = lineIcon(`<path d="M10 13V4M6.5 7.5 10 4l3.5 3.5"/><path d="M4 14v2.5h12V14"/>`)
+	iconPlay     = lineIcon(`<path d="M6.5 4.5 15 10l-8.5 5.5z"/>`)
+	iconCollapse = lineIcon(`<rect x="3.5" y="4.5" width="13" height="11" rx="1.8"/><path d="M6.5 10h7"/>`)
+	iconWrench   = lineIcon(`<path d="M12.5 3.5a4 4 0 0 0-4.7 5.2L3.5 13v3.5H7l4.3-4.3a4 4 0 0 0 5.2-4.7l-2.4 2.4-2.4-2.4z"/>`)
+	iconSearch   = lineIcon(`<circle cx="8.5" cy="8.5" r="4.5"/><path d="M12 12l4.5 4.5"/>`)
+	iconEye      = lineIcon(`<path d="M2.5 10s2.8-4.8 7.5-4.8S17.5 10 17.5 10s-2.8 4.8-7.5 4.8S2.5 10 2.5 10z"/><circle cx="10" cy="10" r="2.3"/>`)
+	iconEyeOff   = lineIcon(`<path d="M3 3l14 14"/><path d="M7.6 5.5A8.3 8.3 0 0 1 10 5.2c4.7 0 7.5 4.8 7.5 4.8a12.6 12.6 0 0 1-2.6 3"/><path d="M5.4 6.7A12.9 12.9 0 0 0 2.5 10s2.8 4.8 7.5 4.8c1.2 0 2.2-.3 3.2-.7"/><path d="M8.5 8.5a2.2 2.2 0 0 0 3 3"/>`)
+	iconBolt     = lineIcon(`<path d="M11 3 4.5 11H9l-1 6 6.5-8H10z"/>`)
+	iconHistory  = lineIcon(`<circle cx="10" cy="10" r="7"/><path d="M10 6v4.5l3 1.8"/>`)
+	iconDrag     = lineIcon(`<circle cx="7" cy="6" r="1"/><circle cx="13" cy="6" r="1"/><circle cx="7" cy="10" r="1"/><circle cx="13" cy="10" r="1"/><circle cx="7" cy="14" r="1"/><circle cx="13" cy="14" r="1"/>`)
+	iconSort     = lineIcon(`<path d="M7 4v12M4.5 13.5 7 16l2.5-2.5M13 16V4M10.5 6.5 13 4l2.5 2.5"/>`)
+	iconWarning  = lineIcon(`<path d="M10 3.5 17.5 16h-15z"/><path d="M10 8v4M10 14.5h.01"/>`)
+	iconCheck    = lineIcon(`<path d="M4 10.5 8 14l8-8"/>`)
 )
+
+// topologyLegend uses the same program/rule/egress/target order as the
+// four-line compact topology. Below 1180 DIP the count gets its own row;
+// below 900 DIP the legend uses two deliberate rows instead of text wrapping.
+func topologyLegend(c *ui.Context, count, page, pages int) {
+	width, _ := c.Size()
+	items := []struct {
+		icon        *ui.SVG
+		label, hint string
+	}{
+		{iconApp, "程序", "发起连接的程序与协议"},
+		{iconShield, "规则", "命中的分流规则"},
+		{iconRoute, "出口", "实际线路与代理链"},
+		{iconGlobe, "目标", "请求的域名或 IP"},
+	}
+	renderItems := func(start, end int) {
+		for _, item := range items[start:end] {
+			ui.Row(c).Shrink(0).Gap(4).AlignItems(ui.Center).Label("拓扑图例：" + item.label).Tooltip(item.hint).Children(func() {
+				ui.Icon(c, item.icon).Size(14, 14).TextColor(teal)
+				ui.Text(c, item.label).FontSize(11).TextColor(muted).SingleLine().Shrink(0)
+			})
+		}
+	}
+	counter := func() {
+		ui.Text(c, fmt.Sprintf("%d 条 · %d/%d 页", count, page, pages)).FontSize(11).TextColor(blue).
+			SingleLine().Shrink(0).Label("拓扑条目统计").Tooltip("活动连接 · 动态刷新")
+	}
+	ui.Column(c).FillWidth().Shrink(0).Gap(6).Children(func() {
+		ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
+			if width < 900 {
+				renderItems(0, 2)
+			} else {
+				renderItems(0, 4)
+			}
+			if width >= 1180 {
+				ui.Box(c).Grow(1)
+				counter()
+			}
+		})
+		if width < 900 {
+			ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() { renderItems(2, 4) })
+		}
+		if width < 1180 {
+			counter()
+		}
+	})
+}
 
 var navIcons = []*ui.SVG{
 	iconOverview, iconLines, iconApp, iconGlobe, iconShield,
@@ -289,7 +369,7 @@ func (a *App) setHighContrastBackground(enabled bool) {
 // appearanceCard 提供皮肤切换与毛玻璃透明度调节。
 func (a *App) appearanceCard(c *ui.Context) {
 	vibrant := c.Vibrancy()
-	card(c, "外观", "选择皮肤，并拖动滑块调整内容区覆盖层的透明度：0% 完全透出桌面，100% 为纯色背景。", func() {
+	cardIcon(c, iconSliders, "外观", "选择皮肤，并拖动滑块调整内容区覆盖层的透明度：0% 完全透出桌面，100% 为纯色背景。", func() {
 		contrast := a.highContrastBackground()
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
@@ -307,11 +387,29 @@ func (a *App) appearanceCard(c *ui.Context) {
 			ui.Button(c, "恢复默认").OnClick(func() {
 				a.uiOpacity = defaultOverlayOpacity
 				a.uiTheme = defaultSkinID
+				a.tableDensity = defaultTableDensity
 				setHighContrastRendering(false)
 				a.appSettings.HighContrastBackground = false
 				a.applyWindowSkin()
 				a.persistAppearance()
 			})
+		})
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "表格密度").FontSize(11).TextColor(muted)
+			for _, option := range []struct{ id, label string }{
+				{tableDensityCompact, "紧凑"},
+				{tableDensityComfortable, "舒适"},
+			} {
+				option := option
+				active := a.effectiveTableDensity() == option.id
+				button := ui.Button(c, option.label).Height(28).Radius(8)
+				if active {
+					button.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
+				} else {
+					button.OnClick(func() { a.setTableDensity(option.id) })
+				}
+			}
+			ui.Text(c, "同时应用于规则、路由和诊断列表。").FontSize(11).TextColor(muted)
 		})
 		note := "当前系统已启用毛玻璃材质，透明度同时决定玻璃的透出程度。"
 		if !vibrant {
@@ -334,7 +432,7 @@ func (a *App) skinChips(c *ui.Context) {
 			item := item
 			active := a.uiTheme == item.ID
 			chip := ui.Row(c).Shrink(0).Gap(8).Padding(6, 12).Radius(10).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 			hovered := chip.Hovered()
 			bg := ui.Transparent
 			switch {
@@ -369,6 +467,14 @@ var navKeys = []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.
 
 // pageTitles 是左侧导航与页面标题的唯一来源。
 var pageTitles = []string{"概览", "双线路", "程序分流", "域名分流", "访问规则", "路由分析", "网络诊断", "DNS 设置", "设置"}
+
+// navCaptions 给侧栏分组加小标题，只在组的首项前显示。
+var navCaptions = map[int]string{
+	0: "总览",
+	1: "分流",
+	5: "诊断",
+	8: "应用",
+}
 
 // pageSubtitle 给每个页面一句操作提示，替换原来固定的通用描述。
 func pageSubtitle(page int) string {
@@ -420,13 +526,24 @@ func (a *App) bindShortcuts(c *ui.Context) {
 	if c.Shortcut(0, ui.KeyF5) && !a.busy {
 		a.refresh()
 	}
+	if c.Shortcut(ui.Ctrl, ui.KeyS) && !a.busy && a.page == pageSettings {
+		a.saveAppSettings()
+	}
+	if c.Shortcut(0, ui.KeyEscape) {
+		switch {
+		case a.rulePreviewOpen:
+			a.rulePreviewOpen = false
+		case strings.TrimSpace(a.status) != "":
+			a.status = ""
+		}
+	}
 }
 
 // navItem 绘制一个导航项：图标 + 文字，选中时青绿渐变、左侧光条与外发光。
 func (a *App) navItem(c *ui.Context, index int, title string) {
 	active := a.page == index
 	item := ui.Row(c).FillWidth().Height(40).Shrink(0).Padding(0, 12).Gap(10).
-		Radius(10).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		Radius(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 	hovered := item.Hovered()
 
 	bg := ui.Transparent
@@ -496,7 +613,7 @@ func (a *App) modeCard(c *ui.Context) {
 	mode, color := a.modeStatus()
 	ui.Column(c).FillWidth().Shrink(0).Padding(12, 14).Gap(6).Radius(12).
 		Background(panel).Border(1, line).
-		Cursor(ui.CursorPointer).Tooltip("前往双线路设置").OnClick(func() { a.switchPage(pageDualNetwork) }).
+		Cursor(ui.CursorPointer).Focusable().Tooltip("前往双线路设置").OnClick(func() { a.switchPage(pageDualNetwork) }).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			p.FillRadialGradient(ui.Rect{X: r.X - 40, Y: r.Y - 60, W: 200, H: 200}, ui.RadialGradient{
 				Stops: []ui.GradientStop{{Color: color.Alpha(0.10), At: 0}, {Color: ui.Transparent, At: 1}},

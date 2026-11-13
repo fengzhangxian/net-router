@@ -133,10 +133,12 @@ func TestSmallWindowRulePagesExposeLabelsAndDraftControls(t *testing.T) {
 		a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 		a.snapshot = fixture()
 		a.page = page
+		a.adapterBoard.List = true // This test checks the fixed list editor; the board has its own coverage.
 		tester := ui.NewTester(a.view, 800, 560)
-		text := strings.Join(tester.Texts(), "\n")
-		if !strings.Contains(text, "添加或编辑规则") || !strings.Contains(text, "预览变更") {
-			t.Fatalf("small window page %d lacks fixed-list controls", page)
+		for _, label := range []string{"添加或编辑规则", "预览变更"} {
+			if _, ok := tester.Find(label); !ok {
+				t.Fatalf("small window page %d lacks %s", page, label)
+			}
 		}
 		if err := tester.Click("添加或编辑规则"); err != nil {
 			t.Fatal(err)

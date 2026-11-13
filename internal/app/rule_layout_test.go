@@ -56,6 +56,7 @@ func TestRulePagesKeepEditorCompactAndControlsReachable(t *testing.T) {
 			a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 			a.snapshot = fixture()
 			a.page = page
+			a.adapterBoard.List = true // This test covers the legacy list editor layout.
 			tester := ui.NewTester(a.view, tc.width, tc.height)
 			batch := ruleBatchLabels(page)
 			if tc.height >= 700 {
@@ -76,6 +77,13 @@ func TestRulePagesKeepEditorCompactAndControlsReachable(t *testing.T) {
 					}
 				}
 			} else {
+				// Icon controls must be fully visible, including the draft toolbar.
+				for _, label := range append(batch, "撤销", "放弃草稿", "预览变更") {
+					box, ok := tester.Find(label)
+					if !ok || box.Y < 0 || box.Y+box.H > float32(tc.height) {
+						t.Fatalf("%dx%d page %d control %q is unreachable: %+v", tc.width, tc.height, page, label, box)
+					}
+				}
 				// 小窗口首次展开表单后列表让位；收起表单恢复批量操作。
 				if err := tester.Click("添加或编辑规则"); err != nil {
 					t.Fatal(err)

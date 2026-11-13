@@ -248,7 +248,14 @@ func (s *networkRecoveryState) appendLocked(now time.Time, phase, reason string)
 // look like a new network on the next poll.
 func networkFingerprint(scheme DesktopScheme, snapshot network.Snapshot, mode, fallbackReason string) string {
 	parts := []string{scheme.Mode, mode, fallbackReason}
-	for _, id := range []string{scheme.WiredID, scheme.WifiID} {
+	ids := []string{scheme.WiredID, scheme.WifiID}
+	for _, adapter := range snapshot.Adapters {
+		if adapter.ID != scheme.WiredID && adapter.ID != scheme.WifiID {
+			ids = append(ids, adapter.ID)
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
 		adapter, err := snapshot.Adapter(id)
 		if err != nil {
 			parts = append(parts, id+":missing")
@@ -263,7 +270,10 @@ func networkFingerprint(scheme DesktopScheme, snapshot network.Snapshot, mode, f
 		sort.Strings(gateways)
 		addresses := append([]string(nil), adapter.Addresses...)
 		sort.Strings(addresses)
-		parts = append(parts, fmt.Sprintf("%s:%t:%d:%s:%s:%s", id, adapter.Up, adapter.Index, strings.Join(gateways, ","), strings.Join(addresses, ","), strings.Join(adapter.DNS, ",")))
+		// The LUID identifies the live wire for WFP target guards. A reconnect can
+		// keep the same adapter GUID while the LUID changes, so it must take part
+		// in the fingerprint or guards would keep pointing at the old interface.
+		parts = append(parts, fmt.Sprintf("%s:%t:%d:%d:%s:%s:%s", id, adapter.Up, adapter.Index, adapter.LUID, strings.Join(gateways, ","), strings.Join(addresses, ","), strings.Join(adapter.DNS, ",")))
 	}
 	return strings.Join(parts, "|")
 }

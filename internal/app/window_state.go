@@ -57,6 +57,10 @@ func (a *App) saveWindowState(bounds mygo.Rectangle) {
 		return
 	}
 	a.appSettings = settings
+	if a.settingsBaselineSet {
+		a.settingsBaseline.WindowX, a.settingsBaseline.WindowY = bounds.X, bounds.Y
+		a.settingsBaseline.WindowWidth, a.settingsBaseline.WindowHeight = bounds.Width, bounds.Height
+	}
 }
 
 // windowStateTracker captures normal bounds and debounces disk writes.

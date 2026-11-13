@@ -473,8 +473,8 @@ func snapshotFingerprint(snapshot RuleEditSnapshot) string {
 	rules := append([]RouteRule(nil), snapshot.RouteRules...)
 	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
 	for _, rule := range rules {
-		fmt.Fprintf(&builder, "a|%s|%s|%s|%s|%s|%s|%t\n",
-			rule.ID, rule.Match, rule.Kind, rule.TargetID, rule.TargetName, rule.DNS, rule.Enabled)
+		fmt.Fprintf(&builder, "a|%s|%s|%s|%s|%s|%s|%t|%s|%s|%s\n",
+			rule.ID, rule.Match, rule.Kind, rule.TargetID, rule.TargetName, rule.DNS, rule.Enabled, effectiveOfflinePolicy(rule), rule.FallbackID, rule.FallbackName)
 	}
 	domains := append([]DomainRule(nil), snapshot.DomainRules...)
 	sort.Slice(domains, func(i, j int) bool { return domains[i].ID < domains[j].ID })
@@ -553,6 +553,9 @@ func routeRuleFieldChanges(old, next RouteRule) string {
 	}
 	if old.TargetID != next.TargetID || old.TargetName != next.TargetName {
 		parts = append(parts, "出口 "+old.TargetName+" → "+next.TargetName)
+	}
+	if effectiveOfflinePolicy(old) != effectiveOfflinePolicy(next) || old.FallbackID != next.FallbackID || old.FallbackName != next.FallbackName {
+		parts = append(parts, "断线处理已调整" + fallbackText(next.FallbackName, ""))
 	}
 	if old.DNS != next.DNS {
 		parts = append(parts, "解析 DNS "+fallbackText(old.DNS, "自动")+" → "+fallbackText(next.DNS, "自动"))
@@ -815,13 +818,22 @@ func detectRuleConflicts(working RuleEditSnapshot, snapshot network.Snapshot) []
 			if !rule.Enabled {
 				continue
 			}
-			adapter, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
+			adapter, err := routeRuleAdapter(snapshot, rule.TargetID, rule.TargetName)
 			if err != nil {
 				add("warning", RuleKindAccess, []string{rule.ID}, rule.Match, "目标网卡不可用："+fallbackText(rule.TargetName, rule.TargetID))
 				continue
 			}
 			if !adapter.Up {
-				add("info", RuleKindAccess, []string{rule.ID}, rule.Match, "目标网卡当前未连接："+adapter.Name)
+				switch effectiveOfflinePolicy(rule) {
+				case OfflineDefault:
+					add("info", RuleKindAccess, []string{rule.ID}, rule.Match, "目标网卡离线，将改走默认上网出口")
+				case OfflineBackup:
+					if _, backupErr := routeRuleAdapter(snapshot, rule.FallbackID, rule.FallbackName); backupErr != nil {
+						add("warning", RuleKindAccess, []string{rule.ID}, rule.Match, "目标与备用网卡均不可用，应用后该目标访问将暂停")
+					}
+				default:
+					add("warning", RuleKindAccess, []string{rule.ID}, rule.Match, "目标网卡离线，应用后该目标访问将暂停")
+				}
 			}
 		}
 	}

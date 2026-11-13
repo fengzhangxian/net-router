@@ -145,3 +145,13 @@ func TestAdapterLabelsUpdateAllVisibleStateImmediately(t *testing.T) {
 		t.Fatalf("display-name lookup failed: adapter=%+v err=%v", adapter, err)
 	}
 }
+
+func TestTargetGuardIsOptInByDefault(t *testing.T) {
+	settings, err := normalizeAppSettings(AppSettings{})
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if settings.TargetGuardEnabled {
+		t.Fatal("persistent WFP target guards must stay opt-in")
+	}
+}

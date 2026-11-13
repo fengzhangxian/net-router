@@ -70,6 +70,23 @@ func TestNetworkTimelineBoundedAndSnapshotIndependent(t *testing.T) {
 	}
 }
 
+func TestNetworkFingerprintLUIDChangeTriggersRecovery(t *testing.T) {
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired"}
+	snapshot := network.Snapshot{Adapters: []network.Adapter{{ID: "wired", Name: "Wired", Up: true, Index: 3, LUID: 11}}}
+	first := networkFingerprint(scheme, snapshot, "split", "")
+	var state networkRecoveryState
+	state.complete(time.Unix(1000, 0), first, "ready")
+	snapshot.Adapters[0].LUID = 22
+	changed := networkFingerprint(scheme, snapshot, "split", "")
+	if changed == first || !state.needsRecovery(changed) {
+		t.Fatal("adapter recreation did not trigger recovery")
+	}
+	state.complete(time.Unix(1001, 0), changed, "ready")
+	if state.needsRecovery(changed) {
+		t.Fatal("unchanged LUID repeatedly triggers recovery")
+	}
+}
+
 func TestNetworkFingerprintIgnoresAppliedMetricsButTracksGateway(t *testing.T) {
 	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WifiID: "wifi"}
 	snapshot := network.Snapshot{

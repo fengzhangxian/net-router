@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"net-router/internal/logging"
 	"net-router/internal/network"
 	"path/filepath"
 	"strings"
@@ -81,6 +82,7 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 func applyTransactionFiles() []string {
 	return []string{
 		proxyRoutesFileName,
+		routeRulesFileName,
 		forwardingGuardFileName,
 		ipv6EgressGuardFileName,
 		flClashAppliedRuntimeFileName,
@@ -124,132 +126,146 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	if err != nil {
 		return result, fmt.Errorf("创建应用事务失败：%w", err)
 	}
-	tx.OnRollback(func() error { rollbackContext.captureAppliedState(); return nil })
-	tx.OnRestore(func() error { return rollbackContext.restore() })
 	fail := func(cause error) (ConfigurationSyncResult, error) {
 		return result, tx.Rollback(cause)
 	}
-	if err = tx.Step("有线出口保护", func() error {
-		guardSettings, skip := forwardingGuardSettings(settings, scheme, snapshot, result.EffectiveMode)
-		if skip {
-			result.Warnings = append(result.Warnings, "有线网卡不可用，暂时保留原出口保护状态")
-			return nil
-		}
-		return protectConfiguredEgress(dataRoot, guardSettings, scheme, snapshot)
-	}); err != nil {
-		return fail(err)
-	}
-	if err = tx.Step("IPv6 出口保护", func() error {
-		return protectIPv6EgressFor(dataRoot, settings, result.EffectiveMode, persisted, scheme, snapshot)
-	}); err != nil {
-		return fail(err)
-	}
-	options := ctx.Options
-	subscription := SubscriptionResult{}
-	if profileConfigured(scheme) {
-		if err = tx.Step("准备订阅", func() error {
-			prepared, prepErr := prepareSubscriptions(dataRoot, scheme, forceSubscription)
-			subscription = prepared
-			result.Subscription = prepared
-			result.DidFetchProfile = !prepared.FromCache && prepared.Path != ""
-			// An unavailable subscription must not block route and rule
-			// changes; FlClash keeps its current runtime.
-			if prepErr != nil {
-				result.Warnings = append(result.Warnings, prepErr.Error())
+	err = applyConfigurationWithTargetGuard(tx, settings.TargetGuardEnabled, targetGuardActions{
+		Reconcile: func() (func() error, error) { return ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved) },
+		Cleanup:   CleanupTargetGuards,
+	}, func() error {
+		tx.OnRollback(func() error { rollbackContext.captureAppliedState(); return nil })
+		tx.OnRestore(func() error { return rollbackContext.restore() })
+		if err = tx.Step("有线出口保护", func() error {
+			guardSettings, skip := forwardingGuardSettings(settings, scheme, snapshot, result.EffectiveMode)
+			if skip {
+				result.Warnings = append(result.Warnings, "有线网卡不可用，暂时保留原出口保护状态")
+				return nil
 			}
-			return nil
+			return protectConfiguredEgress(dataRoot, guardSettings, scheme, snapshot)
 		}); err != nil {
-			return fail(err)
+			return err
 		}
-		if subscription.Path != "" {
-			var splitOptions, wiredOptions ProfileOptions
-			wifiOptions, wifiErr := profileOptionsForMode(settings, scheme, snapshot, options, "wifi")
-			var wifiSummary ProfileSummary
-			var wifiEndpoints []string
-			splitErr := fmt.Errorf("未配置备用无线网卡，已跳过智能分流配置")
-			if scheme.WifiID != "" && scheme.WifiName != "" {
-				splitOptions, splitErr = profileOptionsForMode(settings, scheme, snapshot, options, "split")
-			}
-			wiredOptions, wiredErr := profileOptionsForMode(settings, scheme, snapshot, options, "wired")
-			var splitSummary, wiredSummary ProfileSummary
-			var endpoints []string
-			if err = tx.Step("生成运行配置", func() error {
-				// 仅无线模式不会加载智能分流配置，生成它只会在每次巡检多解析
-				// 一遍节点和代理提供者；切回分流时这里会重新生成。
-				if splitErr == nil && result.EffectiveMode != "wifi" {
-					splitSummary, endpoints, splitErr = generateFlClashProfile(dataRoot, subscription.Path, splitOptions)
-				}
-				if wiredErr == nil {
-					wiredSummary, _, wiredErr = generateFlClashProfile(dataRoot, subscription.Path, wiredOptions)
-				}
-				if result.EffectiveMode == "wifi" && wifiErr == nil {
-					wifiSummary, wifiEndpoints, wifiErr = generateFlClashProfile(dataRoot, subscription.Path, wifiOptions)
-				}
-				if result.EffectiveMode == "wifi" {
-					result.Summary = wifiSummary
-					result.Generated = wifiErr == nil
-					result.Warnings = append(result.Warnings, wifiSummary.Warnings...)
-					// 与智能分流一致：配置生成失败不能让整次同步回滚。回滚只会
-					// 把失效有线网关的旧配置和路由装回去，下一轮巡检仍会失败。
-					if wifiErr != nil {
-						result.Warnings = append(result.Warnings, "仅无线运行配置生成失败："+wifiErr.Error())
-						return nil
-					}
-					if !directOnly {
-						result.ProxyEndpoints = wifiEndpoints
-					}
-				} else if result.EffectiveMode == "split" {
-					// A profile failure is reported as a warning so routes and
-					// rules still apply, matching the behavior before 0.4.0.
-					result.Summary, result.ProxyEndpoints = splitSummary, endpoints
-					result.Generated = splitErr == nil
-					result.Warnings = append(result.Warnings, splitSummary.Warnings...)
-				} else {
-					result.Summary = wiredSummary
-					result.Generated = wiredErr == nil
-					result.Warnings = append(result.Warnings, wiredSummary.Warnings...)
-				}
-				if splitErr != nil && result.EffectiveMode != "wifi" {
-					result.Warnings = append(result.Warnings, "智能分流配置生成失败："+splitErr.Error())
-				}
-				if wiredErr != nil && result.EffectiveMode != "wifi" {
-					result.Warnings = append(result.Warnings, "有线应急配置生成失败："+wiredErr.Error())
+		if err = tx.Step("IPv6 出口保护", func() error {
+			return protectIPv6EgressFor(dataRoot, settings, result.EffectiveMode, persisted, scheme, snapshot)
+		}); err != nil {
+			return err
+		}
+		options := ctx.Options
+		subscription := SubscriptionResult{}
+		if profileConfigured(scheme) {
+			if err = tx.Step("准备订阅", func() error {
+				prepared, prepErr := prepareSubscriptions(dataRoot, scheme, forceSubscription)
+				subscription = prepared
+				result.Subscription = prepared
+				result.DidFetchProfile = !prepared.FromCache && prepared.Path != ""
+				// An unavailable subscription must not block route and rule
+				// changes; FlClash keeps its current runtime.
+				if prepErr != nil {
+					result.Warnings = append(result.Warnings, prepErr.Error())
 				}
 				return nil
 			}); err != nil {
-				return fail(err)
+				return err
 			}
-			if result.Generated {
-				if err = tx.Step("加载 FlClash 运行配置", func() error {
-					runtimeName := flClashRuntimeName(result.EffectiveMode)
-					rollbackContext.flClashTouched = true
-					if applyErr := applyFlClashRuntimeWithForce(filepath.Join(dataRoot, runtimeName), forceFlClashReload); applyErr != nil {
-						// Keep routes and guards consistent with the wireless line
-						// and report the failure. A fatal error here would roll
-						// everything back and make the inspection retry in a loop.
-						result.Warnings = append(result.Warnings, "FlClash 自动加载失败："+applyErr.Error()+"；已保留生成配置与专用路由，请确认 FlClash 正在运行")
-						return nil
+			if subscription.Path != "" {
+				var splitOptions, wiredOptions ProfileOptions
+				wifiOptions, wifiErr := profileOptionsForMode(settings, scheme, snapshot, options, "wifi")
+				var wifiSummary ProfileSummary
+				var wifiEndpoints []string
+				splitErr := fmt.Errorf("未配置备用无线网卡，已跳过智能分流配置")
+				if scheme.WifiID != "" && scheme.WifiName != "" {
+					splitOptions, splitErr = profileOptionsForMode(settings, scheme, snapshot, options, "split")
+				}
+				wiredOptions, wiredErr := profileOptionsForMode(settings, scheme, snapshot, options, "wired")
+				var splitSummary, wiredSummary ProfileSummary
+				var endpoints []string
+				if err = tx.Step("生成运行配置", func() error {
+					// 仅无线模式不会加载智能分流配置，生成它只会在每次巡检多解析
+					// 一遍节点和代理提供者；切回分流时这里会重新生成。
+					if splitErr == nil && result.EffectiveMode != "wifi" {
+						splitSummary, endpoints, splitErr = generateFlClashProfile(dataRoot, subscription.Path, splitOptions)
 					}
-					result.FlClashApplied = true
+					if wiredErr == nil {
+						wiredSummary, _, wiredErr = generateFlClashProfile(dataRoot, subscription.Path, wiredOptions)
+					}
+					if result.EffectiveMode == "wifi" && wifiErr == nil {
+						wifiSummary, wifiEndpoints, wifiErr = generateFlClashProfile(dataRoot, subscription.Path, wifiOptions)
+					}
+					if result.EffectiveMode == "wifi" {
+						result.Summary = wifiSummary
+						result.Generated = wifiErr == nil
+						result.Warnings = append(result.Warnings, wifiSummary.Warnings...)
+						// 与智能分流一致：配置生成失败不能让整次同步回滚。回滚只会
+						// 把失效有线网关的旧配置和路由装回去，下一轮巡检仍会失败。
+						if wifiErr != nil {
+							result.Warnings = append(result.Warnings, "仅无线运行配置生成失败："+wifiErr.Error())
+							return nil
+						}
+						if !directOnly {
+							result.ProxyEndpoints = wifiEndpoints
+						}
+					} else if result.EffectiveMode == "split" {
+						// A profile failure is reported as a warning so routes and
+						// rules still apply, matching the behavior before 0.4.0.
+						result.Summary, result.ProxyEndpoints = splitSummary, endpoints
+						result.Generated = splitErr == nil
+						result.Warnings = append(result.Warnings, splitSummary.Warnings...)
+					} else {
+						result.Summary = wiredSummary
+						result.Generated = wiredErr == nil
+						result.Warnings = append(result.Warnings, wiredSummary.Warnings...)
+					}
+					if splitErr != nil && result.EffectiveMode != "wifi" {
+						result.Warnings = append(result.Warnings, "智能分流配置生成失败："+splitErr.Error())
+					}
+					if wiredErr != nil && result.EffectiveMode != "wifi" {
+						result.Warnings = append(result.Warnings, "有线应急配置生成失败："+wiredErr.Error())
+					}
 					return nil
 				}); err != nil {
-					return fail(err)
+					return err
+				}
+				if result.Generated {
+					if err = tx.Step("加载 FlClash 运行配置", func() error {
+						runtimeName := flClashRuntimeName(result.EffectiveMode)
+						rollbackContext.flClashTouched = true
+						if applyErr := applyFlClashRuntimeWithForce(filepath.Join(dataRoot, runtimeName), forceFlClashReload); applyErr != nil {
+							// Keep routes and guards consistent with the wireless line
+							// and report the failure. A fatal error here would roll
+							// everything back and make the inspection retry in a loop.
+							result.Warnings = append(result.Warnings, "FlClash 自动加载失败："+applyErr.Error()+"；已保留生成配置与专用路由，请确认 FlClash 正在运行")
+							return nil
+						}
+						result.FlClashApplied = true
+						return nil
+					}); err != nil {
+						return err
+					}
 				}
 			}
 		}
-	}
-	if result.EffectiveMode == "wired" {
-		result.ProxyEndpoints = nil
-	}
-	preserveProxyRoutes := result.EffectiveMode == "split"
-	if err = tx.Step("重建专用路由", func() error {
-		routeWarnings, routeErr := ReconcileManagedRoutes(dataRoot, snapshot, result.EffectiveMode, scheme.WifiName, scheme.WiredName, result.ProxyEndpoints, result.ResolvedRules, preserveProxyRoutes)
-		result.Warnings = uniqueStrings(append(result.Warnings, routeWarnings...))
-		if routeErr != nil {
-			return fmt.Errorf("应用 Windows 专用路由失败：%w", routeErr)
+		if result.EffectiveMode == "wired" {
+			result.ProxyEndpoints = nil
+		}
+		preserveProxyRoutes := result.EffectiveMode == "split"
+		if err = tx.Step("重建专用路由", func() error {
+			routeWarnings, routeErr := ReconcileManagedRoutes(dataRoot, snapshot, result.EffectiveMode, scheme.WifiName, scheme.WiredName, result.ProxyEndpoints, result.ResolvedRules, preserveProxyRoutes)
+			result.Warnings = uniqueStrings(append(result.Warnings, routeWarnings...))
+			if routeErr != nil {
+				return fmt.Errorf("应用 Windows 专用路由失败：%w", routeErr)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err = tx.Step("保存目标解析地址", func() error {
+			return (RouteRuleStore{Root: dataRoot}).Save(ctx.Rules)
+		}); err != nil {
+			return err
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return fail(err)
 	}
 	result.ManagedRoutes = countManagedRoutes(dataRoot)
@@ -266,6 +282,34 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		}
 	}
 	return result, nil
+}
+
+type targetGuardActions struct {
+	Reconcile func() (func() error, error)
+	Cleanup   func() error
+}
+
+// The protected changes include runtime publication, route writes and saving
+// resolved addresses. A guard failure must prevent all of them.
+func applyConfigurationWithTargetGuard(tx *applyTransaction, enabled bool, guards targetGuardActions, apply func() error) error {
+	if err := tx.Step("目标断线保护", func() error {
+		if !enabled {
+			if err := guards.Cleanup(); err != nil {
+				logging.AppendRuntimeLog(tx.root, "移除目标断线保护失败："+err.Error())
+				return fmt.Errorf("移除目标断线保护失败：%w", err)
+			}
+			return nil
+		}
+		undo, err := guards.Reconcile()
+		if err != nil {
+			return fmt.Errorf("更新目标断线保护失败：%w", err)
+		}
+		tx.OnRestored(undo)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return apply()
 }
 
 func saveSchemeSyncMetadata(store SchemeStore, effective DesktopScheme, persistedMode, completedAt string) error {
@@ -285,6 +329,7 @@ func saveSchemeSyncMetadata(store SchemeStore, effective DesktopScheme, persiste
 		persisted.ProfileMode = current.ProfileMode
 		persisted.CompanyDNS = current.CompanyDNS
 		persisted.CompanyDNSManual = current.CompanyDNSManual
+		persisted.ProfileExclusions = current.ProfileExclusions
 	}
 	switch persistedMode {
 	case "split", "wired":

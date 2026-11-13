@@ -107,6 +107,14 @@ func TestAcceptanceEveryPageRendersOwnContent(t *testing.T) {
 	rendered := make([]string, 0, len(cases))
 	for _, item := range cases {
 		a.page = item.page
+		if item.page == pageRules {
+			// Group cards default to collapsed; the acceptance check wants the
+			// board's route rows on screen.
+			a.adapterBoard.Expanded = map[string]bool{}
+			for _, group := range buildAdapterBoard(a.snapshot, a.routeRules) {
+				a.adapterBoard.Expanded[group.Key] = true
+			}
+		}
 		tester.Frame()
 		texts := tester.Texts()
 		joined := strings.Join(texts, "\n")
