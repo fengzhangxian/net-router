@@ -362,6 +362,13 @@ func (a *App) refresh() {
 			a.lastRefresh = time.Now().Format("15:04:05")
 			a.applyRuleEditorUI(effectiveRules, s, scheme)
 			a.refreshCompanyDNSDisplay()
+			if s.Elevated && a.appSettings.ManagedDNS.Enabled {
+				// The proxy core keeps pointing at our listener across restarts,
+				// so it starts querying before the first apply has prepared any
+				// answer. Publish the known rule roots right away instead of
+				// letting each cold query pay for a full snapshot.
+				go a.prewarmManagedDNS(effectiveRules.RouteRules, s)
+			}
 			if s.Elevated {
 				// Persistent guards survive this process, so a start must always
 				// reconcile them: remove them when the feature is off, and rebuild
@@ -1152,6 +1159,15 @@ func (a *App) retryAutoApply() error {
 
 // Reload inside the network queue: an earlier refresh must never reinstall
 // filters from settings or adapter identities captured before a later save.
+func (a *App) prewarmManagedDNS(rules []RouteRule, snapshot network.Snapshot) {
+	if len(rules) == 0 {
+		return
+	}
+	if err := prepareManagedDNSRuntime(a.engine.Store.Root, a.appSettings, snapshot, rules, a.companyDNS); err != nil {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "受管 DNS 启动预热未完成："+err.Error())
+	}
+}
+
 func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRule, []ResolvedRouteRule) (func() error, error), cleanup func() error) error {
 	err := a.networkRunner.Do("刷新目标断线保护", func() error {
 		state, err := readHealthPublicationState(a.engine.Store.Root)
