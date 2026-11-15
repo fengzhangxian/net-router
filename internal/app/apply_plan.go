@@ -133,7 +133,7 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 		plan.Warnings = append(plan.Warnings, err.Error())
 	}
 	plan.Guards = plannedGuards(dataRoot, scheme, snapshot, ctx.Settings, plan.EffectiveMode)
-	plan.Conflicts = DetectNetworkConflicts(snapshot, scheme)
+	plan.Conflicts = DetectNetworkConflictsWithSettings(snapshot, scheme, ctx.Settings)
 	plan.Warnings = uniqueStrings(plan.Warnings)
 	return plan, nil
 }
@@ -202,7 +202,9 @@ func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 		profile.Warning = err.Error()
 		return profile
 	}
-	options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(discoverOpenVPNPrefixes(), "\n"))
+	exclusions, warnings := resolveDirectExclusions(snapshot, ctx.Settings.AdditionalDirectExclusions, nil)
+	options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(exclusions, "\n"))
+	profile.Warning = strings.Join(warnings, "；")
 	if mode == "split" || mode == "wifi" {
 		options = addWifiNetworks(options, snapshot)
 		options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(endpoints, "\n"))
@@ -281,7 +283,7 @@ func plannedProxyEndpoints(dataRoot string, scheme DesktopScheme, snapshot netwo
 	if err != nil {
 		return nil
 	}
-	servers = mergeServerLists(servers, cachedProviderServers(raw, dataRoot))
+	servers = mergeServerLists(servers, cachedProviderServers(raw, dataRoot, strings.TrimSpace(ctx.Settings.ProxyDataDirectory)))
 	if len(servers) == 0 {
 		return nil
 	}
@@ -294,7 +296,7 @@ func plannedProxyEndpoints(dataRoot string, scheme DesktopScheme, snapshot netwo
 
 // cachedProviderServers reads only existing provider files. Preview must not fetch
 // provider URLs or modify the cache, unlike the apply path.
-func cachedProviderServers(raw []byte, dataRoot string) []string {
+func cachedProviderServers(raw []byte, dataRoot, providerDir string) []string {
 	var doc yaml.Node
 	if yaml.Unmarshal(raw, &doc) != nil || len(doc.Content) == 0 {
 		return nil
@@ -309,7 +311,7 @@ func cachedProviderServers(raw []byte, dataRoot string) []string {
 		if provider.Kind != yaml.MappingNode {
 			continue
 		}
-		paths := providerPathCandidates(strings.TrimSpace(fieldValue(provider, "path")), dataRoot)
+		paths := providerPathCandidates(strings.TrimSpace(fieldValue(provider, "path")), dataRoot, providerDir)
 		if link := strings.TrimSpace(fieldValue(provider, "url")); link != "" {
 			paths = append(paths, providerCachePath(dataRoot, link))
 		}
@@ -430,10 +432,23 @@ func (s AppSettings) DNSCompanyFallback(scheme DesktopScheme) string {
 }
 
 func DetectNetworkConflicts(snapshot network.Snapshot, scheme DesktopScheme) []NetworkConflict {
+	return DetectNetworkConflictsWithSettings(snapshot, scheme, AppSettings{})
+}
+
+// DetectNetworkConflictsWithSettings treats the default route of the proxy
+// tunnel this program manages as expected, not as a conflict. The tunnel is
+// identified by configuration or by adapter type plus fake-IP addressing;
+// adapter names are deliberately ignored because they are operator-editable and
+// vendor names are not a stable identity.
+func DetectNetworkConflictsWithSettings(snapshot network.Snapshot, scheme DesktopScheme, settings AppSettings) []NetworkConflict {
 	conflicts := []NetworkConflict{}
 	selected := map[string]bool{scheme.WiredID: true, scheme.WifiID: true}
+	managedTunnel := ResolveProxyTunnel(snapshot, settings)
 	for _, adapter := range snapshot.Adapters {
-		if adapter.Kind != "Virtual" || !adapter.Up || selected[adapter.ID] || strings.Contains(strings.ToLower(adapter.Name+" "+adapter.Description), "flclash") {
+		if adapter.Kind != "Virtual" || !adapter.Up || selected[adapter.ID] {
+			continue
+		}
+		if managedTunnel.Online() && IsManagedProxyTunnelAdapter(snapshot, settings, adapter) {
 			continue
 		}
 		for _, route := range snapshot.Routes {

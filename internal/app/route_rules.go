@@ -23,26 +23,36 @@ import (
 const routeRulesFileName = "route-rules.json"
 
 type RouteRule struct {
-	ID          string
-	Match       string
-	Kind        string
-	TargetID    string
-	TargetName  string
-	DNS         string
-	Enabled     bool
-	BuiltIn     bool
-	CreatedAt   string
-	UpdatedAt   string
-	LastAddress []string
-	OfflinePolicy string
-	FallbackID string
-	FallbackName string
+	ID                string
+	Match             string
+	Kind              string
+	TargetID          string
+	TargetName        string
+	DNS               string
+	Enabled           bool
+	BuiltIn           bool
+	CreatedAt         string
+	UpdatedAt         string
+	LastAddress       []string
+	OfflinePolicy     string
+	FallbackID        string
+	FallbackName      string
+	DomainGeneration  *domainRouteGeneration `json:",omitempty"`
+	RetainedAddresses []string               `json:",omitempty"`
+}
+
+// Prefixes contains only the latest successful generation, never its grace set.
+type domainRouteGeneration struct {
+	Match      string
+	TargetID   string
+	TargetLUID uint64
+	Prefixes   []string
 }
 
 const (
-	OfflineBlock = "block"
+	OfflineBlock   = "block"
 	OfflineDefault = "default"
-	OfflineBackup = "backup"
+	OfflineBackup  = "backup"
 )
 
 type RouteRulesState struct {
@@ -128,6 +138,11 @@ func (s RouteRuleStore) Upsert(rule RouteRule) ([]RouteRule, error) {
 		if rules[i].ID == rule.ID {
 			rule.CreatedAt = rules[i].CreatedAt
 			rule.BuiltIn = rules[i].BuiltIn
+			rule.DomainGeneration, rule.RetainedAddresses = nil, nil
+			if rule.Enabled && rules[i].Enabled && rule.Kind == rules[i].Kind && rule.Match == rules[i].Match && rule.TargetID == rules[i].TargetID {
+				rule.DomainGeneration = rules[i].DomainGeneration
+				rule.RetainedAddresses = append([]string{}, rules[i].RetainedAddresses...)
+			}
 			rules[i] = rule
 			replaced = true
 			break
@@ -362,12 +377,38 @@ type ResolvedRouteRule struct {
 
 type DomainLookup func(context.Context, string, string) ([]netip.Addr, error)
 
+// RouteResolutionOptions carries deployment-specific fake-IP ranges. The
+// built-in 198.18.0.0/15 range is always applied by effectiveFakeIPRanges.
+type RouteResolutionOptions struct {
+	FakeIPRanges []string
+}
+
 func ResolveRouteRules(snapshot network.Snapshot, rules []RouteRule, lookup DomainLookup) ([]ResolvedRouteRule, []string) {
+	return ResolveRouteRulesWithOptions(snapshot, rules, lookup, RouteResolutionOptions{})
+}
+
+func ResolveRouteRulesWithOptions(snapshot network.Snapshot, rules []RouteRule, lookup DomainLookup, options RouteResolutionOptions) ([]ResolvedRouteRule, []string) {
+	fakeRanges, fakeWarnings := effectiveFakeIPRanges(options.FakeIPRanges)
+	warnings := append([]string{}, fakeWarnings...)
+	// Sanitize cached fallback addresses before any DNS answer can be consumed.
+	// This clears pollution that was persisted by earlier versions while keeping
+	// every valid cached prefix, so an offline tunnel still resolves.
+	removedCache := map[string][]string{}
+	for index := range rules {
+		if rules[index].Kind != "domain" {
+			continue
+		}
+		kept, removed := sanitizeCachedPrefixes(rules[index].LastAddress, fakeRanges)
+		rules[index].LastAddress = kept
+		if len(removed) > 0 {
+			removedCache[rules[index].ID] = removed
+		}
+	}
 	// Bound concurrent DNS work and share answers for identical domain/server pairs.
 	// Results are consumed in rule order so previews and warnings stay deterministic.
 	type answer struct {
 		addresses []netip.Addr
-		err error
+		err       error
 	}
 	answers := make(map[string]*answer)
 	var pending sync.WaitGroup
@@ -396,14 +437,26 @@ func ResolveRouteRules(snapshot network.Snapshot, rules []RouteRule, lookup Doma
 	}
 	pending.Wait()
 	resolved := make([]ResolvedRouteRule, 0, len(rules))
-	warnings := []string{}
 	for index := range rules {
 		rule := rules[index]
+		if removed := removedCache[rule.ID]; len(removed) > 0 {
+			warnings = append(warnings, fmt.Sprintf("%s：已从缓存清除 fake-IP 地址 %s", rule.Match, strings.Join(removed, "、")))
+		}
 		if !rule.Enabled {
 			continue
 		}
+		// Heal the primary identity independently of the effective (possibly
+		// backup) egress, so failover never overwrites the permanent binding.
+		if primary, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName); err == nil {
+			rule.TargetID, rule.TargetName = primary.ID, primary.Name
+			rules[index].TargetID, rules[index].TargetName = primary.ID, primary.Name
+		}
 		target, err := effectiveRuleAdapter(snapshot, rule)
-		if err != nil || !target.Up {
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s：%v", rule.Match, err))
+			continue
+		}
+		if !target.Up {
 			warnings = append(warnings, fmt.Sprintf("%s：目标网卡 %s 未连接", rule.Match, rule.TargetName))
 			continue
 		}
@@ -412,28 +465,60 @@ func ResolveRouteRules(snapshot network.Snapshot, rules []RouteRule, lookup Doma
 		}
 		rule.TargetID, rule.TargetName = target.ID, target.Name
 		prefixes := []string{}
+		fakeAnswers := []string{}
 		if rule.Kind == "ip" {
 			prefixes = append(prefixes, rule.Match)
 		} else {
 			answer := answers[rule.Match+"\x00"+rule.DNS]
 			addresses, err := answer.addresses, answer.err
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("%s：解析失败，保留上次已知地址", rule.Match))
+			// An HTTP 200 with an empty Answer is a failed lookup, not proof that
+			// the domain has no address. Preserve the sanitized LastAddress so the
+			// rule keeps its dedicated routes and offline fallback.
+			emptyAnswer := err == nil && len(addresses) == 0
+			if err != nil || emptyAnswer {
+				if emptyAnswer {
+					warnings = append(warnings, fmt.Sprintf("%s：解析无结果，保留上次已知地址", rule.Match))
+				} else {
+					warnings = append(warnings, fmt.Sprintf("%s：解析失败，保留上次已知地址", rule.Match))
+				}
 				prefixes = append(prefixes, rule.LastAddress...)
 			}
 			for _, address := range addresses {
-				if address.Unmap().Is4() && !address.IsUnspecified() && !address.IsLoopback() {
-					prefixes = append(prefixes, netip.PrefixFrom(address.Unmap(), 32).String())
+				address = address.Unmap()
+				if !address.Is4() || address.IsUnspecified() || address.IsLoopback() {
+					continue
 				}
+				if isFakeIPAddress(address, fakeRanges) {
+					fakeAnswers = append(fakeAnswers, address.String())
+					continue
+				}
+				prefixes = append(prefixes, netip.PrefixFrom(address, 32).String())
 			}
+			// Keep a previously known real address when this lookup produced no
+			// usable answer. Writing an empty cache here would destroy the only
+			// offline fallback and also hide the failure from status consumers.
+			if len(prefixes) > 0 {
+				rules[index].LastAddress = prefixes
+			}
+		}
+		if len(fakeAnswers) > 0 {
+			warnings = append(warnings, fmt.Sprintf("%s：DNS 返回 fake-IP 地址 %s，已忽略", rule.Match, strings.Join(uniqueStrings(fakeAnswers), "、")))
 		}
 		prefixes = uniqueSortedPrefixes(prefixes)
 		if len(prefixes) == 0 {
-			warnings = append(warnings, fmt.Sprintf("%s：没有可用的 IPv4 地址", rule.Match))
+			message := fmt.Sprintf("%s：没有可用的 IPv4 地址", rule.Match)
+			if len(fakeAnswers) > 0 || len(removedCache[rule.ID]) > 0 {
+				message += "（已排除 fake-IP）"
+			}
+			warnings = append(warnings, message)
 			continue
 		}
-		resolved = append(resolved, ResolvedRouteRule{Rule: rule, Prefixes: prefixes})
 		rules[index].LastAddress = prefixes
+		if rule.Kind == "domain" && domainGenerationMatches(snapshot, rules[index]) {
+			retained, _ := sanitizeCachedPrefixes(rule.RetainedAddresses, fakeRanges)
+			prefixes = uniqueSortedPrefixes(append(append([]string{}, prefixes...), retained...))
+		}
+		resolved = append(resolved, ResolvedRouteRule{Rule: rule, Prefixes: prefixes})
 	}
 	return resolved, uniqueStrings(warnings)
 }
@@ -458,50 +543,60 @@ func lookupDomain(lookup DomainLookup, domain, dns string) ([]netip.Addr, error)
 }
 
 func effectiveOfflinePolicy(rule RouteRule) string {
-	if rule.OfflinePolicy == "" { return OfflineBlock }
+	if rule.OfflinePolicy == "" {
+		return OfflineBlock
+	}
 	return rule.OfflinePolicy
 }
 
 func effectiveRuleAdapter(snapshot network.Snapshot, rule RouteRule) (network.Adapter, error) {
-	adapter, err := routeRuleAdapter(snapshot, rule.TargetID, rule.TargetName)
+	adapter, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
 	if err == nil && adapter.Up {
 		return adapter, nil
 	}
 	if rule.OfflinePolicy == OfflineBackup {
-		return routeRuleAdapter(snapshot, rule.FallbackID, rule.FallbackName)
+		return adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName)
 	}
 	return adapter, err
 }
 
 // routeRuleAdapter never transfers an explicit binding to a reused display name.
 func routeRuleAdapter(snapshot network.Snapshot, id, name string) (network.Adapter, error) {
-	for _, adapter := range snapshot.Adapters {
-		if (id != "" && adapter.ID == id) || (id == "" && adapter.Name == name) {
-			return adapter, nil
-		}
-	}
-	return network.Adapter{}, errors.New("目标网卡身份已变化，请重新关联目标连接")
+	return adapterByIDOrName(snapshot, id, name)
 }
 
+// adapterByIDOrName requires an exact match for every saved ID, including VPNs.
+// Legacy name-only bindings require a unique match before acquiring an ID.
 func adapterByIDOrName(snapshot network.Snapshot, id, name string) (network.Adapter, error) {
-	for _, adapter := range snapshot.Adapters {
-		if (id != "" && adapter.ID == id) || (id == "" && adapter.Name == name) {
-			return adapter, nil
-		}
-	}
-	if name != "" {
+	if id != "" {
 		for _, adapter := range snapshot.Adapters {
-			if adapter.Name == name {
-				// Virtual adapter names can be reused by a different VPN profile.
-				// A missing saved identity requires explicit reassociation.
-				if id != "" && (adapter.Kind == "Virtual" || network.IsVPN(adapter.Name)) {
-					return network.Adapter{}, errors.New("VPN 网卡身份已变化，请重新关联目标连接")
-				}
+			if adapter.ID == id {
 				return adapter, nil
 			}
 		}
+		return network.Adapter{}, errors.New("目标网卡身份已变化，请重新关联目标连接")
+	}
+	matches := adaptersByName(snapshot, name)
+	if len(matches) > 1 {
+		return network.Adapter{}, errors.New("目标网卡名称不唯一，请重新关联目标连接")
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
 	}
 	return network.Adapter{}, errors.New("target adapter not found")
+}
+
+func adaptersByName(snapshot network.Snapshot, name string) []network.Adapter {
+	if name == "" {
+		return nil
+	}
+	matches := make([]network.Adapter, 0, 1)
+	for _, adapter := range snapshot.Adapters {
+		if adapter.Name == name {
+			matches = append(matches, adapter)
+		}
+	}
+	return matches
 }
 
 func uniqueSortedPrefixes(values []string) []string {

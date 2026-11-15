@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"net/http"
 	"net/netip"
 	"os"
@@ -73,6 +74,9 @@ type App struct {
 	scheme                      *DesktopScheme
 	autoApply                   bool
 	autoApplying                bool
+	autoRetry                   autoApplyRetryState
+	guardRefreshPending         int
+	guardRefreshPendingMu       sync.Mutex
 	routeWatch                  bool
 	topologyWatch               bool
 	routeRules                  []RouteRule
@@ -132,6 +136,8 @@ type App struct {
 	protectProxyEgress          bool
 	blockIPv6Egress             bool
 	targetGuard                 bool
+	managedDNS                  bool
+	managedDNSListen            string
 	ipv6GuardStatus             string
 	ipv6GuardItem               *mygo.MenuItem
 	autoStartFlClash            bool
@@ -144,6 +150,13 @@ type App struct {
 	profileOverrides            string
 	tunMTU                      string
 	tunStack                    string
+	additionalDirectExclusions  string
+	proxyTunnelInterface        string
+	proxyExecutablePath         string
+	proxyExecutableName         string
+	proxyDataDirectory          string
+	diagnosticsDNSHost          string
+	diagnosticsDelayURL         string
 	proxyGroups                 []string
 	topologyFilter              string
 	topologyRows                []TopologyRow
@@ -233,8 +246,8 @@ func newApp(e Engine) *App {
 		exclusions: defaultExclusions, profileInfo: "配置订阅后，软件会动态生成并加载 Net Router 运行配置。",
 		ruleAutoNetwork: true, subscriptionEditing: -1, configBackupInfo: latestConfigurationBackupInfo(e.Store.Root),
 		networkRunner:  newSerialRunner(),
-		speedURL:       "https://speed.cloudflare.com/__down?bytes=5000000",
-		mtuHost:        "www.baidu.com",
+		speedURL:       "",
+		mtuHost:        "",
 		simulationKind: "自动",
 		uiOpacity:      defaultOverlayOpacity,
 		uiTheme:        defaultSkinID,
@@ -342,6 +355,9 @@ func (a *App) refresh() {
 				return
 			}
 			a.snapshot = s
+			a.adapterBoard.IsManagedTunnel = func(adapter network.Adapter) bool {
+				return IsManagedProxyTunnelAdapter(a.snapshot, a.appSettings, adapter)
+			}
 			a.backups = backups
 			a.lastRefresh = time.Now().Format("15:04:05")
 			a.applyRuleEditorUI(effectiveRules, s, scheme)
@@ -351,7 +367,7 @@ func (a *App) refresh() {
 				// reconcile them: remove them when the feature is off, and rebuild
 				// them against the current LUIDs when it is on. Otherwise a filter
 				// left over from an older adapter would keep blocking traffic.
-				go a.refreshTargetGuardsWith(ReconcileTargetGuards, CleanupTargetGuards)
+				go a.refreshTargetGuardsWith(nil, nil)
 			}
 			a.priority = nil
 			a.routePlan = nil
@@ -708,6 +724,8 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.protectProxyEgress = settings.ProtectProxyEgress
 	a.blockIPv6Egress = settings.BlockIPv6Egress
 	a.targetGuard = settings.TargetGuardEnabled
+	a.managedDNS = settings.ManagedDNS.Enabled
+	a.managedDNSListen = settings.ManagedDNS.ListenAddress
 	a.refreshIPv6GuardStatus()
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.flClashExePath = settings.FlClashExePath
@@ -722,6 +740,13 @@ func (a *App) applyAppSettings(settings AppSettings) {
 		a.tunMTU = ""
 	}
 	a.tunStack = settings.TunStack
+	a.additionalDirectExclusions = settings.AdditionalDirectExclusions
+	a.proxyTunnelInterface = settings.ProxyTunnelInterface
+	a.proxyExecutablePath = settings.ProxyExecutablePath
+	a.proxyExecutableName = settings.ProxyExecutableName
+	a.proxyDataDirectory = settings.ProxyDataDirectory
+	a.diagnosticsDNSHost = strings.TrimSpace(settings.DiagnosticsDNSHost)
+	a.diagnosticsDelayURL = strings.TrimSpace(settings.DiagnosticsDelayURL)
 	a.configurationHistoryLimit = strconv.Itoa(settings.ConfigurationHistoryLimit)
 	a.uiOpacity = settings.UIOverlayOpacity
 	a.uiTheme = skinByID(settings.UITheme).ID
@@ -846,10 +871,293 @@ func (a *App) persistAppearance() {
 	a.settingsBaselineSet = true
 }
 
+var errHealthInspectionSkipped = errors.New("受管发布或网络状态已变化，等待下轮巡检")
+
+// Capture before the network snapshot. A DNS publisher can add both prefixes
+// and filters while slow reads run; never reconcile using that earlier view.
+func readHealthPublicationState(root string) ([2]string, error) {
+	var state [2]string
+	for i, name := range []string{proxyRoutesFileName, managedDNSPublicationFileName} {
+		raw, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return state, err
+		}
+		state[i] = string(raw)
+	}
+	return state, nil
+}
+
+func withHealthPublication(root string, snapshot network.Snapshot, expected [2]string, validate func(network.Snapshot) error, apply func() error) error {
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		return errHealthInspectionSkipped
+	}
+	defer unlock()
+	current, err := readHealthPublicationState(root)
+	if err != nil {
+		return err
+	}
+	if current != expected {
+		return errHealthInspectionSkipped
+	}
+	if validate != nil {
+		if err := validate(snapshot); err != nil {
+			return err
+		}
+	}
+	return apply()
+}
+
+// Point lookups only: do not enumerate adapters, addresses, DNS, or route
+// tables while holding the publication gate. A changed LUID/up state requires
+// a new snapshot on the next pass, including the offline blocking policy.
+func validateHealthAdapterIdentities(snapshot network.Snapshot) error {
+	for _, adapter := range snapshot.Adapters {
+		luid, err := network.ResolveLUID(adapter.ID)
+		if err != nil || uint64(luid) != adapter.LUID {
+			return errHealthInspectionSkipped
+		}
+		row, err := luid.Interface()
+		if err != nil || (row.OperStatus == winipcfg.IfOperStatusUp) != adapter.Up {
+			return errHealthInspectionSkipped
+		}
+	}
+	return nil
+}
+
+func prepareHealthTargetGuards(root string, snapshot network.Snapshot, rules []RouteRule, op targetGuardOperator) (func() error, error) {
+	planned, err := targetGuardRulesFromSnapshot(snapshot, rules, nil)
+	if err != nil {
+		return nil, err
+	}
+	filters, err := planTargetGuards(planned)
+	if err != nil {
+		return nil, err
+	}
+	filters, err = mergeManagedDNSGuards(root, snapshot, filters)
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return op.Replace(filters) }, nil
+}
+
+func (a *App) applyPreparedTargetGuardRefresh(snapshot network.Snapshot, state [2]string, settings AppSettings, rules []RouteRule) error {
+	apply, err := prepareHealthTargetGuards(a.engine.Store.Root, snapshot, rules, windowsTargetGuardOperator{})
+	if err != nil {
+		return err
+	}
+	return withHealthPublication(a.engine.Store.Root, snapshot, state, validateHealthAdapterIdentities, apply)
+}
+
+// At most one pending refresh exists and it is retried by the health loop with
+// the inspection snapshot, so a busy gate cannot queue duplicate work. The
+// counter is the remaining attempt budget: a new failure never extends a batch
+// that is already being retried.
+const maxPendingGuardRefreshAttempts = 3
+
+func (a *App) markTargetGuardRefreshPending() {
+	a.guardRefreshPendingMu.Lock()
+	if a.guardRefreshPending == 0 {
+		a.guardRefreshPending = maxPendingGuardRefreshAttempts
+	}
+	a.guardRefreshPendingMu.Unlock()
+}
+
+func (a *App) takeTargetGuardRefreshPending() bool {
+	a.guardRefreshPendingMu.Lock()
+	defer a.guardRefreshPendingMu.Unlock()
+	if a.guardRefreshPending == 0 {
+		return false
+	}
+	a.guardRefreshPending--
+	return true
+}
+
+func (a *App) retryPendingTargetGuardRefresh(snapshot network.Snapshot) {
+	if !a.takeTargetGuardRefreshPending() {
+		return
+	}
+	state, err := readHealthPublicationState(a.engine.Store.Root)
+	if err != nil {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "目标断线保护重试读取发布状态失败："+err.Error())
+		return
+	}
+	settings, err := a.appSettingsStore.Load()
+	if err != nil {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "目标断线保护重试读取设置失败："+err.Error())
+		return
+	}
+	var rules []RouteRule
+	if settings.TargetGuardEnabled {
+		if rules, err = a.ruleStore.Load(); err != nil {
+			logging.AppendRuntimeLog(a.engine.Store.Root, "目标断线保护重试读取规则失败："+err.Error())
+			return
+		}
+	}
+	err = a.applyPreparedTargetGuardRefresh(snapshot, state, settings, rules)
+	if errors.Is(err, errHealthInspectionSkipped) {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "目标断线保护重试本轮跳过："+err.Error())
+		return
+	}
+	if err != nil {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "目标断线保护重试失败："+err.Error())
+	}
+}
+
+// 自动应用失败后的退避重试。间隔逐级翻倍并封顶 5 分钟，成功即清零；它和
+// 目标断线保护的 pending 刷新各自计时，互不触发。进程退出或用户手动应用时
+// 立即取消，避免覆盖用户操作。
+var autoApplyRetryDelays = []time.Duration{15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
+
+const autoApplyMaxRetries = 10
+
+func autoApplyRetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if attempt > len(autoApplyRetryDelays) {
+		return autoApplyRetryDelays[len(autoApplyRetryDelays)-1]
+	}
+	return autoApplyRetryDelays[attempt-1]
+}
+
+type autoApplyRetryState struct {
+	mu       sync.Mutex
+	timer    *time.Timer
+	attempts int
+	next     time.Duration
+	stopped  bool
+	// apply is replaced by tests so retry policy can be verified without
+	// touching the network; production leaves it nil and uses retryAutoApply.
+	apply func() error
+}
+
+func (a *App) scheduleAutoApplyRetry(reason error) {
+	a.autoRetry.mu.Lock()
+	defer a.autoRetry.mu.Unlock()
+	if a.quitting || a.autoRetry.stopped {
+		return
+	}
+	if a.autoRetry.timer != nil {
+		a.autoRetry.timer.Stop()
+		a.autoRetry.timer = nil
+	}
+	if a.autoRetry.attempts >= autoApplyMaxRetries {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用重试已达上限，等待网络巡检重新协调")
+		return
+	}
+	a.autoRetry.attempts++
+	delay := autoApplyRetryDelay(a.autoRetry.attempts)
+	a.autoRetry.next = delay
+	logging.AppendRuntimeLog(a.engine.Store.Root, fmt.Sprintf("自动应用将在 %s 后重试（第 %d 次）：%v", delay, a.autoRetry.attempts, reason))
+	a.autoRetry.timer = time.AfterFunc(delay, a.runAutoApplyRetry)
+}
+
+func (a *App) runAutoApplyRetry() {
+	a.autoRetry.mu.Lock()
+	a.autoRetry.timer = nil
+	stopped := a.autoRetry.stopped || a.quitting || a.autoRetry.attempts == 0
+	apply := a.autoRetry.apply
+	a.autoRetry.mu.Unlock()
+	if stopped {
+		return
+	}
+	if apply == nil {
+		apply = a.retryAutoApply
+	}
+	if err := apply(); err != nil {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用重试失败："+err.Error())
+		a.setAutoStatus("自动应用重试失败："+err.Error(), false)
+		a.scheduleAutoApplyRetry(err)
+		return
+	}
+	a.resetAutoApplyRetry()
+	logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用重试完成")
+	a.setAutoStatus("启动自动应用完成：网络已恢复并重新应用", true)
+}
+
+func (a *App) resetAutoApplyRetry() {
+	a.autoRetry.mu.Lock()
+	if a.autoRetry.timer != nil {
+		a.autoRetry.timer.Stop()
+		a.autoRetry.timer = nil
+	}
+	a.autoRetry.attempts = 0
+	a.autoRetry.next = 0
+	a.autoRetry.mu.Unlock()
+}
+
+func (a *App) cancelAutoApplyRetry(reason string) {
+	a.autoRetry.mu.Lock()
+	had := a.autoRetry.attempts > 0
+	if a.autoRetry.timer != nil {
+		a.autoRetry.timer.Stop()
+		a.autoRetry.timer = nil
+	}
+	a.autoRetry.attempts = 0
+	a.autoRetry.next = 0
+	a.autoRetry.mu.Unlock()
+	if had {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用重试已取消："+reason)
+	}
+}
+
+// stopAutoApplyRetry is the process-exit path: it stops the timer and blocks
+// any callback that already fired, so shutdown never leaves work queued.
+func (a *App) stopAutoApplyRetry() {
+	a.autoRetry.mu.Lock()
+	a.autoRetry.stopped = true
+	if a.autoRetry.timer != nil {
+		a.autoRetry.timer.Stop()
+		a.autoRetry.timer = nil
+	}
+	a.autoRetry.mu.Unlock()
+}
+
+func (a *App) retryAutoApply() error {
+	scheme, err := a.schemeStore.Load()
+	if err != nil {
+		return err
+	}
+	if scheme == nil || !scheme.Enabled {
+		return errors.New("没有已启用的双网卡方案")
+	}
+	settings, err := a.appSettingsStore.Load()
+	if err != nil {
+		return err
+	}
+	snapshot, err := a.engine.Net.Snapshot()
+	if err != nil {
+		return err
+	}
+	if !snapshot.Elevated {
+		return ErrElevationRequired
+	}
+	if !hasUsableLine(snapshot, *scheme) {
+		return errors.New("暂无可承载流量的网络")
+	}
+	effective := *scheme
+	effective.Mode, _ = resolveEffectiveMode(a.engine.Store.Root, effective, snapshot, settings)
+	return a.networkRunner.Do("重试自动应用", func() error {
+		fresh, snapErr := a.engine.Net.Snapshot()
+		if snapErr != nil {
+			return snapErr
+		}
+		return a.applyModeMetrics(*scheme, fresh, effective.Mode, func() error {
+			_, syncErr := a.synchronizeSavedSchemeLocked(false, false)
+			return syncErr
+		})
+	})
+}
+
 // Reload inside the network queue: an earlier refresh must never reinstall
 // filters from settings or adapter identities captured before a later save.
 func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRule, []ResolvedRouteRule) (func() error, error), cleanup func() error) error {
 	err := a.networkRunner.Do("刷新目标断线保护", func() error {
+		state, err := readHealthPublicationState(a.engine.Store.Root)
+		if err != nil {
+			return err
+		}
 		settings, err := a.appSettingsStore.Load()
 		if err != nil {
 			return err
@@ -861,16 +1169,43 @@ func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRu
 		if !snapshot.Elevated {
 			return ErrElevationRequired
 		}
-		if !settings.TargetGuardEnabled {
-			return cleanup()
+		var rules []RouteRule
+		if settings.TargetGuardEnabled {
+			rules, err = a.ruleStore.Load()
+			if err != nil {
+				return err
+			}
 		}
-		rules, err := a.ruleStore.Load()
-		if err != nil {
-			return err
+		var apply func() error
+		var validate func(network.Snapshot) error
+		if reconcile == nil && cleanup == nil {
+			// Refresh does not use transactional undo. Replace itself is an atomic
+			// WFP transaction, so no separate WFP rollback snapshot is needed.
+			apply, err = prepareHealthTargetGuards(a.engine.Store.Root, snapshot, rules, windowsTargetGuardOperator{})
+			if err != nil {
+				return err
+			}
+			validate = validateHealthAdapterIdentities
+		} else {
+			apply = func() error {
+				if !settings.TargetGuardEnabled {
+					return cleanup()
+				}
+				_, err := reconcile(snapshot, rules, nil)
+				return err
+			}
 		}
-		_, err = reconcile(snapshot, rules, nil)
-		return err
+		return withHealthPublication(a.engine.Store.Root, snapshot, state, validate, apply)
 	})
+	if err != nil && reconcile == nil && cleanup == nil {
+		// A busy gate is a routine skip, not a settings problem: let the next
+		// health tick retry with its inspection snapshot.
+		a.markTargetGuardRefreshPending()
+	}
+	if errors.Is(err, errHealthInspectionSkipped) {
+		logging.AppendRuntimeLog(a.engine.Store.Root, "刷新目标断线保护本轮跳过："+err.Error())
+		return nil
+	}
 	if err != nil {
 		message := "刷新目标断线保护失败：" + err.Error()
 		logging.AppendRuntimeLog(a.engine.Store.Root, message)
@@ -916,7 +1251,7 @@ func (a *App) saveAppSettings() {
 	dns := a.appSettings.DNS
 	settings.DNS = dns
 	companyDNS, companyDNSManual, exclusions := a.companyDNS, a.companyDNSManual, a.exclusions
-	a.operation("保存应用设置", func() error {
+	a.operation(operationSettings, "保存应用设置", func() error {
 		if err := a.networkRunner.Do("保存设置与方案", func() error {
 			if err := a.saveConfigurationHistoryBeforeApplyLocked("应用设置"); err != nil {
 				return err
@@ -1179,13 +1514,13 @@ func loadProxyGroups(dataRoot string) []string {
 	return groups
 }
 
-func (a *App) operation(label string, fn func() error) {
+func (a *App) operation(kind operationKind, label string, fn func() error) {
 	if a.busy {
 		return
 	}
 	a.busy = true
 	a.status = label + "…"
-	scope := a.BeginApplyStatus(applyStatusKind(label), label)
+	scope := a.BeginApplyStatus(kind, label)
 	go func() {
 		err := fn()
 		s, readErr := a.engine.Net.Snapshot()
@@ -1356,7 +1691,8 @@ func (a *App) applyMode(mode string) {
 		a.quit()
 		return
 	}
-	a.operation("应用"+scheme.Name, func() error {
+	a.cancelAutoApplyRetry("用户手动应用")
+	a.operation(operationScheme, "应用"+scheme.Name, func() error {
 		err := a.networkRunner.Do("应用网络方案", func() error {
 			snapshot, err := a.engine.Net.Snapshot()
 			if err != nil {
@@ -1567,6 +1903,7 @@ func (a *App) waitAndApplyScheme() {
 						}
 					}
 					a.setAutoStatus(note, true)
+					a.resetAutoApplyRetry()
 					a.startRouteWatch()
 					a.refresh()
 					return
@@ -1577,6 +1914,10 @@ func (a *App) waitAndApplyScheme() {
 		if !errors.Is(err, ErrElevationRequired) && s.Elevated {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用失败："+err.Error())
 			a.setAutoStatus("自动应用失败："+err.Error(), false)
+			// Health inspection must start even when the first apply failed:
+			// otherwise the process stays idle with no line and no retry.
+			a.startRouteWatch()
+			a.scheduleAutoApplyRetry(err)
 			return
 		}
 		time.Sleep(2 * time.Second)
@@ -1586,6 +1927,7 @@ func (a *App) waitAndApplyScheme() {
 	// the inspection applies the saved scheme as soon as a line is usable.
 	a.startRouteWatch()
 	a.setAutoStatus("启动自动应用等待超时：请连接网络后重试", false)
+	a.scheduleAutoApplyRetry(errors.New("启动自动应用等待网络超时"))
 }
 
 // fixWifiLocationAccess grants desktop applications the location permission
@@ -1648,7 +1990,7 @@ func (a *App) prepareStartupNetwork(scheme DesktopScheme, snapshot network.Snaps
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用启动 FlClash 失败："+err.Error())
 		} else if path != "" {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用已启动 FlClash："+path)
-			waitForFlClashTunnel(20 * time.Second)
+			WaitForProxyTunnel(settings, 20*time.Second)
 			if refreshed, refreshErr := a.engine.Net.Snapshot(); refreshErr == nil {
 				snapshot = refreshed
 			}
@@ -1734,10 +2076,18 @@ func (a *App) startRouteWatch() {
 						// reconnect and verify immediately instead of waiting.
 						nextWifiAttempt = time.Time{}
 					}
+					publicationState, stateErr := readHealthPublicationState(a.engine.Store.Root)
+					if stateErr != nil {
+						logging.AppendRuntimeLog(a.engine.Store.Root, "网络巡检读取发布状态失败："+stateErr.Error())
+						return nil
+					}
 					snapshot, err := a.engine.Net.Snapshot()
 					if err != nil || !snapshot.Elevated {
 						return nil
 					}
+					// Retry a target-guard refresh that skipped on a busy gate or a
+					// changed publication state, reusing this inspection snapshot.
+					a.retryPendingTargetGuardRefresh(snapshot)
 					scheme, schemeErr := a.schemeStore.Load()
 					settings, settingsErr := a.appSettingsStore.Load()
 					if schemeErr != nil {
@@ -1801,6 +2151,9 @@ func (a *App) startRouteWatch() {
 						needRuntime := a.networkRecovery.needsRecovery(fingerprint)
 						modeChanged := desiredMode != previousMode
 						forceApply := a.networkRecovery.needsForceApply()
+						// FlClash can revert to its own profile at any time. Without
+						// this trigger a fake answer would persist until the routes
+						// themselves disappear.
 						if paused, pauseReason := a.networkRecovery.pausedNetworkApply(); paused {
 							// A restored configuration waits for the user's
 							// explicit apply. Keep guards and reconnect logic
@@ -1813,13 +2166,14 @@ func (a *App) startRouteWatch() {
 							// polling must not replay the same failed apply.
 							return nil
 						}
-						if modeChanged || routeMissing || needRuntime || forceApply {
+						dnsStale := a.ruleDomainDNSStale()
+						if modeChanged || routeMissing || needRuntime || forceApply || dnsStale {
 							a.networkRecovery.begin(now, recoveryEventReason(recoveryEvent{
 								previousMode: previousMode, desiredMode: desiredMode, fallbackReason: fallbackReason,
 								routeMissing: routeMissing, woke: woke, forceApply: forceApply,
 							}))
 						}
-						if modeChanged || routeMissing || forceApply || needRuntime {
+						if modeChanged || routeMissing || forceApply || needRuntime || dnsStale {
 							var result ConfigurationSyncResult
 							var syncErr error
 							sync := func() error {
@@ -1860,7 +2214,18 @@ func (a *App) startRouteWatch() {
 							}
 						} else {
 							var repaired int
-							repaired, err = EnsureManagedRoutes(a.engine.Store.Root, snapshot)
+							err = withHealthPublication(a.engine.Store.Root, snapshot, publicationState, validateHealthAdapterIdentities, func() error {
+								var repairErr error
+								repaired, repairErr = EnsureManagedRoutes(a.engine.Store.Root, snapshot)
+								return repairErr
+							})
+							if errors.Is(err, errHealthInspectionSkipped) {
+								if lastHealthError != err.Error() {
+									logging.AppendRuntimeLog(a.engine.Store.Root, "网络巡检本轮跳过："+err.Error())
+									lastHealthError = err.Error()
+								}
+								return nil
+							}
 							if err == nil && repaired > 0 {
 								lastHealthError = ""
 								message := fmt.Sprintf("已自动恢复 %d 条网络专用路由", repaired)
@@ -1899,13 +2264,28 @@ func (a *App) startRouteWatch() {
 							if err == nil && settings.AutoUpdateSubscription && !subscriptionPinnedForScheme(a.engine.Store.Root, *scheme) &&
 								subscriptionUpdateDue(*scheme, settings) && time.Now().After(nextSubscriptionAttempt) {
 								nextSubscriptionAttempt = time.Now().Add(5 * time.Minute)
-								var update ConfigurationSyncResult
-								update, err = a.synchronizeSavedSchemeLocked(true, true)
-								if err == nil && !update.DidFetchProfile {
-									err = fmt.Errorf("订阅更新未成功，保留可用配置，5 分钟后重试：%s", strings.Join(update.Warnings, "；"))
-								}
-								if err == nil {
-									a.setAutoStatus("订阅已按计划自动更新并应用", false)
+								// A failing download must not force a full reapply: that
+								// rewrites the runtime and routes on every retry while the
+								// applied configuration is still the best one available.
+								if fresh, probeErr := a.probeSubscriptionLocked(*scheme); !fresh {
+									message := "订阅更新未成功，保留可用配置，5 分钟后重试"
+									if probeErr != nil {
+										message += "：" + probeErr.Error()
+									}
+									a.setAutoStatus(message, false)
+								} else {
+									var update ConfigurationSyncResult
+									update, err = a.synchronizeSavedSchemeLocked(true, true)
+									if err == nil && !update.DidFetchProfile {
+										err = fmt.Errorf("订阅更新未成功，保留可用配置，5 分钟后重试：%s", strings.Join(update.Warnings, "；"))
+									}
+									if err == nil {
+										message := "订阅已按计划自动更新并应用"
+										if len(update.Warnings) > 0 {
+											message += "：" + strings.Join(update.Warnings, "；")
+										}
+										a.setAutoStatus(message, false)
+									}
 								}
 							}
 						}
@@ -1982,15 +2362,9 @@ func managedRoutesMissing(dataRoot string, snapshot network.Snapshot) bool {
 }
 
 func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot, mode string) error {
-	flClashUp := false
-	for _, adapter := range snapshot.Adapters {
-		label := strings.ToLower(adapter.Name + " " + adapter.Description)
-		if strings.Contains(label, "flclash") && adapter.Up {
-			flClashUp = true
-			break
-		}
-	}
-	if !flClashUp {
+	// Only touch the runtime while the managed tunnel is actually online; an
+	// unrecognised or offline tunnel keeps the previous runtime untouched.
+	if !ResolveProxyTunnel(snapshot, a.appSettings).Online() {
 		return nil
 	}
 	scheme, err := a.schemeStore.Load()
@@ -2017,6 +2391,17 @@ func (a *App) synchronizeSavedScheme(forceFetch, forceFlClashReload bool) (Confi
 		return innerErr
 	})
 	return result, err
+}
+
+// probeSubscriptionLocked downloads and merges the enabled sources without
+// touching the applied cache, rollback slot or runtime, and stages the merged
+// profile for the apply that follows so the sources are fetched only once. The
+// bool reports whether at least one source returned a fresh document: a
+// partially successful probe still yields a usable profile, while a probe that
+// only replayed caches must not trigger a full reapply.
+func (a *App) probeSubscriptionLocked(scheme DesktopScheme) (bool, error) {
+	_, fresh, err := inspectSubscriptionsForApply(a.engine.Store.Root, scheme)
+	return fresh, err
 }
 
 func (a *App) synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload bool) (ConfigurationSyncResult, error) {
@@ -2097,6 +2482,17 @@ func (a *App) currentEffectiveMode() string {
 	return a.effectiveMode
 }
 
+// ruleDomainDNSStale reports whether the live core answers a rule domain with a
+// fake address. The periodic inspector uses it so a core that reverted to its
+// own profile is reloaded even while every route still exists.
+func (a *App) ruleDomainDNSStale() bool {
+	rules, err := (RouteRuleStore{Root: a.engine.Store.Root}).Load()
+	if err != nil {
+		return false
+	}
+	return flClashDomainDNSStale(a.engine.Store.Root, flClashRuntimeName(a.currentEffectiveMode()), rules)
+}
+
 // currentModeOrDefault returns the mode traffic is actually using.
 func (a *App) currentModeOrDefault(scheme DesktopScheme) string {
 	if mode := a.currentEffectiveMode(); mode != "" {
@@ -2143,7 +2539,7 @@ func (a *App) generateProfileNow() {
 		a.status = err.Error()
 		return
 	}
-	a.operation("同步订阅和路由", func() error {
+	a.operation(operationSubscription, "同步订阅和路由", func() error {
 		snapshot, err := a.engine.Net.Snapshot()
 		if err != nil {
 			return err
@@ -2425,12 +2821,15 @@ func (a *App) profileOptionsForScheme(scheme DesktopScheme, snapshot network.Sna
 		Wifi:             scheme.WifiName,
 		Wired:            scheme.WiredName,
 		CompanyDNS:       companyDNS,
-		Exclusions:       mergeTunnelExclusions(scheme.ProfileExclusions, snapshot),
+		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
+			return IsManagedProxyTunnelAdapter(snapshot, settings, adapter)
+		}),
 		RouteRules:       enabledRouteRules(rules),
 		DirectDomains:    policy.DirectDomains,
 		Programs:         policy.Programs,
 		DomainRules:      policy.DomainRules,
 		ProfileOverrides: overrides,
+		ProviderDataDirectory: strings.TrimSpace(settings.ProxyDataDirectory),
 	}, nil
 }
 
@@ -2561,7 +2960,13 @@ func (a *App) queryRoute() {
 			var decisions []RouteDecision
 			if err == nil {
 				decisions, err = DecideRouteWithPolicy(snapshot, target, rules,
-					RouteQueryPolicy{DomainRules: policy.DomainRules, DirectDNS: fallbackDNS},
+					RouteQueryPolicy{
+						DomainRules: policy.DomainRules,
+						DirectDNS:   fallbackDNS,
+						ManagedTunnel: func(adapter network.Adapter) bool {
+							return IsManagedProxyTunnelAdapter(snapshot, a.appSettings, adapter)
+						},
+					},
 					endpoints, nil)
 			}
 			if err == nil {

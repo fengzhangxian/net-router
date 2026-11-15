@@ -1,10 +1,58 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"net-router/internal/network"
 	"net/netip"
 )
+
+// domainGenerationMatches checks the permanent target, even while it is offline.
+func domainGenerationMatches(snapshot network.Snapshot, rule RouteRule) bool {
+	g := rule.DomainGeneration
+	if !rule.Enabled || rule.Kind != "domain" || g == nil || g.Match != rule.Match || g.TargetID != rule.TargetID {
+		return false
+	}
+	a, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
+	return err == nil && g.TargetLUID != 0 && a.ID == g.TargetID && a.LUID == g.TargetLUID
+}
+
+// Prepare once before resolving. Only the prior generation that was actually
+// owned gets a grace cycle; the previous grace set is deliberately ignored.
+func prepareDomainRouteRetention(snapshot network.Snapshot, rules []RouteRule, owned []ManagedNetworkRoute, fakeValues []string) {
+	ranges, _ := effectiveFakeIPRanges(fakeValues)
+	for i := range rules {
+		r := &rules[i]
+		r.RetainedAddresses = nil
+		if !domainGenerationMatches(snapshot, *r) {
+			continue
+		}
+		prior, _ := sanitizeCachedPrefixes(r.DomainGeneration.Prefixes, ranges)
+		for _, prefix := range prior {
+			for _, route := range owned {
+				if route.Scope == "rule:"+r.ID && route.Prefix == prefix && (route.InterfaceID == r.TargetID || (r.OfflinePolicy == OfflineBackup && route.InterfaceID == r.FallbackID)) {
+					r.RetainedAddresses = append(r.RetainedAddresses, prefix)
+					break
+				}
+			}
+		}
+		r.RetainedAddresses = uniqueSortedPrefixes(r.RetainedAddresses)
+	}
+}
+
+// Advance only when the apply is about to save successfully. LastAddress is
+// the current answer set; it never includes the retained generation.
+func commitDomainRouteGenerations(snapshot network.Snapshot, rules []RouteRule) {
+	for i := range rules {
+		r := &rules[i]
+		a, err := adapterByIDOrName(snapshot, r.TargetID, r.TargetName)
+		if !r.Enabled || r.Kind != "domain" || err != nil {
+			r.DomainGeneration, r.RetainedAddresses = nil, nil
+			continue
+		}
+		r.DomainGeneration = &domainRouteGeneration{Match: r.Match, TargetID: a.ID, TargetLUID: a.LUID, Prefixes: append([]string{}, r.LastAddress...)}
+	}
+}
 
 // stableRouteAdapter never rebinds a saved ID to a different adapter with the same name.
 func stableRouteAdapter(snapshot network.Snapshot, id, name string) (network.Adapter, error) {
@@ -59,12 +107,65 @@ func routeGatewayForPrefix(snapshot network.Snapshot, adapter network.Adapter, d
 		}
 	}
 	if hop == "" {
+		// A VPN adapter commonly pushes only private prefixes, yet an explicitly
+		// bound public domain must still leave through the tunnel. The peer is
+		// known from any on-link route on that virtual adapter; reuse that peer
+		// instead of guessing a gateway. Physical adapters are excluded so a LAN
+		// gateway can never capture unrelated public destinations.
+		if peer, peerErr := virtualAdapterPeerGateway(snapshot, adapter); peerErr == nil {
+			return peer, nil
+		}
 		return "", fmt.Errorf("%s 无法确定目标 %s 的 IPv4 下一跳：没有覆盖目标的路由或直连地址", adapter.Name, destination)
 	}
 	if ambiguous {
 		return "", fmt.Errorf("%s 目标 %s 存在等成本不同下一跳，无法确定网关", adapter.Name, destination)
 	}
 	return hop, nil
+}
+
+// virtualAdapterPeerGateway returns the single on-link peer of a virtual
+// adapter. Multiple peers are ambiguous and are reported as an error so the
+// caller can surface a warning instead of installing a route through a guess.
+func virtualAdapterPeerGateway(snapshot network.Snapshot, adapter network.Adapter) (string, error) {
+	if adapter.Kind != "Virtual" {
+		return "", errors.New("不是虚拟网卡")
+	}
+	onLink := []netip.Prefix{}
+	for _, address := range adapter.Addresses {
+		prefix, err := netip.ParsePrefix(address)
+		if err == nil && prefix.Addr().Is4() {
+			onLink = append(onLink, prefix.Masked())
+		}
+	}
+	if len(onLink) == 0 {
+		return "", errors.New("虚拟网卡没有 IPv4 直连地址")
+	}
+	peers := map[string]bool{}
+	for _, route := range snapshot.Routes {
+		if route.InterfaceID != adapter.ID {
+			continue
+		}
+		next, err := netip.ParseAddr(route.NextHop)
+		if err != nil || !next.Is4() || next.IsUnspecified() || next.IsMulticast() || next.IsLoopback() {
+			continue
+		}
+		for _, prefix := range onLink {
+			if prefix.Contains(next) {
+				peers[next.String()] = true
+				break
+			}
+		}
+	}
+	if len(peers) == 0 {
+		return "", errors.New("虚拟网卡没有可用的对端下一跳")
+	}
+	if len(peers) > 1 {
+		return "", errors.New("虚拟网卡存在多个对端下一跳")
+	}
+	for peer := range peers {
+		return peer, nil
+	}
+	return "", errors.New("虚拟网卡没有可用的对端下一跳")
 }
 
 func managedPhysicalKey(route ManagedNetworkRoute) string {

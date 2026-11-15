@@ -1,0 +1,565 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"net-router/internal/network"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func publicationFixture(t *testing.T) (string, network.Snapshot, []RouteRule, AppSettings, *failingManagedRouteOperator, *fakeTargetGuardOperator) {
+	t.Helper()
+	s := network.Snapshot{Elevated: true, Adapters: []network.Adapter{{ID: "target", Name: "Target", Index: 3, LUID: 11, Up: true}}, Routes: []network.Route{{InterfaceID: "target", Prefix: "0.0.0.0/0", NextHop: "192.0.2.1"}}}
+	rules := []RouteRule{{ID: "domain", Kind: "domain", Match: "example.test", Enabled: true, TargetID: "target", TargetName: "Target"}}
+	settings := AppSettings{}
+	settings.ManagedDNS.MaxPublishedAddresses = 8
+	// 默认视出口身份不变；需要模拟重连的用例在测试内再次覆盖点查。
+	previousIdentity := managedDNSAdapterIdentity
+	managedDNSAdapterIdentity = func(string, uint64) (bool, error) { return true, nil }
+	t.Cleanup(func() { managedDNSAdapterIdentity = previousIdentity })
+	return t.TempDir(), s, rules, settings, &failingManagedRouteOperator{routes: map[string]ManagedNetworkRoute{}}, &fakeTargetGuardOperator{}
+}
+func publicationAddresses(values ...string) []netip.Addr {
+	var out []netip.Addr
+	for _, v := range values {
+		out = append(out, netip.MustParseAddr(v))
+	}
+	return out
+}
+
+func TestManagedDNSPublicationRetainsUnionThroughRollback(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	for _, address := range []string{"203.0.113.7", "203.0.113.8"} {
+		if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses(address), settings, routes, guards); err != nil {
+			t.Fatal(err)
+		}
+		s.Routes = append(s.Routes, network.Route{InterfaceID: "target", Prefix: address + "/32", NextHop: "192.0.2.1"})
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 2 || !state.Entries[1].Prepared {
+		t.Fatalf("%+v %v", state, err)
+	}
+	path := filepath.Join(root, proxyRoutesFileName)
+	applied := loadProxyRouteState(path)
+	if err = restoreManagedRouteStateWithOperator(path, s, applied, proxyRouteState{}, routes); err != nil {
+		t.Fatal(err)
+	}
+	if routes.deleteCalls+routes.forceDeleteCalls != 0 || len(loadProxyRouteState(path).Routes) != 2 {
+		t.Fatal("rollback released published routes")
+	}
+	wrapped := managedDNSGuardOperator{base: guards, root: root, snapshot: s}
+	if err = wrapped.Replace(nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(guards.filters) != 2 {
+		t.Fatal("guard undo released published addresses")
+	}
+}
+func TestManagedDNSPublicationBusyPreparedAndUnknown(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	addr := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	s.Routes = append(s.Routes, network.Route{InterfaceID: "target", Prefix: "203.0.113.7/32", NextHop: "192.0.2.1"})
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		t.Fatal("gate busy")
+	}
+	defer unlock()
+	writes := guards.writes
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses("203.0.113.8"), settings, routes, guards); err == nil {
+		t.Fatal("unprepared busy answer allowed")
+	}
+	if guards.writes != writes {
+		t.Fatal("busy reader mutated guards")
+	}
+	// 已发布答案按台账直接服务（零快照）；接口身份变化由新地址的冷路径发现，
+	// 因此这里改用未发布地址验证它仍然失败关闭。
+	s.Adapters[0].LUID = 12
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses("203.0.113.8"), settings, routes, guards); err == nil {
+		t.Fatal("reused identity allowed")
+	}
+}
+func TestManagedDNSPublicationIntentSurvivesFailure(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	routes.failAddCall = 1
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err == nil {
+		t.Fatal("expected failure")
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 1 || state.Entries[0].Prepared {
+		t.Fatalf("intent lost: %+v %v", state, err)
+	}
+	if len(guards.filters) != 1 {
+		t.Fatal("guard lost after route error")
+	}
+	if err = mergeRecoveredRouteState(root, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if len(loadProxyRouteState(filepath.Join(root, proxyRoutesFileName)).Routes) != 1 {
+		t.Fatal("recovery lost intent")
+	}
+}
+func TestManagedDNSPublicationRejectsInvalidAndLimit(t *testing.T) {
+	for _, address := range []string{"198.18.0.3", "::1", "127.0.0.1", "224.0.0.1"} {
+		t.Run(address, func(t *testing.T) {
+			root, s, rules, settings, routes, guards := publicationFixture(t)
+			if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses(address), settings, routes, guards); err == nil {
+				t.Fatal("invalid answer accepted")
+			}
+			if guards.writes != 0 || routes.addCalls != 0 {
+				t.Fatal("mutated on invalid answer")
+			}
+		})
+	}
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	settings.ManagedDNS.MaxPublishedAddresses = 1
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7", "203.0.113.8"), settings, routes, guards); err == nil {
+		t.Fatal("limit not enforced")
+	}
+	if guards.writes != 0 {
+		t.Fatal("mutated before capacity check")
+	}
+}
+
+// 目标离线期间重启会按台账装上零出口的全阻断保护；接口以同一身份恢复后，
+// 该保护必须按当前接口状态重新推导，否则恢复被永久阻塞（P1-A）。
+func TestManagedDNSPublicationRepairsStaleZeroLUIDGuard(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	addr := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	s.Routes = append(s.Routes, network.Route{InterfaceID: "target", Prefix: "203.0.113.7/32", NextHop: "192.0.2.1"})
+	guards.filters = []targetGuardFilter{
+		{RuleID: "domain", Prefix: netip.MustParsePrefix("203.0.113.7/32")},
+		// 普通规则的保护不来自台账，合并时不得被清理。
+		{RuleID: "ip", Prefix: netip.MustParsePrefix("10.20.0.0/16")},
+	}
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatalf("stale zero-exit guard blocked recovery: %v", err)
+	}
+	repaired, kept := false, false
+	for _, f := range guards.filters {
+		if f.Prefix.String() == "203.0.113.7/32" && f.AllowedLUID == 11 {
+			repaired = true
+		}
+		if f.AllowedLUID == 0 && f.Prefix.Contains(netip.MustParseAddr("203.0.113.7")) {
+			t.Fatalf("published address still blocked: %v", f)
+		}
+		if f.RuleID == "ip" {
+			kept = true
+		}
+	}
+	if !repaired || !kept {
+		t.Fatalf("repaired=%v kept=%v guards=%v", repaired, kept, guards.filters)
+	}
+}
+
+// 宽前缀普通规则已占用 10.20.0.0/16 时，台账里的窄前缀例外必须按最长前缀
+// carve 出去，而不能整体判为冲突（P2-B）。
+func TestManagedDNSPublicationCarvesBroadRuleGuard(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	guards.filters = []targetGuardFilter{{RuleID: "ip", Prefix: netip.MustParsePrefix("10.20.0.0/16"), AllowedLUID: 7}}
+	for _, address := range []string{"10.20.1.2", "10.20.2.2"} {
+		if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses(address), settings, routes, guards); err != nil {
+			t.Fatalf("%s rejected by broad rule guard: %v", address, err)
+		}
+		s.Routes = append(s.Routes, network.Route{InterfaceID: "target", Prefix: address + "/32", NextHop: "192.0.2.1"})
+	}
+	for _, prefix := range []string{"10.20.1.2/32", "10.20.2.2/32"} {
+		matched := false
+		for _, f := range guards.filters {
+			if f.Prefix.String() == prefix && f.AllowedLUID == 11 {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Fatalf("%s exception missing: %v", prefix, guards.filters)
+		}
+	}
+	for _, f := range guards.filters {
+		if f.AllowedLUID == 11 {
+			continue
+		}
+		if f.Prefix.Contains(netip.MustParseAddr("10.20.1.2")) || f.Prefix.Contains(netip.MustParseAddr("10.20.2.2")) {
+			t.Fatalf("broad guard still routes published address: %v", f)
+		}
+	}
+}
+
+// 调用方在发布过程中取消时，不得再写入台账或安装网络对象（P2-C）。
+// 已发布答案的快速路径必须点查出口身份：LUID 变化或接口消失都不再回答该地址，
+// 身份未变则仍是零快照、不等发布锁（锁被占用也能返回）。
+func TestManagedDNSPublicationFastPathRejectsChangedIdentity(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	addr := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	s.Routes = append(s.Routes, network.Route{InterfaceID: "target", Prefix: "203.0.113.7/32", NextHop: "192.0.2.1"})
+	writes := guards.writes
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		t.Fatal("gate busy")
+	}
+	defer unlock()
+	// 身份未变：直接返回，不等发布锁、不改网络对象。
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatalf("steady state blocked: %v", err)
+	}
+	if guards.writes != writes {
+		t.Fatal("steady state mutated guards")
+	}
+	for _, tc := range []struct {
+		name  string
+		probe func(string, uint64) (bool, error)
+	}{
+		{"luid changed", func(string, uint64) (bool, error) { return false, nil }},
+		{"interface gone", func(string, uint64) (bool, error) { return false, errors.New("interface not found") }},
+	} {
+		managedDNSAdapterIdentity = tc.probe
+		if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", addr, settings, routes, guards); err == nil {
+			t.Fatalf("%s: fast path answered stale egress", tc.name)
+		}
+		if guards.writes != writes {
+			t.Fatalf("%s: mutated guards while gate busy", tc.name)
+		}
+	}
+}
+
+// 生产点查本身：非法或已消失的适配器 ID 一律视为不一致。
+func TestManagedDNSAdapterIdentityDefaultsFailClosed(t *testing.T) {
+	// 本用例不使用 fixture，因此这里拿到的就是生产实现（其余用例的桩在
+	// t.Cleanup 中已还原）。
+	real := managedDNSAdapterIdentity
+	for _, id := range []string{"", "target", "not-a-guid"} {
+		if same, err := real(id, 11); same || err == nil {
+			t.Fatalf("%q accepted: same=%v err=%v", id, same, err)
+		}
+	}
+	missing := "{00000000-0000-0000-0000-000000000000}"
+	if same, err := real(missing, 1); same {
+		t.Fatalf("vanished interface accepted: err=%v", err)
+	}
+}
+
+func TestManagedDNSPublicationCancelBeforeMutation(t *testing.T) {
+	root, initial, rules, settings, routes, guards := publicationFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	provider := func() (network.Snapshot, error) {
+		// 持锁后、持久化前取消：后续每个阶段都不得启动。
+		cancel()
+		return initial, nil
+	}
+	err := publishManagedDNSAddressesWithOperators(ctx, root, initial, rules, "child.example.test", publicationAddresses("203.0.113.7"), settings, routes, guards, provider)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v", err)
+	}
+	if guards.writes != 0 || routes.addCalls != 0 {
+		t.Fatalf("mutated after cancel: writes=%d adds=%d", guards.writes, routes.addCalls)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, managedDNSPublicationFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("ledger written after cancel: %v", statErr)
+	}
+}
+
+// 台账已写入但保护尚未替换时策略过期：意图保留为 Prepared=false 供修复回收，
+// 不再继续安装网络对象，也不占用已发布地址额度。
+func TestManagedDNSPublicationKeepsIntentBeforeGuardReplace(t *testing.T) {
+	root, initial, rules, settings, routes, guards := publicationFixture(t)
+	calls := 0
+	check := func() error {
+		calls++
+		// 第 3 次校验位于台账持久化之后、保护替换之前。
+		if calls >= 3 {
+			return errors.New("managed DNS policy changed")
+		}
+		return nil
+	}
+	ctx := context.WithValue(context.Background(), managedDNSPolicyContextKey{}, check)
+	err := publishManagedDNSAddressesWithOperators(ctx, root, initial, rules, "child.example.test", publicationAddresses("203.0.113.7"), settings, routes, guards, func() (network.Snapshot, error) { return initial, nil })
+	if err == nil || err.Error() != "managed DNS policy changed" {
+		t.Fatalf("error=%v", err)
+	}
+	if guards.writes != 0 || routes.addCalls != 0 {
+		t.Fatal("installed network objects after policy change")
+	}
+	state, loadErr := loadManagedDNSPublications(root)
+	if loadErr != nil || len(state.Entries) != 1 || state.Entries[0].Prepared {
+		t.Fatalf("intent not retained for repair: %+v %v", state, loadErr)
+	}
+	// 未安装的意图不占额度：把上限设为 1 仍允许发布一个新地址。
+	settings.ManagedDNS.MaxPublishedAddresses = 1
+	if err = publishManagedDNSAddressesWithOperators(context.Background(), root, initial, rules, "child.example.test", publicationAddresses("203.0.113.9"), settings, routes, guards); err != nil {
+		t.Fatalf("uninstalled intent consumed quota: %v", err)
+	}
+}
+
+func TestManagedDNSPublicationLongestSuffixAndConflict(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	child := rules[0]
+	child.ID = "child"
+	child.Match = "child.example.test"
+	rules = append(rules, child)
+	got, err := matchingManagedDNSRule(rules, "a.child.example.test.")
+	if err != nil || got.ID != "child" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if _, err = matchingManagedDNSRule(rules, "notexample.test"); err == nil {
+		t.Fatal("suffix boundary ignored")
+	}
+	if err = publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	s.Adapters[0].LUID = 12
+	if err = publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses("203.0.113.8"), settings, routes, guards); err == nil {
+		t.Fatal("published identity reassigned")
+	}
+	retained, err := mergeManagedDNSGuards(root, s, nil)
+	if err != nil || len(retained) != 1 || retained[0].AllowedLUID != 0 {
+		t.Fatalf("missing identity must block: %+v %v", retained, err)
+	}
+}
+func TestManagedDNSPublicationCorruptLedgerFailsClosed(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	path := filepath.Join(root, managedDNSPublicationFileName)
+	if err := os.WriteFile(path, []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err == nil {
+			t.Fatal("corrupt ledger accepted")
+		}
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal("ledger was quarantined and forgotten")
+	}
+	if guards.writes != 0 {
+		t.Fatal("mutated with corrupt ledger")
+	}
+}
+func TestManagedDNSPublicationRefreshesSnapshotInsideGate(t *testing.T) {
+	root, stale, rules, settings, routes, guards := publicationFixture(t)
+	addresses := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, stale, rules, "example.test", addresses, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	fresh := stale
+	fresh.Routes = append(append([]network.Route(nil), stale.Routes...), network.Route{InterfaceID: "target", Prefix: "203.0.113.7/32", NextHop: "192.0.2.1"})
+	var reads []bool
+	provider := func() (network.Snapshot, error) {
+		reads = append(reads, gateHeldByOther())
+		return fresh, nil
+	}
+	// A repeated question that is already prepared is verified without the gate,
+	// so a busy gate can no longer stall a steady-state answer.
+	adds, writes := routes.addCalls, guards.writes
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, stale, rules, "example.test", addresses, settings, routes, guards, provider); err != nil {
+		t.Fatal(err)
+	}
+	if routes.addCalls != adds || guards.writes != writes {
+		t.Fatalf("duplicate mutation: adds=%d writes=%d", routes.addCalls, guards.writes)
+	}
+	// A new address must be installed from a snapshot read under the gate; a
+	// pre-gate snapshot could carry an adapter identity that already changed.
+	reads = reads[:0]
+	adds, writes = routes.addCalls, guards.writes
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, stale, rules, "example.test", publicationAddresses("203.0.113.8"), settings, routes, guards, provider); err != nil {
+		t.Fatal(err)
+	}
+	if len(reads) == 0 || !reads[len(reads)-1] {
+		t.Fatalf("mutation used a snapshot read outside the gate: %v", reads)
+	}
+	if routes.addCalls == adds || guards.writes == writes {
+		t.Fatalf("new address was not installed: adds=%d writes=%d", routes.addCalls, guards.writes)
+	}
+	// Candidate planning must also use the refreshed adapter identity.
+	fresh.Adapters = append([]network.Adapter(nil), stale.Adapters...)
+	fresh.Adapters[0].LUID++
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, stale, rules, "example.test", publicationAddresses("203.0.113.9"), settings, routes, guards, provider); err == nil {
+		t.Fatal("stale candidate identity accepted")
+	}
+}
+
+// gateHeldByOther reports whether the publication gate is currently taken, so a
+// snapshot provider can tell a read-only verification from a mutating read.
+func gateHeldByOther() bool {
+	unlock, ok := TryLockManagedDNSPublication()
+	if ok {
+		unlock()
+		return false
+	}
+	return true
+}
+
+func TestManagedDNSPublicationSteadyStateConcurrentBurst(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	addresses := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", addresses, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	// A real snapshot lists the dedicated route the first answer installed; the
+	// fixture must describe that state or the prepared check cannot pass.
+	published := s
+	published.Routes = append(append([]network.Route(nil), s.Routes...), network.Route{InterfaceID: "target", Prefix: "203.0.113.7/32", NextHop: "192.0.2.1"})
+	// A health check flushes the kernel cache and then asks every rule domain at
+	// once, while the apply or refresh it triggered still holds the gate.
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		t.Fatal("gate already taken")
+	}
+	defer unlock()
+	const queries = 8
+	var wg sync.WaitGroup
+	errs := make([]error, queries)
+	started := time.Now()
+	for i := 0; i < queries; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			errs[i] = publishManagedDNSAddressesWithOperators(ctx, root, published, rules, "example.test", addresses, settings, routes, guards)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("burst query %d failed: %v", i, err)
+		}
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("burst verification serialized for %v", elapsed)
+	}
+}
+
+func TestManagedDNSPublicationSteadyStateIgnoresBusyGate(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	addresses := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", addresses, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	published := s
+	published.Routes = append(append([]network.Route(nil), s.Routes...), network.Route{InterfaceID: "target", Prefix: "203.0.113.7/32", NextHop: "192.0.2.1"})
+	// Held by an apply or health check that will not finish within the query
+	// deadline: the prepared answer must still be served instead of timing out.
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		t.Fatal("gate already taken")
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	adds, writes := routes.addCalls, guards.writes
+	if err := publishManagedDNSAddressesWithOperators(ctx, root, published, rules, "example.test", addresses, settings, routes, guards); err != nil {
+		t.Fatalf("prepared answer blocked by busy gate: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("steady-state verification waited for the gate: %v", elapsed)
+	}
+	if routes.addCalls != adds || guards.writes != writes {
+		t.Fatal("steady-state verification mutated state")
+	}
+}
+
+func TestManagedDNSPublicationSnapshotFailureReleasesGate(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	failed := errors.New("snapshot failed")
+	provider := func() (network.Snapshot, error) { return network.Snapshot{}, failed }
+	err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards, provider)
+	if !errors.Is(err, failed) {
+		t.Fatalf("error=%v", err)
+	}
+	if routes.addCalls != 0 || guards.writes != 0 {
+		t.Fatal("mutation after failed snapshot")
+	}
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		t.Fatal("snapshot failure leaked publication gate")
+	}
+	unlock()
+}
+
+func TestManagedDNSPublicationRollbackDoesNotRestoreLedgerFile(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	tx, err := beginApplyTransaction(root, []string{managedDNSPublicationFileName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	_ = tx.Rollback(errors.New("apply failed"))
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 1 {
+		t.Fatalf("rollback erased ledger: %+v %v", state, err)
+	}
+}
+
+func TestManagedDNSPublicationWaitsForBusyGate(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		t.Fatal("gate busy")
+	}
+	var once sync.Once
+	release := func() { once.Do(unlock) }
+	defer release()
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		release()
+		close(released)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := publishManagedDNSAddressesWithOperators(ctx, root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err != nil {
+		t.Fatalf("waited publication failed: %v", err)
+	}
+	<-released
+	if guards.writes == 0 || routes.addCalls == 0 {
+		t.Fatalf("waited publication skipped mutations: writes=%d adds=%d", guards.writes, routes.addCalls)
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 1 || !state.Entries[0].Prepared {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	if unlock, ok := TryLockManagedDNSPublication(); !ok {
+		t.Fatal("waited publication leaked gate")
+	} else {
+		unlock()
+	}
+}
+
+func TestManagedDNSPublicationBusyGateDeadlineFailsClosed(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	unlock, ok := TryLockManagedDNSPublication()
+	if !ok {
+		t.Fatal("gate busy")
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	err := publishManagedDNSAddressesWithOperators(ctx, root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+	if guards.writes != 0 || routes.addCalls != 0 || routes.deleteCalls != 0 || routes.forceDeleteCalls != 0 {
+		t.Fatalf("mutated while gate stayed busy: writes=%d adds=%d deletes=%d force=%d", guards.writes, routes.addCalls, routes.deleteCalls, routes.forceDeleteCalls)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, managedDNSPublicationFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("published ledger written while gate stayed busy: %v", statErr)
+	}
+}

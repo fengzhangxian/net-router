@@ -1,15 +1,141 @@
 package app
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 )
+
+// normalizeAdditionalDirectExclusions validates before saving, preserving the
+// original line numbers in errors. Blank lines are allowed; wildcards/URLs are not.
+func normalizeAdditionalDirectExclusions(value string) (string, error) {
+	entries := []string{}
+	for index, line := range strings.Split(value, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		invalid := func() (string, error) {
+			return "", fmt.Errorf("第 %d 行：请填写有效 IP、CIDR 或域名；不支持默认路由及 /1 超宽网段", index+1)
+		}
+		if addr, err := netip.ParseAddr(line); err == nil {
+			if !usableDirectAddress(addr) || addr.Zone() != "" {
+				return invalid()
+			}
+			addr = addr.Unmap()
+			line = netip.PrefixFrom(addr, addr.BitLen()).String()
+		} else if prefix, err := netip.ParsePrefix(line); err == nil {
+			if prefix.Bits() <= 1 || !usableDirectAddress(prefix.Addr()) || prefix.Addr().Is4In6() {
+				return invalid()
+			}
+			line = prefix.Masked().String()
+		} else {
+			domain, err := normalizeDomainMatch(line)
+			if err != nil || len(domain) > 253 || strings.Contains(line, "*") || strings.ContainsAny(line, ":/\\\t") {
+				return invalid()
+			}
+			// An invalid dotted IP must not silently become a DNS query.
+			if strings.Trim(domain, "0123456789.") == "" {
+				return invalid()
+			}
+			line = domain
+		}
+		entries = append(entries, line)
+	}
+	return strings.Join(uniqueStrings(entries), "\n"), nil
+}
+
+// normalizeProxyTunnelSettings validates the operator-facing proxy discovery
+// fields. Shape checks only: whether the file exists is a runtime condition, so
+// a moved or not yet installed program must not make saved settings unloadable.
+func normalizeProxyTunnelSettings(settings AppSettings) (AppSettings, error) {
+	settings.ProxyTunnelInterface = strings.TrimSpace(settings.ProxyTunnelInterface)
+	if len([]rune(settings.ProxyTunnelInterface)) > 128 {
+		return AppSettings{}, errors.New("代理隧道接口不能超过 128 个字符")
+	}
+	if strings.ContainsAny(settings.ProxyTunnelInterface, "\r\n\t") {
+		return AppSettings{}, errors.New("代理隧道接口不能包含换行或制表符")
+	}
+	settings.ProxyExecutableName = strings.TrimSpace(settings.ProxyExecutableName)
+	if name := settings.ProxyExecutableName; name != "" {
+		if strings.ContainsAny(name, `\/:*?"<>|`) || strings.HasSuffix(name, ".") {
+			return AppSettings{}, errors.New("代理程序文件名只能写文件名，不能包含路径")
+		}
+		if !strings.EqualFold(filepath.Ext(name), ".exe") {
+			return AppSettings{}, errors.New("代理程序文件名必须以 .exe 结尾")
+		}
+	}
+	settings.ProxyExecutablePath = strings.TrimSpace(settings.ProxyExecutablePath)
+	if path := settings.ProxyExecutablePath; path != "" {
+		if !filepath.IsAbs(path) {
+			return AppSettings{}, errors.New("代理程序路径必须是绝对路径")
+		}
+		if !strings.EqualFold(filepath.Ext(path), ".exe") {
+			return AppSettings{}, errors.New("代理程序路径必须以 .exe 结尾")
+		}
+		if len([]rune(path)) > 260 {
+			return AppSettings{}, errors.New("代理程序路径过长")
+		}
+	}
+	settings.ProxyDataDirectory = strings.TrimSpace(settings.ProxyDataDirectory)
+	if dir := settings.ProxyDataDirectory; dir != "" {
+		if strings.ContainsAny(dir, "\r\n\t") {
+			return AppSettings{}, errors.New("代理程序数据目录不能包含换行或制表符")
+		}
+		if !filepath.IsAbs(dir) {
+			return AppSettings{}, errors.New("代理程序数据目录必须是绝对路径")
+		}
+		if len([]rune(dir)) > 260 {
+			return AppSettings{}, errors.New("代理程序数据目录过长")
+		}
+	}
+	return settings, nil
+}
+
+// normalizeDiagnosticsSettings validates the diagnostic targets. They are
+// operator-configurable because the built-in hosts are only convenient
+// defaults and may be blocked in some networks.
+func normalizeDiagnosticsSettings(settings AppSettings) (AppSettings, error) {
+	settings.DiagnosticsDNSHost = strings.TrimSpace(settings.DiagnosticsDNSHost)
+	settings.DiagnosticsMTUHost = strings.TrimSpace(settings.DiagnosticsMTUHost)
+	for _, host := range []string{settings.DiagnosticsDNSHost, settings.DiagnosticsMTUHost} {
+		if host == "" {
+			continue
+		}
+		if strings.ContainsAny(host, "/\\ \t\r\n") || strings.Contains(host, "://") {
+			return AppSettings{}, errors.New("诊断目标主机只填写域名或 IP，不要包含协议、路径或空格")
+		}
+		if len([]rune(host)) > 253 {
+			return AppSettings{}, errors.New("诊断目标主机过长")
+		}
+	}
+	for key, value := range map[string]*string{
+		"代理延迟测试地址": &settings.DiagnosticsDelayURL,
+		"测速地址":     &settings.DiagnosticsSpeedURL,
+	} {
+		*value = strings.TrimSpace(*value)
+		if *value == "" {
+			continue
+		}
+		parsed, err := url.Parse(*value)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return AppSettings{}, errors.New(key + "必须是 http 或 https 地址")
+		}
+	}
+	return settings, nil
+}
 
 // settingsIssue is one inline validation problem on the settings page.
 type settingsIssue struct {
@@ -55,6 +181,21 @@ func (a *App) settingsDraft() AppSettings {
 	draft.ProtectProxyEgress = a.protectProxyEgress
 	draft.BlockIPv6Egress = a.blockIPv6Egress
 	draft.TargetGuardEnabled = a.targetGuard
+	managedDNS := draft.ManagedDNS
+	managedDNS.Enabled = a.managedDNS
+	managedDNS.ListenAddress = strings.TrimSpace(a.managedDNSListen)
+	if managedDNS.Enabled {
+		if managedDNS.QueryTimeoutMilliseconds <= 0 {
+			managedDNS.QueryTimeoutMilliseconds = 3000
+		}
+		if managedDNS.MaxConcurrent <= 0 {
+			managedDNS.MaxConcurrent = 64
+		}
+		if managedDNS.MaxPublishedAddresses <= 0 {
+			managedDNS.MaxPublishedAddresses = 1024
+		}
+	}
+	draft.ManagedDNS = managedDNS
 	draft.AutoStartFlClash = a.autoStartFlClash
 	draft.FlClashExePath = strings.TrimSpace(a.flClashExePath)
 	draft.AutoConnectWifi = a.autoConnectWifi
@@ -68,6 +209,18 @@ func (a *App) settingsDraft() AppSettings {
 		draft.ConfigurationHistoryLimit = -1
 	}
 	draft.ProfileOverrides = strings.TrimSpace(a.profileOverrides)
+	draft.AdditionalDirectExclusions = a.additionalDirectExclusions
+	if normalized, err := normalizeAdditionalDirectExclusions(draft.AdditionalDirectExclusions); err == nil {
+		draft.AdditionalDirectExclusions = normalized
+	}
+	draft.ProxyTunnelInterface = strings.TrimSpace(a.proxyTunnelInterface)
+	draft.ProxyExecutablePath = strings.TrimSpace(a.proxyExecutablePath)
+	draft.ProxyExecutableName = strings.TrimSpace(a.proxyExecutableName)
+	draft.ProxyDataDirectory = strings.TrimSpace(a.proxyDataDirectory)
+	draft.DiagnosticsDNSHost = strings.TrimSpace(a.diagnosticsDNSHost)
+	draft.DiagnosticsDelayURL = strings.TrimSpace(a.diagnosticsDelayURL)
+	draft.DiagnosticsMTUHost = strings.TrimSpace(a.mtuHost)
+	draft.DiagnosticsSpeedURL = strings.TrimSpace(a.speedURL)
 	draft.TunMTU = 0
 	if raw := strings.TrimSpace(a.tunMTU); raw != "" {
 		if mtu, err := strconv.Atoi(raw); err == nil {
@@ -102,6 +255,21 @@ func (a *App) settingsValidation() []settingsIssue {
 			add(key, label, "不能超过 80 个字符")
 		}
 	}
+	if _, err := normalizeAdditionalDirectExclusions(a.additionalDirectExclusions); err != nil {
+		add("additionalDirectExclusions", "额外直连排除", err.Error())
+	}
+	if _, err := normalizeProxyTunnelSettings(AppSettings{
+		ProxyTunnelInterface: a.proxyTunnelInterface,
+		ProxyExecutablePath:  a.proxyExecutablePath,
+		ProxyExecutableName:  a.proxyExecutableName,
+		ProxyDataDirectory:   a.proxyDataDirectory,
+	}); err != nil {
+		add("proxyDiscovery", "代理隧道与程序", err.Error())
+	} else if path := strings.TrimSpace(a.proxyExecutablePath); path != "" {
+		if info, statErr := os.Stat(path); statErr != nil || info.IsDir() {
+			add("proxyDiscovery", "代理隧道与程序", "指定的代理程序不存在："+filepath.Base(path))
+		}
+	}
 	checkName("wiredName", "主有线显示名称", a.wiredDisplayName)
 	checkName("wifiName", "无线显示名称", a.wifiDisplayName)
 	checkName("wifiSSID", "自动连接 SSID", a.wifiAutoConnectSSID)
@@ -128,6 +296,23 @@ func (a *App) settingsValidation() []settingsIssue {
 	}
 	if len(a.profileOverrides) > 1<<20 {
 		add("profileOverrides", "配置覆盖 YAML", "不能超过 1 MiB")
+	}
+	if _, err := normalizeDiagnosticsSettings(AppSettings{
+		DiagnosticsDNSHost:  a.diagnosticsDNSHost,
+		DiagnosticsDelayURL: a.diagnosticsDelayURL,
+		DiagnosticsMTUHost:  a.mtuHost,
+		DiagnosticsSpeedURL: a.speedURL,
+	}); err != nil {
+		add("diagnosticsTargets", "诊断目标", err.Error())
+	}
+	if a.managedDNS {
+		draft := a.settingsDraft().ManagedDNS
+		if _, err := normalizeManagedDNSSettings(draft); err != nil {
+			add("managedDNSListen", "域名解析代理监听地址", managedDNSListenMessage(draft.ListenAddress))
+		} else if a.managedDNSListenConflicts(draft.ListenAddress) {
+			_, port, _ := net.SplitHostPort(draft.ListenAddress)
+			add("managedDNSListen", "域名解析代理监听地址", "端口 "+port+" 已被其他程序占用，请更换端口或先关闭占用程序")
+		}
 	}
 	if a.companyDNSManual {
 		if value := strings.TrimSpace(a.companyDNS); value != "" {
@@ -278,4 +463,95 @@ func (a *App) tableCellColored(c *ui.Context, text string, color ui.Color) {
 		size, padding = 12, 0
 	}
 	ui.Text(c, text).FontSize(size).Padding(padding, 0).TextColor(color).SingleLine().Tooltip(text).Selectable()
+}
+
+// managedDNSListenMessage turns a normalizeManagedDNSSettings failure into
+// actionable Chinese copy. The validator itself stays English for logs; the
+// settings page only ever shows this message.
+func managedDNSListenMessage(address string) string {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return "请填写监听地址，例如 127.0.0.1:5359"
+	}
+	parsed, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return "请填写 IPv4 回环地址和固定端口，例如 127.0.0.1:5359"
+	}
+	if !parsed.Addr().Is4() || !parsed.Addr().IsLoopback() {
+		return "监听地址必须是本机 IPv4 回环地址（如 127.0.0.1）"
+	}
+	if parsed.Port() == 0 {
+		return "端口不能为 0，请填写 1-65535 的固定端口"
+	}
+	return "监听地址无效，请填写 IPv4 回环地址和固定端口"
+}
+
+// managedDNSListenConflicts reports whether the requested listen address is
+// already held by someone else on this machine. Our own managed DNS runtime is
+// not a conflict, so a saved address is skipped while it is listening.
+func (a *App) managedDNSListenConflicts(address string) bool {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return false
+	}
+	if active, _, _, ok := activeManagedDNSPolicy(a.engine.Store.Root); ok {
+		if strings.EqualFold(active.ManagedDNS.ListenAddress, address) {
+			return false
+		}
+	}
+	return managedDNSPortBusy(address)
+}
+
+const managedDNSPortProbeTTL = 2 * time.Second
+
+var managedDNSPortProbes = struct {
+	sync.Mutex
+	at      time.Time
+	address string
+	busy    bool
+}{}
+
+func managedDNSPortBusy(address string) bool {
+	managedDNSPortProbes.Lock()
+	if managedDNSPortProbes.address == address && time.Since(managedDNSPortProbes.at) < managedDNSPortProbeTTL {
+		busy := managedDNSPortProbes.busy
+		managedDNSPortProbes.Unlock()
+		return busy
+	}
+	managedDNSPortProbes.Unlock()
+	busy := probeManagedDNSPort(address)
+	managedDNSPortProbes.Lock()
+	managedDNSPortProbes.at = time.Now()
+	managedDNSPortProbes.address = address
+	managedDNSPortProbes.busy = busy
+	managedDNSPortProbes.Unlock()
+	return busy
+}
+
+// probeManagedDNSPort binds TCP and UDP like the managed DNS server does, so a
+// half-occupied port is reported too.
+func probeManagedDNSPort(address string) bool {
+	addr, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return false
+	}
+	tcp, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(addr))
+	if err != nil {
+		return true
+	}
+	defer tcp.Close()
+	udp, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return true
+	}
+	udp.Close()
+	return false
+}
+
+func resetManagedDNSPortProbeCache() {
+	managedDNSPortProbes.Lock()
+	managedDNSPortProbes.at = time.Time{}
+	managedDNSPortProbes.address = ""
+	managedDNSPortProbes.busy = false
+	managedDNSPortProbes.Unlock()
 }

@@ -38,6 +38,28 @@ func profileOptions() ProfileOptions {
 	}
 }
 
+func TestTransformProfileDisablesPersistedFakeIPLeases(t *testing.T) {
+	raw := "profile:\n  store-selected: true\n  store-fake-ip: true\n" + sampleProfile
+	out, _, err := TransformProfile([]byte(raw), profileOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err = yaml.Unmarshal(out, &m); err != nil {
+		t.Fatal(err)
+	}
+	profile, ok := m["profile"].(map[string]any)
+	if !ok {
+		t.Fatalf("generated profile lost its profile mapping: %v", m["profile"])
+	}
+	if value, exists := profile["store-fake-ip"]; !exists || value != false {
+		t.Fatalf("store-fake-ip must be false, got %v", value)
+	}
+	if profile["store-selected"] != true {
+		t.Fatalf("existing profile field was changed: %v", profile)
+	}
+}
+
 func TestProfilePreservesRulesAndCredentials(t *testing.T) {
 	out, s, err := TransformProfile([]byte(sampleProfile), profileOptions())
 	if err != nil {
@@ -47,8 +69,12 @@ func TestProfilePreservesRulesAndCredentials(t *testing.T) {
 	if err = yaml.Unmarshal(out, &m); err != nil {
 		t.Fatal(err)
 	}
-	if s.Nodes != 2 || s.Bound != 1 || s.Groups != 1 || s.Rules < 3 || s.Exclusions != 4 {
+	if s.Nodes != 2 || s.Bound != 1 || s.Groups != 1 || s.Rules < 3 || s.Exclusions != 5 {
 		t.Fatalf("unexpected counts: %+v", s)
+	}
+	excluded := strings.Join(stringSlice(m["tun"].(map[string]any)["route-exclude-address"]), "\n")
+	if !strings.Contains(excluded, "192.168.30.1/32") {
+		t.Fatalf("company DNS must stay outside the tunnel: %s", excluded)
 	}
 	nodes := m["proxies"].([]any)
 	proxy := nodes[0].(map[string]any)
@@ -186,5 +212,91 @@ func TestExportNeverOverwritesAndKeepsSource(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "interface-name") {
 		t.Fatal("source unexpectedly patched")
+	}
+}
+
+func TestTransformProfileForcesRuleDoHPolicyOverSourceDNS(t *testing.T) {
+	raw := `mixed-port: 7890
+proxies:
+  - {name: overseas, type: vless, server: example.com, port: 443, uuid: test-only}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [overseas]}
+rules:
+  - MATCH,PROXY
+dns:
+  nameserver:
+    - https://cloudflare-dns.com/dns-query#DNS故障切换
+    - https://dns.google/dns-query#DNS故障切换
+  nameserver-policy:
+    +.chatgpt.com: [https://cloudflare-dns.com/dns-query#DNS故障切换]
+  fake-ip-filter: [localhost]
+`
+	options := profileOptions()
+	domains := []string{
+		"one.example.com", "two.example.com", "three.example.com", "four.example.com",
+		"five.example.com", "six.example.com", "seven.example.com",
+	}
+	for _, domain := range domains {
+		options.RouteRules = append(options.RouteRules, RouteRule{
+			ID: domain, Match: domain, Kind: "domain", Enabled: true, TargetID: "vpn", TargetName: "OpenVPN",
+		})
+	}
+	out, _, err := TransformProfile([]byte(raw), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err = yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	dns := parsed["dns"].(map[string]any)
+	policy := dns["nameserver-policy"].(map[string]any)
+	for _, domain := range domains {
+		value, ok := policy["+."+domain].([]any)
+		if !ok || len(value) == 0 || value[0] != "192.168.30.1#DIRECT" {
+			t.Fatalf("rule domain %s did not get the company resolver: %v", domain, policy["+."+domain])
+		}
+	}
+	if value, ok := policy["+.chatgpt.com"].([]any); !ok || len(value) != 1 || value[0] != "https://cloudflare-dns.com/dns-query#DNS故障切换" {
+		t.Fatalf("unrelated source policy was overwritten: %v", policy["+.chatgpt.com"])
+	}
+	filters := stringSlice(dns["fake-ip-filter"])
+	for _, domain := range domains {
+		if !containsString(filters, "+."+domain) {
+			t.Fatalf("rule domain %s missing from fake-IP filter: %v", domain, filters)
+		}
+	}
+}
+
+func TestRuleDNSResolversFallsBackToDoHOnlyWithoutCompanyDNS(t *testing.T) {
+	value := ruleDNSResolvers("", "")
+	if len(value) != 1 || value[0] != defaultRuleDoH+"#DIRECT" {
+		t.Fatalf("unexpected fallback resolver: %v", value)
+	}
+}
+
+func TestTransformProfileUsesCompanyDNSForRuleWithoutOwnResolver(t *testing.T) {
+	options := profileOptions()
+	options.CompanyDNS = "10.0.0.53"
+	options.RouteRules = []RouteRule{{
+		ID: "intranet", Match: "intranet.example", Kind: "domain", Enabled: true,
+		TargetID: "vpn", TargetName: "OpenVPN",
+	}}
+	out, _, err := TransformProfile([]byte(sampleProfile), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err = yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	dns := parsed["dns"].(map[string]any)
+	policy := dns["nameserver-policy"].(map[string]any)
+	value, ok := policy["+.intranet.example"].([]any)
+	if !ok || len(value) != 1 || value[0] != "10.0.0.53#DIRECT" {
+		t.Fatalf("empty rule DNS did not use the company resolver: %v", policy["+.intranet.example"])
+	}
+	if strings.Contains(string(out), "alidns") {
+		t.Fatal("company resolver was overwritten by the public DoH fallback")
 	}
 }

@@ -22,6 +22,17 @@ func TestTargetGuardRealWFP(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("target guard native layout is 64-bit only")
 	}
+	// The smoke test writes the shared provider/sublayer directly, so it must
+	// own the same machine-wide lock the application uses.
+	resource, acquired, err := acquireNetworkResourceGuard()
+	if err != nil || !acquired {
+		t.Fatalf("shared network resources are owned by another Net Router instance: %v", err)
+	}
+	restore := installNetworkResourceState(resource, "")
+	t.Cleanup(func() {
+		restore()
+		resource.Close()
+	})
 	op := windowsTargetGuardOperator{}
 	spec := targetGuardFilter{RuleID: "smoke", Prefix: netip.MustParsePrefix("203.0.113.7/32")}
 	if err := op.Replace([]targetGuardFilter{spec}); err != nil {

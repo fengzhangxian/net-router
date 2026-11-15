@@ -2,23 +2,62 @@ package app
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
 	"net-router/internal/network"
 )
+
+// Built-in diagnostic targets. They are only fallbacks: every one of them can
+// be overridden in settings so no particular host is baked into behaviour.
+const (
+	defaultDiagnosticsDNSHost   = "www.baidu.com"
+	defaultDiagnosticsDelayURL  = "https://www.gstatic.com/generate_204"
+	defaultDiagnosticsMTUHost   = "www.baidu.com"
+	defaultDiagnosticsSpeedURL  = "https://speed.cloudflare.com/__down?bytes=5000000"
+)
+
+func diagnosticsDNSHost(settings AppSettings) string {
+	if host := strings.TrimSpace(settings.DiagnosticsDNSHost); host != "" {
+		return host
+	}
+	return defaultDiagnosticsDNSHost
+}
+
+func diagnosticsDelayURL(settings AppSettings) string {
+	if target := strings.TrimSpace(settings.DiagnosticsDelayURL); target != "" {
+		return target
+	}
+	return defaultDiagnosticsDelayURL
+}
+
+func diagnosticsMTUHost(settings AppSettings) string {
+	if host := strings.TrimSpace(settings.DiagnosticsMTUHost); host != "" {
+		return host
+	}
+	return defaultDiagnosticsMTUHost
+}
+
+func diagnosticsSpeedURL(settings AppSettings) string {
+	if target := strings.TrimSpace(settings.DiagnosticsSpeedURL); target != "" {
+		return target
+	}
+	return defaultDiagnosticsSpeedURL
+}
 
 type DiagnosticItem struct {
 	Name   string
@@ -50,7 +89,7 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 		checkAdapter(&report, snapshot, "备用无线", scheme.WifiID)
 	}
 	checkIPv6(&report, dataRoot, snapshot, scheme, settings)
-	checkDNS(&report, snapshot, scheme)
+	checkDNS(&report, snapshot, scheme, settings)
 	checkManagedRoutes(&report, dataRoot, snapshot)
 	if err := checkFlClashController(dataRoot); err != nil {
 		add("FlClash 控制器", "warn", err.Error())
@@ -120,7 +159,8 @@ func checkIPv6(report *DiagnosticReport, dataRoot string, snapshot network.Snaps
 	report.Items = append(report.Items, DiagnosticItem{Name: "IPv6 出口", Status: "warn", Detail: "存在 IPv6 直连风险（仅依据路由表）：" + detail})
 }
 
-func checkDNS(report *DiagnosticReport, snapshot network.Snapshot, scheme *DesktopScheme) {
+func checkDNS(report *DiagnosticReport, snapshot network.Snapshot, scheme *DesktopScheme, settings AppSettings) {
+	probeHost := diagnosticsDNSHost(settings)
 	ids := []string{}
 	if scheme != nil {
 		ids = append(ids, scheme.WiredID, scheme.WifiID)
@@ -139,14 +179,14 @@ func checkDNS(report *DiagnosticReport, snapshot network.Snapshot, scheme *Deskt
 			continue
 		}
 		checked++
-		lookup, elapsed, err := lookupWithDNS("www.baidu.com", server)
+		lookup, elapsed, err := lookupWithDNS(probeHost, server)
 		if err != nil {
 			report.Items = append(report.Items, DiagnosticItem{Name: "DNS · " + adapter.Name, Status: "error",
 				Detail: fmt.Sprintf("%s 解析失败：%v（%s）；查询未绑定网卡", server, err, elapsed)})
 			continue
 		}
 		report.Items = append(report.Items, DiagnosticItem{Name: "DNS · " + adapter.Name, Status: "ok",
-			Detail: fmt.Sprintf("%s 解析 www.baidu.com → %s（%s）；请求未绑定 %s 网卡", server, strings.Join(lookup, ","), elapsed, adapter.Name)})
+			Detail: fmt.Sprintf("%s 解析 %s → %s（%s）；请求未绑定 %s 网卡", server, probeHost, strings.Join(lookup, ","), elapsed, adapter.Name)})
 	}
 	if checked == 0 {
 		report.Items = append(report.Items, DiagnosticItem{Name: "DNS", Status: "warn", Detail: "没有可用的 IPv4 DNS 服务器"})
@@ -232,18 +272,110 @@ func probeDownloadWithProxy(ctx context.Context, targetURL string, limit int64, 
 	return result
 }
 
-// runMTUPing sends one DF ping of the given packet size. The console window
-// is hidden: this runs from the GUI and would otherwise flash a window per
-// probe step.
-func runMTUPing(ctx context.Context, host string, mtu int) ([]byte, error) {
-	// Windows ping -l specifies ICMP payload bytes, excluding the 20-byte
-	// IPv4 header and 8-byte ICMP header.
-	command := exec.CommandContext(ctx, "ping.exe", "-n", "1", "-w", "1500", "-f", "-l", strconv.Itoa(mtu-28), host)
-	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	return command.CombinedOutput()
+type mtuProbeOutcome uint8
+
+const (
+	mtuProbeReply mtuProbeOutcome = iota
+	mtuProbeTooBig
+	mtuProbeTimeout
+	mtuProbeUnreachable
+)
+
+const (
+	icmpStatusSuccess = 0
+	ipPacketTooBig    = 11009
+	wsaMessageSize    = 10040 // fragmentation required, reported by Winsock
+	ipRequestTimedOut = 11010
+)
+
+func classifyMTUStatus(status uint32) mtuProbeOutcome {
+	switch status {
+	case icmpStatusSuccess:
+		return mtuProbeReply
+	case ipPacketTooBig, wsaMessageSize:
+		return mtuProbeTooBig
+	case ipRequestTimedOut:
+		return mtuProbeTimeout
+	default:
+		return mtuProbeUnreachable
+	}
+}
+
+type icmpIPOptions struct {
+	TTL, TOS, Flags, OptionsSize uint8
+	OptionsData                  uintptr
+}
+
+type icmpEchoReply struct {
+	Address, Status, RoundTripTime uint32
+	DataSize, Reserved             uint16
+	Data                           uintptr
+	Options                        icmpIPOptions
+}
+
+// IcmpSendEcho2 returns IP_STATUS values, independent of console language.
+func runMTUPing(ctx context.Context, host string, mtu int) (mtuProbeOutcome, error) {
+	addresses, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	if err != nil {
+		return mtuProbeUnreachable, err
+	}
+	if len(addresses) == 0 {
+		return mtuProbeUnreachable, errors.New("no IPv4 address")
+	}
+	dll := windows.NewLazySystemDLL("iphlpapi.dll")
+	create, closeHandle, send := dll.NewProc("IcmpCreateFile"), dll.NewProc("IcmpCloseHandle"), dll.NewProc("IcmpSendEcho2")
+	for _, proc := range []*windows.LazyProc{create, closeHandle, send} {
+		if err := proc.Find(); err != nil {
+			return mtuProbeUnreachable, err
+		}
+	}
+	handle, _, err := create.Call()
+	if handle == ^uintptr(0) {
+		return mtuProbeUnreachable, err
+	}
+	defer closeHandle.Call(handle)
+	if err := ctx.Err(); err != nil {
+		return mtuProbeUnreachable, err
+	}
+	timeout := 1500 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < timeout {
+		timeout = time.Until(deadline)
+	}
+	if timeout <= 0 {
+		return mtuProbeUnreachable, context.DeadlineExceeded
+	}
+	if mtu <= 28 {
+		mtu = 29
+	}
+	payload := make([]byte, mtu-28)
+	reply := make([]byte, int(unsafe.Sizeof(icmpEchoReply{}))+len(payload)+8)
+	options := icmpIPOptions{TTL: 128, Flags: 2} // IP_FLAG_DF
+	count, _, callErr := send.Call(handle, 0, 0, 0,
+		uintptr(binary.LittleEndian.Uint32(addresses[0].To4())),
+		uintptr(unsafe.Pointer(&payload[0])), uintptr(len(payload)),
+		uintptr(unsafe.Pointer(&options)), uintptr(unsafe.Pointer(&reply[0])),
+		uintptr(len(reply)), uintptr(max(1, int(timeout/time.Millisecond))))
+	if err := ctx.Err(); err != nil {
+		return mtuProbeUnreachable, err
+	}
+	if count == 0 {
+		var code syscall.Errno
+		if errors.As(callErr, &code) {
+			outcome := classifyMTUStatus(uint32(code))
+			if outcome == mtuProbeTimeout || outcome == mtuProbeTooBig {
+				return outcome, nil
+			}
+		}
+		return mtuProbeUnreachable, callErr
+	}
+	return classifyMTUStatus((*icmpEchoReply)(unsafe.Pointer(&reply[0])).Status), nil
 }
 
 func ProbePathMTU(ctx context.Context, host string, min, max int) (int, error) {
+	return probePathMTU(ctx, host, min, max, runMTUPing)
+}
+
+func probePathMTU(ctx context.Context, host string, min, max int, probe func(context.Context, string, int) (mtuProbeOutcome, error)) (int, error) {
 	if min < 576 {
 		min = 576
 	}
@@ -254,13 +386,14 @@ func ProbePathMTU(ctx context.Context, host string, min, max int) (int, error) {
 	silentDrops := 0
 	for min <= max {
 		mtu := (min + max) / 2
-		output, err := runMTUPing(ctx, host, mtu)
-		decoded := decodeWindowsConsoleText(output)
-		text := strings.ToLower(decoded)
-		if err == nil && strings.Contains(text, "ttl=") {
+		outcome, err := probe(ctx, host, mtu)
+		if err != nil {
+			return 0, err
+		}
+		if outcome == mtuProbeReply {
 			best = mtu
 			min = mtu + 1
-		} else if strings.Contains(text, "fragment") || strings.Contains(text, "packet too big") || strings.Contains(text, "需要拆分") || strings.Contains(text, "必须拆分") {
+		} else if outcome == mtuProbeTooBig {
 			max = mtu - 1
 		} else {
 			if ctx.Err() != nil {
@@ -269,8 +402,17 @@ func ProbePathMTU(ctx context.Context, host string, min, max int) (int, error) {
 			// No reply: either a PMTU black hole silently dropped the large
 			// packet or the probe was lost. Retry once to tell a lost reply
 			// apart, then treat the size as too large and keep narrowing.
-			if retry, retryErr := runMTUPing(ctx, host, mtu); retryErr == nil &&
-				strings.Contains(strings.ToLower(decodeWindowsConsoleText(retry)), "ttl=") {
+			if outcome == mtuProbeUnreachable {
+				return 0, fmt.Errorf("ICMP destination unreachable: %s", host)
+			}
+			retry, retryErr := probe(ctx, host, mtu)
+			if retryErr != nil {
+				return 0, retryErr
+			}
+			if retry == mtuProbeUnreachable {
+				return 0, fmt.Errorf("ICMP destination unreachable: %s", host)
+			}
+			if retry == mtuProbeReply {
 				best = mtu
 				min = mtu + 1
 				continue
@@ -281,7 +423,7 @@ func ProbePathMTU(ctx context.Context, host string, min, max int) (int, error) {
 	}
 	if best == 0 {
 		if silentDrops > 0 {
-			return 0, fmt.Errorf("路径 MTU 探测无法判断（%s）：ping 未收到有效响应", host)
+			return 0, fmt.Errorf("路径 MTU 探测无法判断（%s）：ICMP 探测未收到有效响应", host)
 		}
 		return 0, fmt.Errorf("路径 MTU 探测失败（%s）", host)
 	}
@@ -341,7 +483,7 @@ func probeProxyDelay(dataRoot string) DiagnosticItem {
 		item.Detail = "未设置默认代理组，无法指定延迟测试目标"
 		return item
 	}
-	path := "/proxies/" + url.PathEscape(settings.DefaultProxyGroup) + "/delay?timeout=4000&url=" + url.QueryEscape("https://www.gstatic.com/generate_204")
+	path := "/proxies/" + url.PathEscape(settings.DefaultProxyGroup) + "/delay?timeout=4000&url=" + url.QueryEscape(diagnosticsDelayURL(settings))
 	var result struct {
 		Delay int `json:"delay"`
 	}
@@ -399,6 +541,9 @@ func (a *App) runSpeedProbe() {
 	}
 	a.diagnosticRunning = true
 	url := strings.TrimSpace(a.speedURL)
+	if url == "" {
+		url = diagnosticsSpeedURL(a.appSettings)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
@@ -448,6 +593,9 @@ func (a *App) runPathMTU() {
 	}
 	a.diagnosticRunning = true
 	host := strings.TrimSpace(a.mtuHost)
+	if host == "" {
+		host = diagnosticsMTUHost(a.appSettings)
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()

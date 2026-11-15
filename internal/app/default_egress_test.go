@@ -15,8 +15,8 @@ func egressTestSnapshot() network.Snapshot {
 		Adapters: []network.Adapter{
 			{ID: "wired", Name: "以太网", Kind: "Ethernet", Up: true, Metric: 25, Automatic: true},
 			{ID: "wifi", Name: "WLAN", Kind: "Wi-Fi", Up: true, Metric: 35, Automatic: true},
-			{ID: "vpn", Name: "WireGuard Tunnel", Kind: "Virtual", Up: true, Metric: 5, Automatic: true},
-			{ID: "vpn-noroute", Name: "Tailscale", Kind: "Virtual", Up: true, Metric: 5, Automatic: true},
+			{ID: "vpn", Name: "Secure Link", IfType: 53, Tunnel: true, Kind: "Virtual", Up: true, Metric: 5, Automatic: true},
+			{ID: "vpn-noroute", Name: "Remote Link", IfType: 53, Tunnel: true, Kind: "Virtual", Up: true, Metric: 5, Automatic: true},
 			{ID: "hyperv", Name: "vEthernet (Default Switch)", Kind: "Virtual", Up: true, Metric: 5, Automatic: true},
 		},
 		Routes: []network.Route{
@@ -74,7 +74,7 @@ func TestEffectiveEgressOrderKeepsPhysicalAheadOfVPN(t *testing.T) {
 
 func TestDefaultEgressRowsKeepOfflineIdentityByID(t *testing.T) {
 	snapshot := network.Snapshot{Adapters: []network.Adapter{
-		{ID: "new-id", Name: "WireGuard 新隧道", Kind: "Virtual", Up: true},
+		{ID: "new-id", Name: "新隧道", IfType: 53, Tunnel: true, Kind: "Virtual", Up: true},
 	}, Routes: []network.Route{{InterfaceID: "new-id", Prefix: "0.0.0.0/0", NextHop: "10.0.0.1"}}}
 	rows := DefaultEgressRows(snapshot, []EgressPreference{{ID: "old-id", Name: "WireGuard 旧隧道"}})
 	if len(rows) != 2 {

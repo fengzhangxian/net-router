@@ -32,10 +32,10 @@ type dot11SSID struct {
 
 type wlanConnectionParameters struct {
 	Mode             uint32
+	Profile          *uint16
 	SSID             *dot11SSID
+	DesiredBssidList unsafe.Pointer
 	BssType          uint32
-	DesiredBssidList *uint16
-	Security         unsafe.Pointer
 	Flags            uint32
 }
 
@@ -54,35 +54,34 @@ func wlanConnectProfile(interfaceGUID string, ssid string) error {
 		return err
 	}
 
-	negotiated := uint32(0)
-	opcodes := make([]uintptr, 64)
-	handleValue, _, callErr := procWlanOpenHandle.Call(
-		uintptr(wlanClientVersion2),
-		0,
-		uintptr(unsafe.Pointer(&opcodes[0])),
-		uintptr(unsafe.Pointer(&negotiated)),
+	for _, proc := range []*windows.LazyProc{procWlanOpenHandle, procWlanCloseHandle, procWlanConnect} {
+		if err := proc.Find(); err != nil {
+			return err
+		}
+	}
+	var negotiated uint32
+	var handle windows.Handle
+	result, _, _ := procWlanOpenHandle.Call(
+		uintptr(wlanClientVersion2), 0,
+		uintptr(unsafe.Pointer(&negotiated)), uintptr(unsafe.Pointer(&handle)),
 	)
-	handle := windows.Handle(uintptr(handleValue))
-	if handle == 0 {
-		return fmt.Errorf("无法打开无线接口：%v", callErr)
+	if result != 0 {
+		return fmt.Errorf("无法打开无线接口：%w", windows.Errno(result))
 	}
-	defer procWlanCloseHandle.Call(uintptr(handle))
-
-	ssidValue := dot11SSID{Length: uint32(len(ssid))}
-	copy(ssidValue.SSID[:], ssid)
-	params := wlanConnectionParameters{
-		Mode:    wlanConnectionModeProfile,
-		SSID:    &ssidValue,
-		BssType: dot11BssTypeAny,
+	defer procWlanCloseHandle.Call(uintptr(handle), 0)
+	profile, err := windows.UTF16PtrFromString(ssid)
+	if err != nil {
+		return err
 	}
-	result, _, connectErr := procWlanConnect.Call(
+	params := wlanConnectionParameters{Mode: wlanConnectionModeProfile, Profile: profile, BssType: dot11BssTypeAny}
+	result, _, _ = procWlanConnect.Call(
 		uintptr(handle),
 		uintptr(unsafe.Pointer(&guid)),
 		uintptr(unsafe.Pointer(&params)),
 		0,
 	)
 	if result != 0 {
-		return fmt.Errorf("无线连接请求被拒绝（错误码 %d）：%v", result, connectErr)
+		return fmt.Errorf("无线连接请求被拒绝（错误码 %d）：%w", result, windows.Errno(result))
 	}
 	return nil
 }

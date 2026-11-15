@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"strings"
 )
 
 type Adapter struct {
@@ -18,6 +17,9 @@ type Adapter struct {
 	LUID        uint64
 	Up          bool
 	Kind        string
+	IfType      uint32
+	Tunnel      bool
+	Loopback    bool
 	Addresses   []string
 	DNS         []string
 	Metric      uint32
@@ -145,14 +147,29 @@ func MakePriorityPlan(s Snapshot, wiredID, wifiID string) (PriorityPlan, error) 
 	}, nil
 }
 
-func IsVPN(name string) bool {
-	n := strings.ToLower(name)
-	for _, key := range []string{"openvpn", "tailscale", "nodebaby", "flclash", "wireguard", "tun"} {
-		if strings.Contains(n, key) {
-			return true
+// IsTunnel uses interface metadata only; display names never define roles.
+func IsTunnel(a Adapter) bool { return a.Tunnel || a.IfType == 53 }
+
+// classifyAdapter maps the reported interface type to the product's kind.
+// Interface type alone decides tunnels and loopback; the hardware flag keeps
+// software miniports that report a physical type (hypervisor switches, Wi-Fi
+// Direct stubs) out of the physical kinds.
+func classifyAdapter(ifType uint32, hardware bool) (kind string, tunnel, loopback bool) {
+	switch ifType {
+	case 53:
+		return "Virtual", true, false
+	case 24:
+		return "Virtual", false, true
+	case 6:
+		if hardware {
+			return "Ethernet", false, false
+		}
+	case 71:
+		if hardware {
+			return "Wi-Fi", false, false
 		}
 	}
-	return false
+	return "Virtual", false, false
 }
 
 func ValidateRoute(s Snapshot, r Route) error {
@@ -163,7 +180,7 @@ func ValidateRoute(s Snapshot, r Route) error {
 	if !a.Up {
 		return errors.New("所选网卡尚未连接")
 	}
-	if a.Kind == "Virtual" || IsVPN(a.Name) {
+	if a.Kind == "Virtual" || IsTunnel(a) {
 		return errors.New("此版本保护 VPN 和代理虚拟网卡，不在它们上增删路由")
 	}
 	prefix, err := netip.ParsePrefix(r.Prefix)

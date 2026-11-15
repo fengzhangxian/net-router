@@ -90,18 +90,33 @@ func TestDecideRoutePrefersLongestRuleAndShowsAdapter(t *testing.T) {
 	}
 }
 
-func TestDecideRouteExplainsFlClashPhysicalPath(t *testing.T) {
+func TestDecideRouteExplainsManagedTunnelPhysicalPath(t *testing.T) {
 	snapshot := fixture()
-	snapshot.Adapters = append(snapshot.Adapters, network.Adapter{ID: "flclash", Name: "FlClash", Kind: "Virtual", Up: true})
+	// The tunnel is recognised by its interface type and the injected
+	// predicate, not by its name, so a renamed adapter still works.
+	snapshot.Adapters = append(snapshot.Adapters, network.Adapter{ID: "tunnel", Name: "Private Link", Kind: "Virtual", IfType: 53, Tunnel: true, Up: true})
 	snapshot.Routes = append(snapshot.Routes, network.Route{
-		InterfaceID: "flclash", InterfaceName: "FlClash", Prefix: "128.0.0.0/1", NextHop: "0.0.0.0", Metric: 1,
+		InterfaceID: "tunnel", InterfaceName: "Private Link", Prefix: "128.0.0.0/1", NextHop: "0.0.0.0", Metric: 1,
 	})
-	decisions, err := DecideRoute(snapshot, "203.0.113.20", nil, nil, nil)
+	policy := RouteQueryPolicy{ManagedTunnel: func(adapter network.Adapter) bool { return adapter.ID == "tunnel" }}
+	decisions, err := DecideRouteWithPolicy(snapshot, "203.0.113.20", nil, policy, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if decisions[0].Adapter != "FlClash" || !strings.Contains(decisions[0].Line, "FlClash") || !strings.Contains(decisions[0].Line, "WLAN") {
+	if decisions[0].Adapter != "Private Link" || !strings.Contains(decisions[0].Line, "代理物理出口 → ") {
 		t.Fatalf("decision=%+v", decisions[0])
+	}
+	if !strings.Contains(decisions[0].Line, "Ethernet") && !strings.Contains(decisions[0].Line, "WLAN") {
+		t.Fatalf("physical egress not named: %+v", decisions[0])
+	}
+	// Without the managed-tunnel predicate the same adapter stays a plain
+	// tunnel line instead of claiming a physical egress.
+	plain, err := DecideRoute(snapshot, "203.0.113.20", nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain[0].Line, "代理物理出口") {
+		t.Fatalf("unmanaged tunnel reported as managed: %+v", plain[0])
 	}
 }
 

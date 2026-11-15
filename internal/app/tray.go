@@ -24,6 +24,7 @@ func (a *App) quit() {
 		return
 	}
 	a.quitting = true
+	a.stopAutoApplyRetry()
 	if a.tray != nil {
 		a.tray.Destroy()
 		a.tray = nil

@@ -604,32 +604,51 @@ func (a *App) ipv6GuardValue() string {
 	return "已启用"
 }
 
-func (a *App) ipv6GuardDetail() string {
+type ipv6GuardAction uint8
+
+const (
+	ipv6GuardDisabled ipv6GuardAction = iota
+	ipv6GuardNoRoutes
+	ipv6GuardRoutesRemoved
+	ipv6GuardDiscoveryDisabled
+)
+
+func (a *App) currentIPv6GuardAction() ipv6GuardAction {
 	if !a.blockIPv6Egress {
+		return ipv6GuardDisabled
+	}
+	state, exists, _ := peekIPv6EgressGuardState(filepath.Join(a.engine.Store.Root, ipv6EgressGuardFileName))
+	if exists && state.active() {
+		if len(state.Routes) > 0 {
+			return ipv6GuardRoutesRemoved
+		}
+		return ipv6GuardDiscoveryDisabled
+	}
+	return ipv6GuardNoRoutes
+}
+
+func (a *App) ipv6GuardDetail() string {
+	switch a.currentIPv6GuardAction() {
+	case ipv6GuardDisabled:
 		return "IPv6 默认路由未改动"
-	}
-	if strings.Contains(a.ipv6GuardStatus, "已移除") {
+	case ipv6GuardRoutesRemoved:
 		return "已移除默认路由并关闭 IPv6 路由发现"
-	}
-	if strings.Contains(a.ipv6GuardStatus, "已阻止") {
+	case ipv6GuardDiscoveryDisabled:
 		return "已关闭 IPv6 路由发现，系统不会再安装默认路由"
+	default:
+		return "当前无 IPv6 默认路由"
 	}
-	return "当前无 IPv6 默认路由"
 }
 
 func (a *App) refreshIPv6GuardStatus() {
-	if !a.blockIPv6Egress {
+	switch a.currentIPv6GuardAction() {
+	case ipv6GuardDisabled:
 		a.ipv6GuardStatus = "已关闭"
-		return
-	}
-	state, exists, _ := peekIPv6EgressGuardState(filepath.Join(a.engine.Store.Root, ipv6EgressGuardFileName))
-	if exists && state.active() && len(state.Routes) > 0 {
+	case ipv6GuardRoutesRemoved:
 		a.ipv6GuardStatus = "已启用 · 已移除 IPv6 默认路由"
-		return
-	}
-	if exists && state.active() {
+	case ipv6GuardDiscoveryDisabled:
 		a.ipv6GuardStatus = "已启用 · 已关闭 IPv6 路由发现"
-		return
+	default:
+		a.ipv6GuardStatus = "已启用 · 当前无 IPv6 默认路由"
 	}
-	a.ipv6GuardStatus = "已启用 · 当前无 IPv6 默认路由"
 }

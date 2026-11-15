@@ -27,7 +27,7 @@ const providerCacheDir = "provider-cache"
 // providerServerCandidates 返回所有 proxy-providers 中节点的 server 字段。
 // HTTP provider 拉取成功时写入本地缓存；拉取失败时依次回退到 provider 的 path
 // （FlClash 自己的缓存文件）和 NetRouter 的本地缓存，避免断网时漏掉节点出口。
-func providerServerCandidates(root []byte, dataRoot string) []string {
+func providerServerCandidates(root []byte, dataRoot, providerDir string) []string {
 	var doc yaml.Node
 	if err := yaml.NewDecoder(bytes.NewReader(root)).Decode(&doc); err != nil || len(doc.Content) == 0 {
 		return nil
@@ -48,7 +48,7 @@ func providerServerCandidates(root []byte, dataRoot string) []string {
 		wg.Add(1)
 		go func(index int, node *yaml.Node) {
 			defer wg.Done()
-			results[index] = loadProviderServers(node, dataRoot)
+			results[index] = loadProviderServers(node, dataRoot, providerDir)
 		}(index, node)
 	}
 	wg.Wait()
@@ -91,7 +91,7 @@ func recordProviderFetch(link string, err error) {
 	delete(providerFailures.until, link)
 }
 
-func loadProviderServers(provider *yaml.Node, dataRoot string) []string {
+func loadProviderServers(provider *yaml.Node, dataRoot, providerDir string) []string {
 	if provider == nil || provider.Kind != yaml.MappingNode {
 		return nil
 	}
@@ -116,7 +116,7 @@ func loadProviderServers(provider *yaml.Node, dataRoot string) []string {
 			}
 		}
 	}
-	for _, candidate := range providerPathCandidates(strings.TrimSpace(fieldValue(provider, "path")), dataRoot) {
+	for _, candidate := range providerPathCandidates(strings.TrimSpace(fieldValue(provider, "path")), dataRoot, providerDir) {
 		if raw, err := readProviderFile(candidate); err == nil {
 			if servers := proxyServersFromDocument(raw); len(servers) > 0 {
 				return servers
@@ -131,7 +131,12 @@ func loadProviderServers(provider *yaml.Node, dataRoot string) []string {
 	return nil
 }
 
-func providerPathCandidates(path, dataRoot string) []string {
+// legacyProviderDataDir is the data directory used by the proxy program we
+// integrate with by default. It is only a last-resort fallback: operators who
+// run another build point ProxyDataDirectory at their own directory.
+var legacyProviderDataDir = []string{"com.follow", "clash"}
+
+func providerPathCandidates(path, dataRoot, providerDir string) []string {
 	if path == "" {
 		return nil
 	}
@@ -139,11 +144,24 @@ func providerPathCandidates(path, dataRoot string) []string {
 		return []string{path}
 	}
 	candidates := []string{}
+	seen := map[string]bool{}
+	add := func(candidate string) {
+		if candidate == "" || seen[candidate] {
+			return
+		}
+		seen[candidate] = true
+		candidates = append(candidates, candidate)
+	}
+	if providerDir != "" {
+		add(filepath.Join(providerDir, path))
+	}
 	if dataRoot != "" {
-		candidates = append(candidates, filepath.Join(dataRoot, path))
+		add(filepath.Join(dataRoot, path))
 	}
 	if appData := os.Getenv("APPDATA"); appData != "" {
-		candidates = append(candidates, filepath.Join(appData, "com.follow", "clash", path))
+		parts := append([]string{}, legacyProviderDataDir...)
+		parts = append(parts, path)
+		add(filepath.Join(append([]string{appData}, parts...)...))
 	}
 	return candidates
 }

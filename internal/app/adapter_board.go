@@ -13,24 +13,27 @@ import (
 
 // adapterBoardState belongs to one App; no process-global UI state is retained.
 type adapterBoardState struct {
-	List          bool
-	Filter        string
-	Source        string
-	Expanded      map[string]bool
-	Hidden        map[string]bool
-	Sort          int
-	HiddenTab     bool
-	NewTarget     string
-	ShowTools     bool
-	ShowAll       bool
-	RowPages      map[string]int
-	RoutePages    map[string]int
-	RoutesOpen    map[string]bool
-	AddOpen       map[string]bool
-	AddTarget     map[string]*string
-	AddError      map[string]string
-	OfflineChoice string
-	BackupChoice  string
+	// IsManagedTunnel excludes the application's own proxy tunnel from bindings.
+	// A nil predicate leaves all type-qualified tunnels eligible.
+	IsManagedTunnel func(network.Adapter) bool
+	List            bool
+	Filter          string
+	Source          string
+	Expanded        map[string]bool
+	Hidden          map[string]bool
+	Sort            int
+	HiddenTab       bool
+	NewTarget       string
+	ShowTools       bool
+	ShowAll         bool
+	RowPages        map[string]int
+	RoutePages      map[string]int
+	RoutesOpen      map[string]bool
+	AddOpen         map[string]bool
+	AddTarget       map[string]*string
+	AddError        map[string]string
+	OfflineChoice   string
+	BackupChoice    string
 }
 
 // ensureCardMaps initializes the per-card form state. The maps stay lazily
@@ -113,61 +116,32 @@ func buildAdapterBoard(snapshot network.Snapshot, rules []RouteRule) []adapterBo
 	return groups
 }
 
-// isAdapterBoardTarget reports whether a rule may be bound to the adapter.
-// Physical, Wi-Fi and VPN egress adapters qualify; loopback, proxy TUN
-// (FlClash/mihomo/wintun) and unknown virtual adapters must not receive
-// bindings, since the traffic would be captured by the proxy itself.
+// isAdapterBoardTarget classifies bindable egresses from interface metadata.
 func isAdapterBoardTarget(adapter network.Adapter) bool {
-	if adapter.ID == "" && adapter.Name == "" {
+	if (adapter.ID == "" && adapter.Name == "") || adapter.Loopback || adapter.IfType == 24 {
 		return false
 	}
-	text := strings.ToLower(adapter.Name + " " + adapter.Description)
-	if strings.Contains(text, "loopback") {
-		return false
-	}
-	if adapter.Kind == "Ethernet" || adapter.Kind == "Wi-Fi" {
-		return true
-	}
-	// A named VPN egress (including its Wintun driver) is a real exit. The
-	// proxy's own TUN is not, even though both are virtual adapters.
-	for _, brand := range []string{"openvpn", "wireguard", "tailscale", "nodebaby", "vpn"} {
-		if strings.Contains(text, brand) {
-			return true
-		}
-	}
-	for _, key := range []string{"flclash", "mihomo", "clash", "wintun", "meta tunnel"} {
-		if strings.Contains(text, key) {
-			return false
-		}
-	}
-	return false
+	return network.IsTunnel(adapter) || adapter.Kind == "Ethernet" || adapter.Kind == "Wi-Fi"
 }
 
-// adapterBoardRelevant hides unrelated offline adapters by default; a binding
-// is always shown even when its adapter is gone or offline.
+func (b *adapterBoardState) isTarget(adapter network.Adapter) bool {
+	return isAdapterBoardTarget(adapter) && !(network.IsTunnel(adapter) && b.IsManagedTunnel != nil && b.IsManagedTunnel(adapter))
+}
+
+// Existing bindings remain visible so missing or offline targets can be repaired.
 func adapterBoardRelevant(group adapterBoardGroup) bool {
-	if len(group.Rules)+len(group.Routes) > 0 {
+	if len(group.Rules) > 0 {
 		return true
 	}
 	adapter := group.Adapter
-	if !adapter.Up || !isAdapterBoardTarget(adapter) {
+	if adapter.Loopback || adapter.IfType == 24 || len(adapter.Addresses) == 0 {
 		return false
 	}
-	// Windows exposes driver layers (WFP filter, QoS scheduler, Wi-Fi Direct
-	// stubs) as adapters that can never carry traffic; keep them out of the
-	// default view along with address-less virtual links.
-	text := strings.ToLower(adapter.Name + " " + adapter.Description)
-	for _, key := range boardPseudoAdapterKeys {
-		if strings.Contains(text, key) {
-			return false
-		}
-	}
-	return len(adapter.Addresses) > 0
+	return adapter.Up || len(group.Routes) > 0
 }
 
-var boardPseudoAdapterKeys = []string{
-	"wfp", "qos packet scheduler", "filter driver", "virtual wifi",
-	"loopback", "wan miniport", "isatap", "teredo", "kernel debug",
+func (b *adapterBoardState) isRelevant(group adapterBoardGroup) bool {
+	return adapterBoardRelevant(group)
 }
 
 func filterAdapterBoard(groups []adapterBoardGroup, query, source string) []adapterBoardGroup {
@@ -207,11 +181,11 @@ func (a *App) assignAdapterBoard(ids []string, target string, adapter network.Ad
 	if adapter.Name == "" {
 		return 0, errors.New("请选择目标网卡")
 	}
-	if !isAdapterBoardTarget(adapter) {
+	if !a.adapterBoard.isTarget(adapter) {
 		if adapter.Kind == "" {
 			return 0, errors.New("该网卡已不在系统中，无法作为出口目标")
 		}
-		return 0, errors.New("该网卡不能作为出口目标（虚拟 / 隧道网卡）")
+		return 0, errors.New("该网卡不能作为出口目标（受管隧道或非出口接口）")
 	}
 	if len(ids) == 0 {
 		if strings.TrimSpace(target) == "" {

@@ -1,9 +1,11 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net-router/internal/logging"
 	"net-router/internal/network"
 	"net-router/internal/storage"
@@ -12,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 const proxyRoutesFileName = "proxy-routes.json"
@@ -26,8 +29,31 @@ type ManagedNetworkRoute struct {
 }
 
 type proxyRouteState struct {
-	Version int
-	Routes  []ManagedNetworkRoute
+	Version                    int
+	Routes                     []ManagedNetworkRoute
+	Conflicts                  []string `json:"Conflicts,omitempty"`
+	ConflictHistoryInitialized bool     `json:"ConflictHistoryInitialized,omitempty"`
+}
+
+// managedRouteConflictKey tracks changes to the bound egress and next hops.
+// External adapter LUIDs/IDs/indexes can change during a reconnect; retain its
+// display name so that reconnect alone does not replay an unchanged overlap.
+func managedRouteConflictKey(conflict ManagedRouteConflict) string {
+	target := conflict.Desired.InterfaceID
+	if target == "" {
+		target = conflict.Desired.InterfaceName
+	}
+	key, _ := json.Marshal([]string{
+		conflict.Desired.Scope,
+		conflict.Desired.Prefix,
+		target,
+		conflict.Desired.NextHop,
+		conflict.External.Prefix,
+		conflict.External.InterfaceName,
+		conflict.External.NextHop,
+		conflict.Reason,
+	})
+	return string(key)
 }
 
 func desiredRoutes(snapshot network.Snapshot, interfaceName, scope string, endpoints []string, exactOnly bool) ([]ManagedNetworkRoute, error) {
@@ -73,11 +99,6 @@ func desiredProxyRoutes(snapshot network.Snapshot, wifi string, endpoints []stri
 	return desiredRoutes(snapshot, wifi, "proxy", endpoints, true)
 }
 
-func desiredDirectRoutes(snapshot network.Snapshot, wired string) ([]ManagedNetworkRoute, error) {
-	endpoints := discoverOpenVPNPrefixes()
-	return desiredRoutes(snapshot, wired, "direct", endpoints, false)
-}
-
 func desiredRuleRoutes(snapshot network.Snapshot, rules []ResolvedRouteRule) ([]ManagedNetworkRoute, []string) {
 	routes := []ManagedNetworkRoute{}
 	warnings := []string{}
@@ -94,16 +115,29 @@ func desiredRuleRoutes(snapshot network.Snapshot, rules []ResolvedRouteRule) ([]
 }
 
 func ReconcileNetworkRoutes(dataRoot string, snapshot network.Snapshot, wifi, wired string, proxyEndpoints []string) error {
+	if err := requireNetworkResourceWriter(); err != nil {
+		return err
+	}
 	rules, err := (RouteRuleStore{Root: dataRoot}).Load()
 	if err != nil {
 		return err
 	}
-	resolved, _ := ResolveRouteRules(snapshot, rules, nil)
+	settings, err := (AppSettingsStore{Root: dataRoot}).Load()
+	if err != nil {
+		return err
+	}
+	runtimeName := existingFlClashRuntimeName(dataRoot, flClashRuntimeName("split"))
+	resolved, _ := ResolveRouteRulesWithOptions(snapshot, rules, nil, RouteResolutionOptions{
+		FakeIPRanges: flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName, settings.FakeIPRanges),
+	})
 	_, err = ReconcileManagedRoutes(dataRoot, snapshot, "split", wifi, wired, proxyEndpoints, resolved, true)
 	return err
 }
 
 func ReconcileManagedRoutes(dataRoot string, snapshot network.Snapshot, mode, wifi, wired string, proxyEndpoints []string, resolvedRules []ResolvedRouteRule, preserveProxyRoutes bool) ([]string, error) {
+	if err := requireNetworkResourceWriter(); err != nil {
+		return nil, err
+	}
 	return reconcileManagedRoutesWithOperator(dataRoot, snapshot, mode, wifi, wired, proxyEndpoints, resolvedRules, preserveProxyRoutes, windowsManagedRouteOperator{})
 }
 
@@ -134,11 +168,9 @@ func desiredManagedRoutes(snapshot network.Snapshot, mode, wifi, wired string, p
 	if mode == "wifi" {
 		return desiredWifiManagedRoutes(snapshot, wifi, wired, proxyEndpoints, resolvedRules)
 	}
-	direct, err := desiredDirectRoutes(snapshot, wired)
-	if err != nil && len(resolvedRules) == 0 {
-		return nil, nil, err
-	}
-	desired := append([]ManagedNetworkRoute{}, direct...)
+	// Snapshot-derived exclusions already have native routes. Do not rebind
+	// gateways or VPN local networks to the selected physical egress.
+	desired := []ManagedNetworkRoute{}
 	ruleRoutes, warnings := desiredRuleRoutes(snapshot, resolvedRules)
 	desired = append(desired, ruleRoutes...)
 	if len(proxyEndpoints) > 0 {
@@ -153,19 +185,13 @@ func desiredManagedRoutes(snapshot network.Snapshot, mode, wifi, wired string, p
 }
 
 // desiredWifiManagedRoutes builds routes for the temporary wireless mode. The
-// wireless line becomes the physical egress, so OpenVPN endpoints and proxy
-// nodes are reached through Wi-Fi. Rules bound to the missing wired adapter
+// wireless line becomes the physical egress for proxy nodes. Native gateway
+// routes retain their original interfaces. Rules bound to the missing wired adapter
 // are skipped instead of failing, while rules bound to other adapters (a VPN,
 // for example) stay in place: leaving the office must not drop them.
 func desiredWifiManagedRoutes(snapshot network.Snapshot, wifi, wired string, proxyEndpoints []string, resolvedRules []ResolvedRouteRule) ([]ManagedNetworkRoute, []string, error) {
 	desired := []ManagedNetworkRoute{}
 	warnings := []string{}
-	direct, err := desiredDirectRoutes(snapshot, wifi)
-	if err != nil {
-		warnings = append(warnings, err.Error())
-	} else {
-		desired = append(desired, direct...)
-	}
 	ruleRoutes, ruleWarnings := desiredRuleRoutes(snapshot, wifiRouteRules(snapshot, wired, resolvedRules))
 	desired = append(desired, ruleRoutes...)
 	warnings = append(warnings, ruleWarnings...)
@@ -227,7 +253,39 @@ func reconcileManagedRoutesWithOperator(
 }
 
 func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snapshot, desired []ManagedNetworkRoute, previous proxyRouteState, warnings []string, preserveProxyRoutes bool, operator managedRouteOperator) ([]string, error) {
+	var publicationErr error
+	desired, publicationErr = mergeManagedDNSRoutes(filepath.Dir(statePath), desired)
+	if publicationErr != nil {
+		return warnings, publicationErr
+	}
+	knownConflicts := make(map[string]bool, len(previous.Conflicts))
+	for _, key := range previous.Conflicts {
+		knownConflicts[key] = true
+	}
+	// Older state files have no conflict history. Treat an overlap on a route we
+	// already owned as existing so an upgrade does not replay the whole backlog
+	// into the status bar once; genuinely new desired routes still warn.
+	previouslyOwned := make(map[string]bool, len(previous.Routes))
+	for _, route := range previous.Routes {
+		previouslyOwned[route.Scope+"|"+route.Prefix] = true
+	}
+	conflictKeys := []string{}
+	seenConflicts := make(map[string]bool)
 	for _, conflict := range DetectManagedRouteConflicts(snapshot, desired, previous.Routes) {
+		key := managedRouteConflictKey(conflict)
+		if seenConflicts[key] {
+			continue
+		}
+		seenConflicts[key] = true
+		conflictKeys = append(conflictKeys, key)
+		existing := knownConflicts[key] ||
+			(!previous.ConflictHistoryInitialized && len(previous.Conflicts) == 0 && previouslyOwned[conflict.Desired.Scope+"|"+conflict.Desired.Prefix])
+		if existing {
+			// The same overlap was already shown on an earlier apply. Keep it in
+			// the runtime log instead of flooding the status bar on every reload.
+			logging.AppendRuntimeLog(filepath.Dir(statePath), "既有路由重叠："+conflict.String())
+			continue
+		}
 		warnings = append(warnings, conflict.String())
 	}
 	desiredByKey := make(map[string]ManagedNetworkRoute, len(desired))
@@ -251,6 +309,14 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 				desiredByKey[managedPhysicalKey(route)] = route
 			}
 		}
+	}
+	// Validate the complete plan, including preserved routes, before any mutation.
+	byPrefix := make(map[string]ManagedNetworkRoute)
+	for _, route := range desired {
+		if other, ok := byPrefix[route.Prefix]; ok && managedPhysicalKey(other) != managedPhysicalKey(route) {
+			return warnings, fmt.Errorf("路由前缀 %s 存在不同出口：%s / %s", route.Prefix, managedPhysicalKey(other), managedPhysicalKey(route))
+		}
+		byPrefix[route.Prefix] = route
 	}
 	liveOwned := make(map[string]ManagedNetworkRoute)
 	for _, route := range previous.Routes {
@@ -279,7 +345,7 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 			remaining = append(remaining, route)
 		}
 		sort.Slice(remaining, func(i, j int) bool { return managedPhysicalKey(remaining[i]) < managedPhysicalKey(remaining[j]) })
-		if err := saveProxyRouteState(statePath, remaining); err != nil {
+		if err := saveProxyRouteState(statePath, remaining, previous.Conflicts...); err != nil {
 			rollbackErrors = append(rollbackErrors, fmt.Errorf("保存回滚后所有权失败：%w", err))
 		}
 		return errors.Join(cause, fmt.Errorf("路由回滚失败：%w", errors.Join(rollbackErrors...)))
@@ -346,13 +412,16 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 		})
 		managed = append(managed, route)
 	}
-	if err := saveProxyRouteState(statePath, managed); err != nil {
+	if err := saveProxyRouteState(statePath, managed, conflictKeys...); err != nil {
 		return warnings, rollback(fmt.Errorf("保存专用路由状态失败：%w", err))
 	}
 	return warnings, nil
 }
 
 func EnsureManagedRoutes(dataRoot string, snapshot network.Snapshot) (int, error) {
+	if err := requireNetworkResourceWriter(); err != nil {
+		return 0, err
+	}
 	return ensureManagedRoutesWithOperator(dataRoot, snapshot, windowsManagedRouteOperator{})
 }
 
@@ -415,11 +484,11 @@ func loadProxyRouteState(path string) proxyRouteState {
 	return state
 }
 
-func saveProxyRouteState(path string, routes []ManagedNetworkRoute) error {
+func saveProxyRouteState(path string, routes []ManagedNetworkRoute, conflicts ...string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(proxyRouteState{Version: 1, Routes: routes}, "", "  ")
+	raw, err := json.MarshalIndent(proxyRouteState{Version: 1, Routes: routes, Conflicts: uniqueStrings(conflicts), ConflictHistoryInitialized: true}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -512,37 +581,100 @@ func routePrefixAndMask(prefix string) (string, string, error) {
 	return parsed.Addr().String(), mask, nil
 }
 
-func discoverOpenVPNPrefixes() []string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil
-	}
-	root := filepath.Join(home, "OpenVPN", "config")
+// discoverDirectExclusionPrefixes uses only snapshot identities and kinds.
+// Virtual includes both VPN and proxy adapters: retain local subnets and
+// gateway hosts, never their route destinations (which may be TUN captures).
+func discoverDirectExclusionPrefixes(snapshot network.Snapshot) []string {
 	seen := make(map[string]bool)
-	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil || entry.IsDir() || strings.ToLower(filepath.Ext(path)) != ".ovpn" {
-			return nil
+	physical := make(map[string]bool)
+	add := func(value string) {
+		if prefix, err := netip.ParsePrefix(value); err == nil && prefix.Bits() > 0 && usableDirectAddress(prefix.Addr()) {
+			seen[prefix.Masked().String()] = true
 		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil
+	}
+	for _, adapter := range snapshot.Adapters {
+		if !adapter.Up {
+			continue
 		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) < 2 || fields[0] != "remote" {
+		switch adapter.Kind {
+		case "Ethernet", "Wi-Fi":
+			if adapter.ID != "" {
+				physical[adapter.ID] = true
+			}
+		case "Virtual":
+			for _, address := range adapter.Addresses {
+				if prefix, err := netip.ParsePrefix(address); err == nil && prefix.Bits() > 1 && usableDirectAddress(prefix.Addr()) {
+					add(address)
+					if adapter.ID != "" {
+						physical[adapter.ID] = true
+					}
+				}
+			}
+		}
+	}
+	for _, routes := range [][]network.Route{snapshot.Routes, snapshot.IPv6Routes} {
+		for _, route := range routes {
+			if !physical[route.InterfaceID] {
 				continue
 			}
-			address, err := netip.ParseAddr(fields[1])
-			if err == nil && address.Is4() && !address.IsLoopback() && !address.IsPrivate() {
-				seen[address.String()+"/32"] = true
+			hop, err := netip.ParseAddr(route.NextHop)
+			if err != nil || !usableDirectAddress(hop) {
+				continue
 			}
+			hop = hop.WithZone("").Unmap()
+			add(netip.PrefixFrom(hop, hop.BitLen()).String())
 		}
-		return nil
-	})
+	}
 	prefixes := make([]string, 0, len(seen))
 	for prefix := range seen {
 		prefixes = append(prefixes, prefix)
 	}
 	sort.Strings(prefixes)
 	return prefixes
+}
+
+func usableDirectAddress(address netip.Addr) bool {
+	return address.IsValid() && !address.IsUnspecified() && !address.IsMulticast() && !address.IsLoopback()
+}
+
+// resolveDirectExclusions merges automatic exclusions with the saved user list.
+// A lookup failure is a warning; all other usable entries still take effect.
+func resolveDirectExclusions(snapshot network.Snapshot, extra string, lookup func(context.Context, string) ([]netip.Addr, error)) ([]string, []string) {
+	prefixes := discoverDirectExclusionPrefixes(snapshot)
+	warnings := []string{}
+	entries, err := normalizeAdditionalDirectExclusions(extra)
+	if err != nil {
+		return prefixes, []string{err.Error()}
+	}
+	if lookup == nil {
+		lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	for _, entry := range strings.Split(entries, "\n") {
+		if entry == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(entry); err == nil {
+			prefixes = append(prefixes, prefix.String())
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		addresses, err := lookup(ctx, entry)
+		cancel()
+		count := 0
+		for _, address := range addresses {
+			if usableDirectAddress(address) {
+				address = address.WithZone("").Unmap()
+				prefixes = append(prefixes, netip.PrefixFrom(address, address.BitLen()).String())
+				count++
+			}
+		}
+		if err != nil || count == 0 {
+			warnings = append(warnings, fmt.Sprintf("额外直连排除：域名 %s 解析失败", entry))
+		}
+	}
+	prefixes = uniqueStrings(prefixes)
+	sort.Strings(prefixes)
+	return prefixes, warnings
 }

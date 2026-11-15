@@ -28,19 +28,10 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 			return s, err
 		}
 		a := Adapter{ID: id.String(), Name: native.FriendlyName(), Description: native.Description(), Index: native.IfIndex, LUID: uint64(native.LUID), Up: native.OperStatus == winipcfg.IfOperStatusUp, Metric: native.Ipv4Metric, MTU: native.MTU, Kind: "Virtual"}
-		if native.IfType == winipcfg.IfTypeEthernetCSMACD {
-			a.Kind = "Ethernet"
-		}
-		if native.IfType == winipcfg.IfTypeIEEE80211 {
-			a.Kind = "Wi-Fi"
-		}
+		a.IfType = uint32(native.IfType)
 		device, deviceErr := native.LUID.Interface()
-		if deviceErr != nil || device.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface == 0 {
-			a.Kind = "Virtual"
-		}
-		if IsVPN(a.Name + " " + a.Description) {
-			a.Kind = "Virtual"
-		}
+		hardware := deviceErr == nil && device.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0
+		a.Kind, a.Tunnel, a.Loopback = classifyAdapter(a.IfType, hardware)
 		row, x := native.LUID.IPInterface(windows.AF_INET)
 		if x == nil {
 			a.Metric = row.Metric

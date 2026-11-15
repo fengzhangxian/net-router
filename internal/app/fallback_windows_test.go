@@ -7,6 +7,56 @@ import (
 	"net-router/internal/network"
 )
 
+func TestProxyTunnelResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		adapter  network.Adapter
+		settings AppSettings
+		want     ProxyTunnelState
+	}{
+		{"unbranded", network.Adapter{ID: "tun", Name: "private tunnel", Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}}, AppSettings{}, ProxyTunnelOnline},
+		{"legacy named tunnel", network.Adapter{ID: "tun", Name: "FlClash", Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}}, AppSettings{}, ProxyTunnelOnline},
+		{"brand ethernet", network.Adapter{ID: "eth", Name: "FlClash", IfType: 6, Up: true, Addresses: []string{"198.18.0.1/30"}}, AppSettings{}, ProxyTunnelUnknown},
+		{"no overlap", network.Adapter{ID: "tun", Tunnel: true, Up: true, Addresses: []string{"172.16.0.1/24"}}, AppSettings{}, ProxyTunnelUnknown},
+		{"configured offline", network.Adapter{ID: "tun", Name: "private", Tunnel: true}, AppSettings{ProxyTunnelInterface: "tun"}, ProxyTunnelOffline},
+		{"custom prefix", network.Adapter{ID: "tun", IfType: 53, Up: true, Addresses: []string{"100.64.0.1/24"}}, AppSettings{FakeIPRanges: []string{"100.64.0.128/25"}}, ProxyTunnelOnline},
+		{"configured missing", network.Adapter{ID: "tun", Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}}, AppSettings{ProxyTunnelInterface: "missing"}, ProxyTunnelOffline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveProxyTunnel(network.Snapshot{Adapters: []network.Adapter{tc.adapter}}, tc.settings)
+			if got.State != tc.want {
+				t.Fatalf("got=%+v want=%s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProxyTunnelConfiguredDuplicateNamePrefersOnline(t *testing.T) {
+	snapshot := network.Snapshot{Adapters: []network.Adapter{{ID: "first", Name: "tunnel"}, {ID: "second", Name: "tunnel", Up: true, LUID: 42}}}
+	for _, value := range []string{"tunnel", "SECOND", "42"} {
+		got := ResolveProxyTunnel(snapshot, AppSettings{ProxyTunnelInterface: value})
+		if !got.Online() || got.Adapter.ID != "second" {
+			t.Fatalf("%s: %+v", value, got)
+		}
+	}
+}
+
+func TestFallbackConfiguredOfflineTunnelUsesWired(t *testing.T) {
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WifiID: "wifi", ProfileSource: "profile.yaml"}
+	mode, reason := resolveEffectiveMode(t.TempDir(), scheme, fixture(), AppSettings{AutoFallback: true, ProxyTunnelInterface: "missing"})
+	if mode != "wired" || reason != "代理隧道不可用" {
+		t.Fatalf("mode=%s reason=%s", mode, reason)
+	}
+}
+
+func TestFallbackUnknownTunnelKeepsSplit(t *testing.T) {
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WifiID: "wifi", ProfileSource: "profile.yaml"}
+	mode, reason := resolveEffectiveMode(t.TempDir(), scheme, fixture(), AppSettings{AutoFallback: true})
+	if mode != "split" || reason == "" {
+		t.Fatalf("mode=%s reason=%s", mode, reason)
+	}
+}
+
 func TestResolveEffectiveModeFallsBackWhenWifiIsDown(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters[1].Up = false

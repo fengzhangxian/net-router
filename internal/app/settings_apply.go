@@ -28,7 +28,7 @@ func (a *App) saveDNSSettings() {
 		a.status = err.Error()
 		return
 	}
-	a.operation("保存并应用 DNS", func() error {
+	a.operation(operationDNS, "保存并应用 DNS", func() error {
 		var settings AppSettings
 		err := a.networkRunner.Do("保存 DNS", func() error {
 			var loadErr error

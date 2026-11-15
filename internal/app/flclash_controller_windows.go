@@ -2,21 +2,26 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"net-router/internal/logging"
 	"net-router/internal/storage"
 )
 
@@ -24,7 +29,15 @@ const (
 	flClashPreferencesRelativePath = "com.follow/clash/shared_preferences.json"
 	defaultFlClashController       = "http://127.0.0.1:9090"
 	flClashAppliedRuntimeFileName  = "flclash-applied-runtime.json"
+	flClashCacheSettleDelay        = 400 * time.Millisecond
+	flClashDNSRetryDelay           = 200 * time.Millisecond
 )
+
+// errFlClashDNSVerification marks a core that accepted the runtime but still
+// answers rule domains with fake or unusable addresses. Callers must treat this
+// as fatal instead of a warning: retrying it every inspection tick would reload
+// the core and drop connections forever without ever backing off.
+var errFlClashDNSVerification = errors.New("FlClash DNS 核验未通过")
 
 type flClashController struct {
 	baseURL string
@@ -43,7 +56,8 @@ type flClashFlutterConfig struct {
 }
 
 type flClashExpectedRuntime struct {
-	FindProcessMode string `yaml:"find-process-mode"`
+	FindProcessMode string   `yaml:"find-process-mode"`
+	DomainRules     []string `yaml:"x-net-router-domain-rules"`
 	Proxies         []struct {
 		Name string `yaml:"name"`
 	} `yaml:"proxies"`
@@ -51,7 +65,12 @@ type flClashExpectedRuntime struct {
 		Name string `yaml:"name"`
 	} `yaml:"proxy-groups"`
 	Rules []string `yaml:"rules"`
-	Tun   struct {
+	DNS   struct {
+		EnhancedMode string   `yaml:"enhanced-mode"`
+		FakeIPRange  string   `yaml:"fake-ip-range"`
+		FakeIPFilter []string `yaml:"fake-ip-filter"`
+	} `yaml:"dns"`
+	Tun struct {
 		Enable              *bool    `yaml:"enable"`
 		RouteExcludeAddress []string `yaml:"route-exclude-address"`
 	} `yaml:"tun"`
@@ -122,6 +141,10 @@ func applyFlClashRuntime(runtimeProfile string) error {
 }
 
 func applyFlClashRuntimeWithForce(runtimeProfile string, forceReloadRequest bool) error {
+	return applyFlClashRuntimeWithDNSMode(runtimeProfile, forceReloadRequest, false)
+}
+
+func applyFlClashRuntimeWithDNSMode(runtimeProfile string, forceReloadRequest, deferSystemDNS bool) error {
 	raw, err := os.ReadFile(runtimeProfile)
 	if err != nil {
 		return fmt.Errorf("读取 FlClash 运行配置失败：%w", err)
@@ -141,9 +164,9 @@ func applyFlClashRuntimeWithForce(runtimeProfile string, forceReloadRequest bool
 	}
 	// A timed-out mutation may already be executing. Never replay the full
 	// reload automatically; inspect the runtime before the next user apply.
-	err = applyFlClashRuntimeWithState(client, controller, raw,
+	err = applyFlClashRuntimeWithStateDNSMode(client, controller, raw,
 		filepath.Join(dataRoot, flClashAppliedRuntimeFileName),
-		filepath.Base(runtimeProfile), settings.ForceReloadUnchanged && forceReloadRequest)
+		filepath.Base(runtimeProfile), settings.ForceReloadUnchanged && forceReloadRequest, deferSystemDNS)
 	if err != nil {
 		flClashCircuitBreaker.failure(err)
 		return err
@@ -160,7 +183,7 @@ func configuredFlClashController(dataRoot string) (flClashController, error) {
 	var discovered flClashController
 	var discoverErr error
 	if settings.ControllerSecret == "" || !isLoopbackControllerURL(settings.ControllerURL) {
-		discovered, discoverErr = discoverFlClashController()
+		discovered, discoverErr = discoverFlClashController(settings.ProxyDataDirectory)
 	}
 	baseURL := settings.ControllerURL
 	if baseURL == "" {
@@ -179,6 +202,7 @@ func configuredFlClashController(dataRoot string) (flClashController, error) {
 	if secret == "" && discoverErr == nil {
 		secret = discovered.secret
 	}
+	logging.RememberSecret(secret)
 	return flClashController{baseURL: baseURL, secret: secret}, nil
 }
 
@@ -228,15 +252,34 @@ func loadFlClashConnections(dataRoot string) ([]flClashConnection, error) {
 	return response.Connections, nil
 }
 
-func discoverFlClashController() (flClashController, error) {
-	configRoot, err := os.UserConfigDir()
-	if err != nil {
-		return flClashController{}, fmt.Errorf("读取用户配置目录失败：%w", err)
+// flClashPreferencesCandidates lists the preference files to try, in order. The
+// operator-configured proxy data directory wins so a renamed or relocated
+// program is still discoverable; the vendor-relative path stays as a fallback.
+func flClashPreferencesCandidates(proxyDataDir string) []string {
+	candidates := []string{}
+	if dir := strings.TrimSpace(proxyDataDir); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, "shared_preferences.json"))
 	}
-	path := filepath.Join(configRoot, filepath.FromSlash(flClashPreferencesRelativePath))
-	raw, err := os.ReadFile(path)
+	if configRoot, err := os.UserConfigDir(); err == nil {
+		candidates = append(candidates, filepath.Join(configRoot, filepath.FromSlash(flClashPreferencesRelativePath)))
+	}
+	return candidates
+}
+
+func discoverFlClashController(proxyDataDir string) (flClashController, error) {
+	candidates := flClashPreferencesCandidates(proxyDataDir)
+	if len(candidates) == 0 {
+		return flClashController{}, errors.New("读取用户配置目录失败")
+	}
+	var raw []byte
+	var err error
+	for _, path := range candidates {
+		if raw, err = os.ReadFile(path); err == nil {
+			break
+		}
+	}
 	if err != nil {
-		return flClashController{}, fmt.Errorf("读取 FlClash 设置失败：%w", err)
+		return flClashController{}, fmt.Errorf("读取代理程序设置失败：%w", err)
 	}
 
 	var preferences flClashPreferences
@@ -285,14 +328,17 @@ func normalizeLoopbackController(value string) (string, error) {
 }
 
 func compactFlClashRuntime(raw []byte) ([]byte, error) {
-	var config map[string]any
+	// DNS policy mappings are ordered: decoding into a Go map sorts keys on
+	// encode and can let broad policies override the generated domain policies.
+	// Preserve the YAML node order, tags and aliases in the controller payload.
+	var config yaml.Node
 	if err := yaml.Unmarshal(raw, &config); err != nil {
 		return nil, fmt.Errorf("FlClash 运行配置格式错误：%w", err)
 	}
 	var compact bytes.Buffer
 	encoder := yaml.NewEncoder(&compact)
 	encoder.SetIndent(2)
-	if err := encoder.Encode(config); err != nil {
+	if err := encoder.Encode(&config); err != nil {
 		return nil, fmt.Errorf("压缩 FlClash 运行配置失败：%w", err)
 	}
 	if err := encoder.Close(); err != nil {
@@ -310,6 +356,10 @@ func applyFlClashRuntimeWith(client *http.Client, controller flClashController, 
 }
 
 func applyFlClashRuntimeWithState(client *http.Client, controller flClashController, raw []byte, statePath, runtimeKey string, forceReload bool) error {
+	return applyFlClashRuntimeWithStateDNSMode(client, controller, raw, statePath, runtimeKey, forceReload, false)
+}
+
+func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClashController, raw []byte, statePath, runtimeKey string, forceReload, deferSystemDNS bool) error {
 	flClashApplyMu.Lock()
 	defer flClashApplyMu.Unlock()
 	sum := sha256.Sum256(raw)
@@ -317,6 +367,15 @@ func applyFlClashRuntimeWithState(client *http.Client, controller flClashControl
 	expected, err := parseFlClashExpectedRuntime(raw)
 	if err != nil {
 		return err
+	}
+	// Fake-IP ranges must come from the same operator setting everywhere. The
+	// generated config still contributes its single fake-ip-range for older
+	// profiles that do not list the range in settings.
+	fakeRanges := []string{}
+	if statePath != "" {
+		if settings, settingsErr := (AppSettingsStore{Root: filepath.Dir(statePath)}).Load(); settingsErr == nil {
+			fakeRanges = settings.FakeIPRanges
+		}
 	}
 	matched, matchErr := controllerRuntimeMatches(client, controller, expected)
 	appliedHash := ""
@@ -333,8 +392,35 @@ func applyFlClashRuntimeWithState(client *http.Client, controller flClashControl
 	if statePath != "" && runtimeKey != "" {
 		canSkip = canSkip && appliedHash != "" && appliedHash == runtimeHash
 	}
+	verifyDNS := func(includeSystem bool) error {
+		check := checkFlClashDomainDNS(client, controller, expected, fakeRanges, includeSystem)
+		if statePath != "" {
+			for _, warning := range check.warnings {
+				logging.AppendRuntimeLog(filepath.Dir(statePath), "DNS 核验警告："+warning)
+			}
+		}
+		return check.err
+	}
 	if canSkip {
-		if statePath != "" && runtimeKey != "" && currentRuntime != runtimeKey {
+		// Probe the live cache as-is first. Flushing it every tick turns a
+		// normal hot query into simultaneous cold queries for every rule
+		// domain, and that burst is exactly what the publish barrier answers
+		// with SERVFAIL. Only a suspicious answer (fake-IP segment, unusable
+		// address, or a failure that survives the single-domain retry)
+		// justifies one cold recheck. Windows' cache is safe to touch here
+		// because nothing was published: the runtime and routes are unchanged.
+		check := verifyFlClashDNSWithCacheFallback(client, controller, expected, fakeRanges, !deferSystemDNS)
+		if statePath != "" {
+			for _, warning := range check.warnings {
+				logging.AppendRuntimeLog(filepath.Dir(statePath), "DNS 核验警告："+warning)
+			}
+		}
+		if check.err != nil {
+			canSkip = false
+		}
+	}
+	if canSkip {
+		if !deferSystemDNS && statePath != "" && runtimeKey != "" && currentRuntime != runtimeKey {
 			return saveFlClashAppliedRuntime(statePath, runtimeKey, runtimeHash)
 		}
 		return nil
@@ -386,15 +472,29 @@ func applyFlClashRuntimeWithState(client *http.Client, controller flClashControl
 		if !matched {
 			return errors.New("FlClash 已返回成功，但 TUN 或排除项未实际生效")
 		}
-		if statePath != "" && runtimeKey != "" {
+		if len(expected.DomainRules) > 0 {
+			// A reload replaces the profile but not the core cache. Clear the
+			// fake-IP store before judging the controller result; otherwise a
+			// stale domain->fake lease keeps answering after a successful PUT.
+			if err = flushFlClashDNSCache(client, controller); err != nil {
+				return err
+			}
+			// Transactions defer the OS probe until routes exist. Standalone
+			// reloads (including rollback) must verify it before saving a hash.
+			// PUT itself may already publish answers to uncached clients.
+			if err = verifyDNS(!deferSystemDNS); err != nil {
+				return fmt.Errorf("%w：%v", errFlClashDNSVerification, err)
+			}
+		}
+		if !deferSystemDNS && statePath != "" && runtimeKey != "" {
 			if err = saveFlClashAppliedRuntime(statePath, runtimeKey, runtimeHash); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	message, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-	detail := strings.TrimSpace(string(message))
+	message, _ := io.ReadAll(io.LimitReader(response.Body, flClashControllerDetailRead))
+	detail := sanitizeFlClashControllerDetail(string(message), controller.secret)
 	if detail == "" {
 		return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d", response.StatusCode)
 	}
@@ -583,12 +683,68 @@ func patchFlClashTunConfig(client *http.Client, controller flClashController, ra
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		return nil
 	}
-	message, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-	detail := strings.TrimSpace(string(message))
+	message, _ := io.ReadAll(io.LimitReader(response.Body, flClashControllerDetailRead))
+	detail := sanitizeFlClashControllerDetail(string(message), controller.secret)
 	if detail == "" {
 		return fmt.Errorf("FlClash 拒绝应用 TUN 配置：HTTP %d", response.StatusCode)
 	}
 	return fmt.Errorf("FlClash 拒绝应用 TUN 配置：HTTP %d，%s", response.StatusCode, detail)
+}
+
+type flClashControllerStatusError struct {
+	StatusCode int
+	// Detail is a sanitized, length-limited snapshot of the response body so a
+	// 500 from /dns/query reports "SERVFAIL" instead of only the status code.
+	Detail string
+}
+
+func (e *flClashControllerStatusError) Error() string {
+	if e.Detail == "" {
+		return fmt.Sprintf("读取 FlClash 运行状态失败：HTTP %d", e.StatusCode)
+	}
+	return fmt.Sprintf("读取 FlClash 运行状态失败：HTTP %d，%s", e.StatusCode, e.Detail)
+}
+
+const (
+	flClashControllerDetailLimit  = 256
+	flClashControllerDetailRead   = 4 * 1024
+	flClashControllerDetailHidden = "[url]"
+)
+
+// flClashURLFragmentPattern matches scheme-qualified URLs. The controller body
+// is written to the runtime log, and a URL may carry a subscription token in
+// its query string, so the whole fragment is dropped rather than trimmed.
+var flClashURLFragmentPattern = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>\\]+`)
+var flClashAuthorizationPattern = regexp.MustCompile(`(?im)\b(?:proxy-)?authorization\s*[:=][^\r\n]*`)
+
+// sanitizeFlClashControllerDetail keeps a controller error readable without
+// leaking the secret or reproducing arbitrary payloads in logs: the controller
+// secret is redacted, URL-shaped fragments are removed, newlines collapse to a
+// single space, and the result is cut to a fixed length.
+func sanitizeFlClashControllerDetail(raw, secret string) string {
+	detail := strings.TrimSpace(raw)
+	if detail == "" {
+		return ""
+	}
+	if secret != "" {
+		detail = strings.ReplaceAll(detail, secret, "[redacted]")
+	}
+	detail = flClashAuthorizationPattern.ReplaceAllString(detail, "[redacted]")
+	detail = flClashURLFragmentPattern.ReplaceAllString(detail, flClashControllerDetailHidden)
+	detail = strings.Join(strings.Fields(detail), " ")
+	if len(detail) > flClashControllerDetailLimit {
+		detail = strings.ToValidUTF8(detail[:flClashControllerDetailLimit-len("…")], "") + "…"
+	}
+	return strings.TrimSpace(detail)
+}
+
+// isFlClashControllerServerError distinguishes a broken core from a domain
+// that cannot be resolved right now. A 5xx means the DNS endpoint itself is
+// failing and must not be recorded as a successful verification; 4xx and
+// transport errors keep the existing unavailable-domain warning behavior.
+func isFlClashControllerServerError(err error) bool {
+	var statusErr *flClashControllerStatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode >= 500
 }
 
 func getFlClashControllerJSON(client *http.Client, controller flClashController, path string, target any) error {
@@ -605,12 +761,415 @@ func getFlClashControllerJSON(client *http.Client, controller flClashController,
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("读取 FlClash 运行状态失败：HTTP %d", response.StatusCode)
+		message, _ := io.ReadAll(io.LimitReader(response.Body, flClashControllerDetailRead))
+		return &flClashControllerStatusError{
+			StatusCode: response.StatusCode,
+			Detail:     sanitizeFlClashControllerDetail(string(message), controller.secret),
+		}
 	}
 	if err = json.NewDecoder(io.LimitReader(response.Body, 4*1024*1024)).Decode(target); err != nil {
 		return fmt.Errorf("解析 FlClash 运行状态失败：%w", err)
 	}
 	return nil
+}
+
+// verifyFlClashDomainDNS proves that the running core really answers rule
+// domains with real addresses. The controller probe is always used. The OS
+// resolver probe (which reflects what applications receive) is optional because
+// the apply transaction must not touch that cache before routes and guards are
+// published. A fake answer from any enabled probe is fatal; a domain that simply
+// cannot be resolved (VPN down, temporary NXDOMAIN) is only a warning so it does
+// not force endless reloads or block the apply that other healthy domains depend
+// on.
+// flClashDNSCheck is the detailed outcome of one verification round.
+// suspicious means the answer is not necessarily fatal but is not trustworthy
+// either (forked by a fake-IP lease, an unusable address, or a domain that
+// still failed after its retry), so the caller may recheck against a clean
+// cache before treating the runtime as healthy.
+type flClashDNSCheck struct {
+	warnings   []string
+	err        error
+	suspicious bool
+}
+
+// verifyFlClashDomainDNS proves the running core really answers rule domains
+// with real addresses. See checkFlClashDomainDNS for the suspension rules.
+func verifyFlClashDomainDNS(client *http.Client, controller flClashController, expected flClashExpectedRuntime, extraFakeRanges []string, includeSystem bool) ([]string, error) {
+	check := checkFlClashDomainDNS(client, controller, expected, extraFakeRanges, includeSystem)
+	return check.warnings, check.err
+}
+
+// verifyFlClashDNSWithCacheFallback judges the runtime against its live cache
+// first and clears the core DNS cache only when that answer is suspicious. A
+// clean hot answer costs one probe per domain; a cold cache is paid for at most
+// once, and only when a fake-IP lease or a failed lookup makes the answer worth
+// re-examining. The single retry inside flClashQueryDomainWithRetry is not
+// nested here: the fallback runs once, after that retry has already failed.
+func verifyFlClashDNSWithCacheFallback(client *http.Client, controller flClashController, expected flClashExpectedRuntime, extraFakeRanges []string, includeSystem bool) flClashDNSCheck {
+	check := checkFlClashDomainDNS(client, controller, expected, extraFakeRanges, includeSystem)
+	if !check.suspicious {
+		return check
+	}
+	if err := flushFlClashDNSCache(client, controller); err != nil {
+		check.warnings = append(check.warnings, "清理内核 DNS 缓存失败："+err.Error())
+	}
+	time.Sleep(flClashCacheSettleDelay)
+	recheck := checkFlClashDomainDNS(client, controller, expected, extraFakeRanges, includeSystem)
+	recheck.warnings = uniqueStrings(append(check.warnings, recheck.warnings...))
+	return recheck
+}
+
+// checkFlClashDomainDNS probes every rule domain through the controller (and,
+// optionally, the OS resolver) and reports both the fatal error and whether the
+// answer warrants a cold recheck. A fake answer from any enabled probe is
+// fatal; a domain that simply cannot be resolved (VPN down, temporary NXDOMAIN)
+// stays a warning unless every domain failed, which is the only case that must
+// block the apply.
+func checkFlClashDomainDNS(client *http.Client, controller flClashController, expected flClashExpectedRuntime, extraFakeRanges []string, includeSystem bool) flClashDNSCheck {
+	ranges, _ := effectiveFakeIPRanges(flClashFakeIPRangeValues(expected, extraFakeRanges))
+	type probeResult struct {
+		warnings         []string
+		err              error
+		controllerFailed bool
+	}
+	domains := uniqueStrings(expected.DomainRules)
+	results := make([]probeResult, len(domains))
+	var probes sync.WaitGroup
+	for index, domain := range domains {
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			verification := verifyFlClashDomain(client, controller, domain, ranges, includeSystem)
+			results[index].warnings = verification.warnings
+			results[index].err = verification.err
+			if verification.controllerServerErr != nil {
+				// The OS resolver can answer from its cache while the core's own
+				// DNS server is down. Track controller failures independently so a
+				// successful system probe cannot mask a broken core.
+				results[index].warnings = append(results[index].warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", domain, verification.controllerServerErr))
+				results[index].controllerFailed = true
+			}
+		}()
+	}
+	probes.Wait()
+	check := flClashDNSCheck{}
+	warnings := []string{}
+	serverFailures := 0
+	for _, result := range results {
+		warnings = append(warnings, result.warnings...)
+		if result.controllerFailed {
+			serverFailures++
+			check.suspicious = true
+		}
+		if len(result.warnings) > 0 {
+			// A domain that is still unreachable after its retry is a warning for
+			// the apply, but it is suspicious enough to recheck once cache-free.
+			check.suspicious = true
+		}
+		if result.err != nil {
+			check.warnings = uniqueStrings(warnings)
+			check.err = result.err
+			check.suspicious = true
+			return check
+		}
+	}
+	check.warnings = uniqueStrings(warnings)
+	if len(domains) > 0 && serverFailures == len(domains) {
+		// A single upstream timeout only breaks one name; a core whose DNS server
+		// is down fails every probe. Only the latter must block the apply.
+		check.err = fmt.Errorf("%w：所有规则域名的 DNS 查询重试后仍失败", errFlClashDNSVerification)
+	}
+	return check
+}
+
+// flClashFakeIPRangeValues merges settings ranges with the generated config's
+// single fake-ip-range. The builtin range is added by effectiveFakeIPRanges.
+func flClashFakeIPRangeValues(expected flClashExpectedRuntime, extra []string) []string {
+	values := append([]string(nil), extra...)
+	if expected.DNS.FakeIPRange != "" {
+		values = append(values, expected.DNS.FakeIPRange)
+	}
+	return values
+}
+
+// flClashRuntimeFakeIPRangeValues adds the fake-ip-range of the runtime file
+// that is actually active. Callers must pass the same runtime they are
+// applying, verifying, or watching so a range change cannot be judged against
+// a different profile. A missing or unparseable runtime contributes nothing;
+// the caller reports that failure on its own path.
+func flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName string, extra []string) []string {
+	if runtimeName == "" {
+		return append([]string(nil), extra...)
+	}
+	raw, err := os.ReadFile(filepath.Join(dataRoot, runtimeName))
+	if err != nil {
+		return append([]string(nil), extra...)
+	}
+	expected, err := parseFlClashExpectedRuntime(raw)
+	if err != nil {
+		return append([]string(nil), extra...)
+	}
+	return flClashFakeIPRangeValues(expected, extra)
+}
+
+// flClashDomainVerification separates a fatal verification error from a
+// controller-only 5xx. A 5xx means the core's resolver failed for this name; it
+// must be counted even when the OS resolver still answers from its cache.
+type flClashDomainVerification struct {
+	warnings            []string
+	controllerServerErr error
+	err                 error
+}
+
+func verifyFlClashDomain(client *http.Client, controller flClashController, domain string, ranges []netip.Prefix, includeSystem bool) flClashDomainVerification {
+	result := flClashDomainVerification{warnings: []string{}}
+	reached := false
+	var controllerErr error
+	addresses, err := flClashQueryDomainWithRetry(client, controller, domain)
+	if err == nil && len(addresses) > 0 {
+		reached = true
+		for _, address := range addresses {
+			if isFakeIPAddress(address, ranges) || address.IsUnspecified() || address.IsLoopback() {
+				result.err = fmt.Errorf("FlClash DNS 未生效：%s 返回 %s，请检查上游 DNS 是否被 TUN 劫持", domain, address)
+				return result
+			}
+		}
+	} else {
+		controllerErr = err
+	}
+	if includeSystem {
+		systemAddresses, systemErr := lookupSystemDomain(domain)
+		if systemErr == nil && len(systemAddresses) > 0 {
+			reached = true
+			if invalid := invalidOnlyAddresses(systemAddresses); len(invalid) > 0 {
+				time.Sleep(flClashDNSRetryDelay)
+				systemAddresses, systemErr = lookupSystemDomain(domain)
+				if systemErr == nil && len(systemAddresses) > 0 {
+					if invalid = invalidOnlyAddresses(systemAddresses); len(invalid) > 0 {
+						detail := formatAddresses(invalid)
+						result.warnings = append(result.warnings, fmt.Sprintf("域名 %s 暂时无法解析：系统 DNS 仅返回无效地址 %s", domain, detail))
+						result.err = fmt.Errorf("系统 DNS 返回无效地址：%s → %s", domain, detail)
+						return result
+					}
+				}
+			}
+			if systemErr == nil {
+				for _, address := range systemAddresses {
+					if isFakeIPAddress(address, ranges) {
+						result.err = fmt.Errorf("系统 DNS 仍返回 fake-IP：%s → %s", domain, address)
+						return result
+					}
+				}
+			}
+		}
+	}
+	if isFlClashControllerServerError(controllerErr) {
+		result.controllerServerErr = controllerErr
+	} else if !reached {
+		detail := ""
+		if controllerErr != nil {
+			detail = "：" + controllerErr.Error()
+		}
+		result.warnings = append(result.warnings, fmt.Sprintf("%s 暂时无法解析，保留上次已知地址%s", domain, detail))
+	}
+	return result
+}
+
+// resolveSystemDomain queries the OS resolver, which is the same path an
+// application takes. It is the only probe that can catch a core whose
+// controller resolver bypasses the fake-IP filter.
+var lookupSystemDomain = resolveSystemDomain
+
+func resolveSystemDomain(domain string) ([]netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	answers, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", domain)
+	if err != nil {
+		return nil, err
+	}
+	addresses := make([]netip.Addr, 0, len(answers))
+	for _, answer := range answers {
+		addresses = append(addresses, answer.Unmap())
+	}
+	return addresses, nil
+}
+
+// flClashDomainDNSStale reports whether an enabled domain rule still resolves
+// to a fake address. A core can revert to a profile without our DNS section
+// (FlClash reloading its own store, cache re-leases) long after a successful
+// apply. Probe both controller and application DNS paths concurrently, bounded
+// by their individual timeouts instead of one timeout per domain.
+func flClashDomainDNSStale(dataRoot, runtimeName string, rules []RouteRule) bool {
+	domains := []string{}
+	for _, rule := range rules {
+		if rule.Enabled && rule.Kind == "domain" && strings.TrimSpace(rule.Match) != "" {
+			domains = append(domains, strings.TrimSpace(rule.Match))
+		}
+	}
+	if len(domains) == 0 {
+		return false
+	}
+	settings, err := (AppSettingsStore{Root: dataRoot}).Load()
+	if err != nil {
+		return false
+	}
+	controller, err := configuredFlClashController(dataRoot)
+	if err != nil {
+		return false
+	}
+	runtimeName = existingFlClashRuntimeName(dataRoot, runtimeName)
+	ranges, _ := effectiveFakeIPRanges(flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName, settings.FakeIPRanges))
+	client := &http.Client{Timeout: 5 * time.Second}
+	domains = uniqueStrings(domains)
+	type dnsProbe struct {
+		domain string
+		fake   bool
+	}
+	probe := func(subjects []string) map[string]bool {
+		results := make(chan dnsProbe, len(subjects)*2)
+		for _, domain := range subjects {
+			go func() {
+				addresses, _ := flClashQueryDomain(client, controller, domain)
+				results <- dnsProbe{domain, dnsAnswerStale(addresses, ranges)}
+			}()
+			go func() {
+				addresses, _ := lookupSystemDomain(domain)
+				results <- dnsProbe{domain, dnsAnswerStale(addresses, ranges)}
+			}()
+		}
+		fakeDomains := map[string]bool{}
+		for range len(subjects) * 2 {
+			result := <-results
+			if result.fake {
+				fakeDomains[result.domain] = true
+			}
+		}
+		return fakeDomains
+	}
+	fakeDomains := probe(domains)
+	if len(fakeDomains) == 0 {
+		return false
+	}
+	// A fake answer can be a one-second transient: the old lease may already be
+	// gone while another probe still sees a cached reply. Clear the in-memory DNS
+	// cache, the fake-IP store and the Windows resolver cache, then re-probe the
+	// same domains. Only a fake answer that survives that cleanup is stale enough
+	// to justify a full configuration reload.
+	if err := flushFlClashDNSCache(client, controller); err != nil {
+		logging.AppendRuntimeLog(dataRoot, "DNS 巡检清理内核缓存失败："+err.Error())
+	}
+	if err := flushWindowsDNSCache(); err != nil {
+		logging.AppendRuntimeLog(dataRoot, "DNS 巡检清理系统缓存失败："+err.Error())
+	}
+	time.Sleep(flClashCacheSettleDelay)
+	suspects := make([]string, 0, len(fakeDomains))
+	for _, domain := range domains {
+		if fakeDomains[domain] {
+			suspects = append(suspects, domain)
+		}
+	}
+	return len(probe(suspects)) > 0
+}
+
+func containsFakeAddress(addresses []netip.Addr, ranges []netip.Prefix) bool {
+	for _, address := range addresses {
+		if isFakeIPAddress(address, ranges) {
+			return true
+		}
+	}
+	return false
+}
+
+func dnsAnswerStale(addresses []netip.Addr, ranges []netip.Prefix) bool {
+	return containsFakeAddress(addresses, ranges) || len(invalidOnlyAddresses(addresses)) > 0
+}
+
+func flushFlClashDNSCache(client *http.Client, controller flClashController) error {
+	var lastErr error
+	for _, path := range []string{"/cache/fakeip/flush", "/cache/dns/flush"} {
+		request, err := http.NewRequest(http.MethodPost, controller.baseURL+path, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if controller.secret != "" {
+			request.Header.Set("Authorization", "Bearer "+controller.secret)
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		response.Body.Close()
+		// Older cores do not expose a cache endpoint; 404 means there is nothing
+		// to flush and must not fail the configuration reload.
+		if response.StatusCode >= 300 && response.StatusCode != http.StatusNotFound {
+			lastErr = fmt.Errorf("刷新 FlClash DNS 缓存失败：HTTP %d", response.StatusCode)
+		}
+	}
+	return lastErr
+}
+
+// flClashQueryDomain asks the running core's own DNS server. This is the only
+// reliable proof that a profile reload actually replaced the DNS section:
+// /configs does not expose fake-ip-filter, and the Windows resolver can keep
+// answering from a stale cache.
+func flClashQueryDomain(client *http.Client, controller flClashController, domain string) ([]netip.Addr, error) {
+	var answer struct {
+		Answer []struct {
+			Data string `json:"data"`
+		} `json:"Answer"`
+	}
+	path := "/dns/query?name=" + url.QueryEscape(domain) + "&type=A"
+	if err := getFlClashControllerJSON(client, controller, path, &answer); err != nil {
+		return nil, err
+	}
+	addresses := make([]netip.Addr, 0, len(answer.Answer))
+	for _, record := range answer.Answer {
+		address, err := netip.ParseAddr(strings.TrimSpace(record.Data))
+		if err == nil && address.Unmap().Is4() {
+			addresses = append(addresses, address.Unmap())
+		}
+	}
+	return addresses, nil
+}
+
+// flClashQueryDomainWithRetry gives a single upstream timeout one more chance.
+// A 5xx from /dns/query means mihomo could not resolve that one name; only a
+// failure that survives the retry is a candidate for the systemic check.
+func flClashQueryDomainWithRetry(client *http.Client, controller flClashController, domain string) ([]netip.Addr, error) {
+	addresses, err := flClashQueryDomain(client, controller, domain)
+	if err == nil || !isFlClashControllerServerError(err) {
+		return addresses, err
+	}
+	time.Sleep(flClashDNSRetryDelay)
+	return flClashQueryDomain(client, controller, domain)
+}
+
+// invalidOnlyAddresses returns the answers when every one is unusable. An empty
+// answer is not invalid: NXDOMAIN is a legitimate temporary condition.
+func invalidOnlyAddresses(addresses []netip.Addr) []netip.Addr {
+	if len(addresses) == 0 {
+		return nil
+	}
+	invalid := make([]netip.Addr, 0, len(addresses))
+	for _, address := range addresses {
+		address = address.Unmap()
+		if !address.Is4() || address.IsUnspecified() || address.IsLoopback() {
+			invalid = append(invalid, address)
+			continue
+		}
+		return nil
+	}
+	return invalid
+}
+
+func formatAddresses(addresses []netip.Addr) string {
+	values := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		values = append(values, address.Unmap().String())
+	}
+	return strings.Join(values, "、")
 }
 
 func rulesMatch(expected []string, actual []flClashControllerRule) bool {

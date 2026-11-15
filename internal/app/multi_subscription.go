@@ -23,6 +23,66 @@ const subscriptionPinFileName = "subscription-pinned.sha256"
 
 var subscriptionCacheMu sync.Mutex
 
+// inspectedSubscription carries one round of source downloads from the
+// scheduled pre-check to the apply that follows, so a single cycle does not
+// download the same documents twice. It stays in memory: a process that stops
+// between the probe and the apply loses only the snapshot and fetches again on
+// the next cycle, and no stale file can be applied.
+type inspectedSubscription struct {
+	dataRoot  string
+	identity  string
+	merged    []byte
+	usedCache bool
+	sources   int
+	errs      []error
+	at        time.Time
+}
+
+// inspectedSubscriptionTTL bounds how long a pre-checked profile may be
+// applied. A later apply must observe the sources again instead of replaying
+// an old snapshot.
+const inspectedSubscriptionTTL = 2 * time.Minute
+
+var inspectedSubscriptionSlot = struct {
+	sync.Mutex
+	pending *inspectedSubscription
+}{}
+
+func stageInspectedSubscription(snapshot inspectedSubscription) {
+	inspectedSubscriptionSlot.Lock()
+	defer inspectedSubscriptionSlot.Unlock()
+	inspectedSubscriptionSlot.pending = &snapshot
+}
+
+func clearInspectedSubscription() {
+	inspectedSubscriptionSlot.Lock()
+	defer inspectedSubscriptionSlot.Unlock()
+	inspectedSubscriptionSlot.pending = nil
+}
+
+// takeInspectedSubscription consumes the staged profile when it belongs to the
+// same data root and source identity. A snapshot for another scheme is left in
+// place: it is still fresh and may be consumed by the apply it was meant for.
+// An expired snapshot is dropped so it can never be applied later.
+func takeInspectedSubscription(dataRoot, identity string) *inspectedSubscription {
+	return takeInspectedSubscriptionAt(dataRoot, identity, time.Now())
+}
+
+func takeInspectedSubscriptionAt(dataRoot, identity string, now time.Time) *inspectedSubscription {
+	inspectedSubscriptionSlot.Lock()
+	defer inspectedSubscriptionSlot.Unlock()
+	pending := inspectedSubscriptionSlot.pending
+	if pending == nil || pending.dataRoot != dataRoot || pending.identity != identity {
+		return nil
+	}
+	if now.Sub(pending.at) > inspectedSubscriptionTTL {
+		inspectedSubscriptionSlot.pending = nil
+		return nil
+	}
+	inspectedSubscriptionSlot.pending = nil
+	return pending
+}
+
 func normalizeSubscriptionSources(values []SubscriptionSource) []SubscriptionSource {
 	out := make([]SubscriptionSource, 0, len(values))
 	seen := map[string]bool{}
@@ -199,34 +259,63 @@ func prepareSubscriptions(dataRoot string, scheme DesktopScheme, forceFetch bool
 func inspectSubscriptions(dataRoot string, scheme DesktopScheme) (SubscriptionResult, error) {
 	subscriptionCacheMu.Lock()
 	defer subscriptionCacheMu.Unlock()
+	result, _, err := inspectSubscriptionsLocked(dataRoot, scheme, false)
+	return result, err
+}
+
+// inspectSubscriptionsForApply is the scheduled pre-check. It reports whether
+// at least one enabled source returned a fresh document and stages the merged
+// profile so the following apply does not download the sources again. A
+// partially successful probe still reports a usable profile; err keeps the
+// failed sources as warnings for the apply.
+func inspectSubscriptionsForApply(dataRoot string, scheme DesktopScheme) (SubscriptionResult, bool, error) {
+	subscriptionCacheMu.Lock()
+	defer subscriptionCacheMu.Unlock()
+	return inspectSubscriptionsLocked(dataRoot, scheme, true)
+}
+
+func inspectSubscriptionsLocked(dataRoot string, scheme DesktopScheme, stage bool) (SubscriptionResult, bool, error) {
 	enabled := schemeSubscriptionSources(scheme, true)
 	if len(enabled) == 0 {
-		return SubscriptionResult{}, errors.New("请先启用至少一个订阅或本地 YAML")
+		return SubscriptionResult{}, false, errors.New("请先启用至少一个订阅或本地 YAML")
 	}
-	docs, errs, usedCache := loadSubscriptionSources(dataRoot, enabled, true)
+	if stage {
+		// Only the scheduled probe may stage a snapshot; a check or an export
+		// must never leave one behind for a later manual apply. Starting from
+		// an empty slot also means a probe that fetches nothing drops an older
+		// snapshot, so an apply can only use documents this probe observed.
+		clearInspectedSubscription()
+	}
+	docs, errs, usedCache, fresh := loadSubscriptionSources(dataRoot, enabled, true)
 	if len(docs) == 0 {
-		return SubscriptionResult{}, errors.Join(errs...)
+		return SubscriptionResult{}, false, errors.Join(errs...)
 	}
 	merged, err := mergeSubscriptionDocuments(docs)
 	if err != nil {
-		return SubscriptionResult{}, err
+		return SubscriptionResult{}, false, err
 	}
 	if !validProfileYAML(merged) {
-		return SubscriptionResult{}, errors.New("合并后的订阅不是有效的 Mihomo / FlClash YAML")
+		return SubscriptionResult{}, false, errors.New("合并后的订阅不是有效的 Mihomo / FlClash YAML")
 	}
 	inspectDir := filepath.Join(dataRoot, "subscription-inspect")
 	inspectPath := filepath.Join(inspectDir, "merged.yaml")
 	if err = storage.WritePrivateFileAtomic(inspectPath, merged); err != nil {
-		return SubscriptionResult{}, err
+		return SubscriptionResult{}, false, err
 	}
 	diff := SubscriptionDiff{}
 	if old, readErr := os.ReadFile(filepath.Join(dataRoot, subscriptionCacheFileName)); readErr == nil && validProfileYAML(old) {
 		diff = computeSubscriptionDiff(old, merged)
 	}
+	if stage && fresh > 0 {
+		stageInspectedSubscription(inspectedSubscription{
+			dataRoot: dataRoot, identity: subscriptionIdentityForScheme(scheme),
+			merged: merged, usedCache: usedCache, sources: len(docs), errs: errs, at: time.Now(),
+		})
+	}
 	return SubscriptionResult{
 		Path: inspectPath, FromCache: usedCache, UsedCache: usedCache, Sources: len(docs), Diff: diff,
 		UpdatedAt: time.Now().Format(time.RFC3339),
-	}, errors.Join(errs...)
+	}, fresh > 0, errors.Join(errs...)
 }
 
 func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetch bool) (SubscriptionResult, error) {
@@ -246,6 +335,19 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 			return SubscriptionResult{Path: cachePath, FromCache: true, UsedCache: true, Sources: len(enabled), UpdatedAt: updated}, nil
 		}
 	}
+	// The scheduled probe already downloaded and merged this identity. Commit
+	// its snapshot instead of fetching every source a second time; failed
+	// sources stay warnings so a partial success can still be applied.
+	if staged := takeInspectedSubscription(dataRoot, identity); staged != nil {
+		diff, err := commitMergedSubscription(dataRoot, staged.merged, identity, forceFetch)
+		if err != nil {
+			return SubscriptionResult{}, err
+		}
+		return SubscriptionResult{
+			Path: cachePath, FromCache: false, UsedCache: staged.usedCache, Sources: staged.sources, Diff: diff,
+			UpdatedAt: time.Now().Format(time.RFC3339),
+		}, errors.Join(staged.errs...)
+	}
 	if !forceFetch && !subscriptionHasLocalSource(enabled) {
 		if raw, err := os.ReadFile(cachePath); err == nil && validProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, identity) {
 			info, _ := os.Stat(cachePath)
@@ -254,7 +356,7 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 			}
 		}
 	}
-	docs, errs, usedCache := loadSubscriptionSources(dataRoot, enabled, forceFetch)
+	docs, errs, usedCache, _ := loadSubscriptionSources(dataRoot, enabled, forceFetch)
 	if len(docs) == 0 {
 		if raw, err := os.ReadFile(cachePath); err == nil && validProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, identity) {
 			info, _ := os.Stat(cachePath)
@@ -273,6 +375,23 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 	if !validProfileYAML(merged) {
 		return SubscriptionResult{}, errors.New("合并后的订阅不是有效的 Mihomo / FlClash YAML")
 	}
+	diff, err := commitMergedSubscription(dataRoot, merged, identity, forceFetch)
+	if err != nil {
+		return SubscriptionResult{}, err
+	}
+	result := SubscriptionResult{
+		Path: cachePath, FromCache: usedCache, UsedCache: usedCache, Sources: len(docs), Diff: diff,
+		UpdatedAt: time.Now().Format(time.RFC3339),
+	}
+	return result, errors.Join(errs...)
+}
+
+// commitMergedSubscription moves a merged profile into the applied cache and
+// keeps the replaced profile and its identity for rollback. The identity file
+// is cleared first, so an interrupted write can never pair a stale identity
+// with new content.
+func commitMergedSubscription(dataRoot string, merged []byte, identity string, forceFetch bool) (SubscriptionDiff, error) {
+	cachePath := filepath.Join(dataRoot, subscriptionCacheFileName)
 	old, _ := os.ReadFile(cachePath)
 	diff := SubscriptionDiff{}
 	if len(bytes.TrimSpace(old)) > 0 && validProfileYAML(old) {
@@ -280,36 +399,32 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 		if !bytes.Equal(old, merged) {
 			oldIdentity, readErr := os.ReadFile(filepath.Join(dataRoot, subscriptionSourceFileName))
 			if readErr != nil {
-				return SubscriptionResult{}, readErr
+				return SubscriptionDiff{}, readErr
 			}
-			if err = storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName), nil); err != nil {
-				return SubscriptionResult{}, err
+			if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName), nil); err != nil {
+				return SubscriptionDiff{}, err
 			}
-			if err = storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousFileName), old); err != nil {
-				return SubscriptionResult{}, err
+			if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousFileName), old); err != nil {
+				return SubscriptionDiff{}, err
 			}
-			if err = storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName), oldIdentity); err != nil {
-				return SubscriptionResult{}, err
+			if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName), oldIdentity); err != nil {
+				return SubscriptionDiff{}, err
 			}
 		}
 	}
-	if err = storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionSourceFileName), nil); err != nil {
-		return SubscriptionResult{}, err
+	if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionSourceFileName), nil); err != nil {
+		return SubscriptionDiff{}, err
 	}
-	if err = storage.WritePrivateFileAtomic(cachePath, merged); err != nil {
-		return SubscriptionResult{}, err
+	if err := storage.WritePrivateFileAtomic(cachePath, merged); err != nil {
+		return SubscriptionDiff{}, err
 	}
-	if err = storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionSourceFileName), []byte(subscriptionSourceHash(identity))); err != nil {
-		return SubscriptionResult{}, err
+	if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionSourceFileName), []byte(subscriptionSourceHash(identity))); err != nil {
+		return SubscriptionDiff{}, err
 	}
 	if forceFetch {
 		clearSubscriptionPin(dataRoot)
 	}
-	result := SubscriptionResult{
-		Path: cachePath, FromCache: usedCache, UsedCache: usedCache, Sources: len(docs), Diff: diff,
-		UpdatedAt: time.Now().Format(time.RFC3339),
-	}
-	return result, errors.Join(errs...)
+	return diff, nil
 }
 
 func subscriptionSourceHash(identity string) string {
@@ -319,8 +434,10 @@ func subscriptionSourceHash(identity string) string {
 
 // loadSubscriptionSources downloads every enabled source in parallel and keeps
 // the priority order. Sources are independent, so N unreachable servers cost
-// one timeout instead of N while the serial network runner waits.
-func loadSubscriptionSources(dataRoot string, enabled []SubscriptionSource, forceFetch bool) ([][]byte, []error, bool) {
+// one timeout instead of N while the serial network runner waits. The fresh
+// count tells a probe whether any source produced a current document; a set
+// that only replays per-source caches must not be applied as an update.
+func loadSubscriptionSources(dataRoot string, enabled []SubscriptionSource, forceFetch bool) ([][]byte, []error, bool, int) {
 	type loaded struct {
 		raw       []byte
 		fromCache bool
@@ -340,6 +457,7 @@ func loadSubscriptionSources(dataRoot string, enabled []SubscriptionSource, forc
 	var docs [][]byte
 	var errs []error
 	usedCache := false
+	fresh := 0
 	for index, result := range results {
 		if result.err != nil {
 			errs = append(errs, fmt.Errorf("%s：%w", enabled[index].Name, result.err))
@@ -348,9 +466,12 @@ func loadSubscriptionSources(dataRoot string, enabled []SubscriptionSource, forc
 			continue
 		}
 		usedCache = usedCache || result.fromCache
+		if !result.fromCache {
+			fresh++
+		}
 		docs = append(docs, result.raw)
 	}
-	return docs, errs, usedCache
+	return docs, errs, usedCache, fresh
 }
 
 // subscriptionFetchBackoff keeps background syncs from paying the download

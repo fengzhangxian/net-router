@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,10 @@ proxies:
   - {name: proxy, type: direct}
 rules:
   - MATCH,DIRECT
+dns:
+  nameserver-policy:
+    'geosite:geolocation-!cn': [https://dns.example/dns-query]
+    '+.db.example.com': [223.5.5.5#DIRECT]
 `)
 	body, err := compactFlClashRuntime(raw)
 	if err != nil {
@@ -28,6 +33,9 @@ rules:
 	}
 	if !strings.Contains(payload["payload"], "mixed-port: 7890") {
 		t.Fatalf("runtime payload missing configuration: %s", payload["payload"])
+	}
+	if strings.Index(payload["payload"], "geosite:geolocation-!cn") > strings.Index(payload["payload"], "+.db.example.com") {
+		t.Fatal("controller payload reordered DNS policy precedence")
 	}
 	if strings.Contains(payload["payload"], "\n\n") {
 		t.Fatal("runtime payload retained redundant blank lines")
@@ -386,5 +394,203 @@ func TestConnectionUsesDirectDetectsDirectChain(t *testing.T) {
 	connection.Chains = []string{"默认代理组", "美国-vless"}
 	if connectionUsesDirect(connection) {
 		t.Fatal("proxy chain was classified as DIRECT")
+	}
+}
+
+// flClashDNSTestController serves /dns/query and the cache flush endpoints so
+// the inspection order can be observed without a real core.
+type flClashDNSTestController struct {
+	mu      sync.Mutex
+	flushes int
+	queries int
+	flushed bool
+	answer  func(domain string, flushed bool) (body string, status int)
+}
+
+func (s *flClashDNSTestController) flushedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushes
+}
+
+func (s *flClashDNSTestController) queryCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.queries
+}
+
+func (s *flClashDNSTestController) start(t *testing.T) flClashController {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case request.Method == http.MethodPost && strings.HasPrefix(request.URL.Path, "/cache/"):
+			s.mu.Lock()
+			s.flushes++
+			s.flushed = true
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case request.Method == http.MethodGet && request.URL.Path == "/dns/query":
+			s.mu.Lock()
+			s.queries++
+			flushed := s.flushed
+			s.mu.Unlock()
+			body, status := `{"Answer":[{"data":"93.184.216.34"}]}`, http.StatusOK
+			if s.answer != nil {
+				body, status = s.answer(request.URL.Query().Get("name"), flushed)
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return flClashController{baseURL: server.URL, secret: "test-secret"}
+}
+
+func TestFlClashDNSVerificationKeepsHotCache(t *testing.T) {
+	core := &flClashDNSTestController{}
+	controller := core.start(t)
+	expected := flClashExpectedRuntime{DomainRules: []string{"a.example.com", "b.example.com"}}
+
+	check := verifyFlClashDNSWithCacheFallback(&http.Client{Timeout: 5 * time.Second}, controller, expected, nil, false)
+	if check.err != nil {
+		t.Fatalf("hot verification failed: %v", check.err)
+	}
+	if check.suspicious {
+		t.Fatal("a healthy hot answer was marked suspicious")
+	}
+	if flushes := core.flushedCount(); flushes != 0 {
+		t.Fatalf("healthy inspection flushed the core cache %d times", flushes)
+	}
+	if queries := core.queryCount(); queries != 2 {
+		t.Fatalf("healthy inspection probed %d times, want 2", queries)
+	}
+}
+
+func TestFlClashDNSVerificationRechecksAfterFakeAnswer(t *testing.T) {
+	core := &flClashDNSTestController{answer: func(_ string, flushed bool) (string, int) {
+		if !flushed {
+			return `{"Answer":[{"data":"198.18.0.7"}]}`, http.StatusOK
+		}
+		return `{"Answer":[{"data":"93.184.216.34"}]}`, http.StatusOK
+	}}
+	controller := core.start(t)
+	expected := flClashExpectedRuntime{DomainRules: []string{"a.example.com", "b.example.com"}}
+
+	check := verifyFlClashDNSWithCacheFallback(&http.Client{Timeout: 5 * time.Second}, controller, expected, nil, false)
+	if check.err != nil {
+		t.Fatalf("verification did not recover after the cache flush: %v", check.err)
+	}
+	if check.suspicious {
+		t.Fatal("recovered verification still reports a suspicious answer")
+	}
+	// flushFlClashDNSCache posts to the fake-IP and DNS cache endpoints once.
+	if flushes := core.flushedCount(); flushes != 2 {
+		t.Fatalf("suspicious inspection flushed the cache %d times, want 2", flushes)
+	}
+	if queries := core.queryCount(); queries != 4 {
+		t.Fatalf("recheck probed %d times, want 4", queries)
+	}
+}
+
+func TestFlClashDNSVerificationFailsWhenEveryDomainFails(t *testing.T) {
+	servfail := `all DNS requests failed, first error: server failure: SERVFAIL`
+	core := &flClashDNSTestController{answer: func(string, bool) (string, int) {
+		return servfail, http.StatusInternalServerError
+	}}
+	controller := core.start(t)
+	expected := flClashExpectedRuntime{DomainRules: []string{"a.example.com", "b.example.com"}}
+
+	start := time.Now()
+	check := verifyFlClashDNSWithCacheFallback(&http.Client{Timeout: 5 * time.Second}, controller, expected, nil, false)
+	if !errors.Is(check.err, errFlClashDNSVerification) {
+		t.Fatalf("all-domains failure returned %v, want errFlClashDNSVerification", check.err)
+	}
+	if !check.suspicious {
+		t.Fatal("all-domains failure was not marked suspicious")
+	}
+	if flushes := core.flushedCount(); flushes != 2 {
+		t.Fatalf("cache fallback ran %d flush requests, want exactly 2 (one recheck)", flushes)
+	}
+	// Two domains, one 200ms retry each, two rounds.
+	if queries := core.queryCount(); queries != 8 {
+		t.Fatalf("failing inspection probed %d times, want 8", queries)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("cache fallback nested retries: took %s", elapsed)
+	}
+	found := false
+	for _, warning := range check.warnings {
+		if strings.Contains(warning, "SERVFAIL") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings do not surface the sanitized response body: %v", check.warnings)
+	}
+}
+
+func TestFlClashDNSVerificationWarnsOnSingleDomainFailure(t *testing.T) {
+	core := &flClashDNSTestController{answer: func(domain string, _ bool) (string, int) {
+		if domain == "broken.example.com" {
+			return `all DNS requests failed, first error: server failure: SERVFAIL`, http.StatusInternalServerError
+		}
+		return `{"Answer":[{"data":"93.184.216.34"}]}`, http.StatusOK
+	}}
+	controller := core.start(t)
+	expected := flClashExpectedRuntime{DomainRules: []string{"a.example.com", "broken.example.com"}}
+
+	check := verifyFlClashDNSWithCacheFallback(&http.Client{Timeout: 5 * time.Second}, controller, expected, nil, false)
+	if check.err != nil {
+		t.Fatalf("a single failing domain must stay a warning, got %v", check.err)
+	}
+	if !check.suspicious {
+		t.Fatal("single failing domain was not marked suspicious")
+	}
+	if flushes := core.flushedCount(); flushes != 2 {
+		t.Fatalf("suspicious inspection flushed the cache %d times, want 2", flushes)
+	}
+	joined := strings.Join(check.warnings, "\n")
+	if !strings.Contains(joined, "broken.example.com") || !strings.Contains(joined, "SERVFAIL") {
+		t.Fatalf("single-domain warning lost its cause: %v", check.warnings)
+	}
+}
+
+func TestFlClashControllerErrorSanitizesResponseDetail(t *testing.T) {
+	const secret = "s3cr3t-controller-token"
+	body := "all DNS requests failed\n first error: server failure: SERVFAIL\n" +
+		"Authorization: Bearer echoed-other-token\n" +
+		"see https://example.com/sub?token=" + secret + "\n" + strings.Repeat("x", 400)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	var target struct{}
+	err := getFlClashControllerJSON(server.Client(), flClashController{baseURL: server.URL, secret: secret}, "/dns/query?name=a.example.com", &target)
+	if err == nil {
+		t.Fatal("non-2xx controller response was accepted")
+	}
+	var statusErr *flClashControllerStatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("error lost its status type: %v", err)
+	}
+	if !strings.Contains(statusErr.Detail, "SERVFAIL") {
+		t.Fatalf("detail dropped the response reason: %q", statusErr.Detail)
+	}
+	if strings.Contains(statusErr.Detail, secret) || strings.Contains(statusErr.Detail, "token") {
+		t.Fatalf("detail leaked the secret: %q", statusErr.Detail)
+	}
+	if strings.Contains(statusErr.Detail, "\n") || strings.Contains(statusErr.Detail, "https://") {
+		t.Fatalf("detail kept a newline or URL: %q", statusErr.Detail)
+	}
+	if strings.Contains(statusErr.Detail, "Authorization") || strings.Contains(statusErr.Detail, "echoed-other-token") {
+		t.Fatalf("detail leaked an authorization header: %q", statusErr.Detail)
+	}
+	if len(statusErr.Detail) > flClashControllerDetailLimit {
+		t.Fatalf("detail was not length limited: %d", len(statusErr.Detail))
 	}
 }

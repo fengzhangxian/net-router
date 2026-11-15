@@ -63,6 +63,32 @@ func (c *applyRollbackContext) captureAppliedState() {
 	c.appliedIPv6, _, _ = peekIPv6EgressGuardState(filepath.Join(c.root, ipv6EgressGuardFileName))
 }
 
+// persistedFlClashRuntimeName returns the runtime recorded as active without
+// touching the controller. It is used when a caller already knows which
+// runtime it is judging and only needs a fallback when that file is absent.
+func persistedFlClashRuntimeName(root string) string {
+	state, err := loadFlClashAppliedRuntimes(filepath.Join(root, flClashAppliedRuntimeFileName))
+	if err != nil || len(state.Runtimes) == 0 {
+		return ""
+	}
+	switch state.CurrentRuntime {
+	case "flclash-split-runtime.yaml", "flclash-wired-runtime.yaml", "flclash-wifi-runtime.yaml":
+		if state.Runtimes[state.CurrentRuntime].SHA256 != "" {
+			return state.CurrentRuntime
+		}
+	}
+	return ""
+}
+
+func existingFlClashRuntimeName(root, preferred string) string {
+	if preferred != "" {
+		if _, err := os.Stat(filepath.Join(root, preferred)); err == nil {
+			return preferred
+		}
+	}
+	return persistedFlClashRuntimeName(root)
+}
+
 // Inspect the controller before changing it: the persisted scheme may already
 // describe the requested mode, not the runtime that FlClash is running.
 func activeFlClashRuntime(root string) string {
@@ -70,8 +96,8 @@ func activeFlClashRuntime(root string) string {
 	if err != nil || len(state.Runtimes) == 0 {
 		return ""
 	}
-	if (state.CurrentRuntime == "flclash-split-runtime.yaml" || state.CurrentRuntime == "flclash-wired-runtime.yaml" || state.CurrentRuntime == "flclash-wifi-runtime.yaml") && state.Runtimes[state.CurrentRuntime].SHA256 != "" {
-		return state.CurrentRuntime
+	if name := persistedFlClashRuntimeName(root); name != "" {
+		return name
 	}
 	// Older state files do not identify the active runtime. Inspect the
 	// controller rather than guessing from timestamps or the desired scheme.
@@ -108,12 +134,19 @@ func matchingFlClashRuntime(root string, controller flClashController, client *h
 }
 
 func (c applyRollbackContext) restore() error {
+	// Files have already been restored. Retain both generations until network
+	// recovery succeeds, including when obtaining a fresh snapshot fails.
+	path := filepath.Join(c.root, proxyRoutesFileName)
+	pending := append(append([]ManagedNetworkRoute{}, c.previousProxy.Routes...), c.appliedProxy.Routes...)
+	if err := saveProxyRouteState(path, pending); err != nil {
+		return fmt.Errorf("保存待回滚路由所有权失败：%w", err)
+	}
 	snapshot, err := (network.WindowsNetwork{}).Snapshot()
 	if err != nil {
 		return err
 	}
 	var errs []error
-	if err = restoreManagedRouteState(snapshot, c.appliedProxy, c.previousProxy); err != nil {
+	if err = restoreManagedRouteStateWithOperator(path, snapshot, c.appliedProxy, c.previousProxy, windowsManagedRouteOperator{}); err != nil {
 		errs = append(errs, err)
 	}
 	if err = c.restoreForwarding(snapshot); err != nil {
@@ -232,36 +265,51 @@ func (c applyRollbackContext) restoreFlClashRuntime() error {
 	return nil
 }
 
-func restoreManagedRouteState(snapshot network.Snapshot, applied, previous proxyRouteState) error {
-	operator := windowsManagedRouteOperator{}
+func restoreManagedRouteStateWithOperator(path string, snapshot network.Snapshot, applied, previous proxyRouteState, operator managedRouteOperator) error {
+	var publicationErr error
+	previous.Routes, publicationErr = mergeManagedDNSRoutes(filepath.Dir(path), previous.Routes)
+	if publicationErr != nil {
+		return publicationErr
+	}
 	previousKeys := map[string]bool{}
+	remaining := append([]ManagedNetworkRoute{}, previous.Routes...)
 	for _, route := range previous.Routes {
-		previousKeys[managedRouteKey(route)] = true
+		previousKeys[managedPhysicalKey(route)] = true
 	}
+	var errs []error
+	seen := map[string]bool{}
 	for _, route := range applied.Routes {
-		if previousKeys[managedRouteKey(route)] || !routeInSnapshot(snapshot, route) {
+		key := managedPhysicalKey(route)
+		if previousKeys[key] || seen[key] || !routeInSnapshot(snapshot, route) {
 			continue
 		}
-		if err := operator.ForceDelete(snapshot, route); err != nil {
-			return fmt.Errorf("回滚删除路由 %s 失败：%w", route.Prefix, err)
+		seen[key] = true
+		var err error
+		if force, ok := operator.(managedRouteForceDeleter); ok {
+			err = force.ForceDelete(snapshot, route)
+		} else {
+			err = operator.Delete(snapshot, route)
+		}
+		if err != nil {
+			remaining = append(remaining, route)
+			errs = append(errs, fmt.Errorf("回滚删除路由 %s 失败：%w", route.Prefix, err))
 		}
 	}
-	appliedKeys := map[string]bool{}
-	for _, route := range applied.Routes {
-		appliedKeys[managedRouteKey(route)] = true
-	}
+	seen = map[string]bool{}
 	for _, route := range previous.Routes {
-		if appliedKeys[managedRouteKey(route)] && routeInSnapshot(snapshot, route) {
+		key := managedPhysicalKey(route)
+		if seen[key] || routeInSnapshot(snapshot, route) {
 			continue
 		}
-		if routeInSnapshot(snapshot, route) {
-			continue
-		}
+		seen[key] = true
 		if err := operator.Add(snapshot, route); err != nil {
-			return fmt.Errorf("回滚恢复路由 %s 失败：%w", route.Prefix, err)
+			errs = append(errs, fmt.Errorf("回滚恢复路由 %s 失败：%w", route.Prefix, err))
 		}
 	}
-	return nil
+	if err := saveProxyRouteState(path, remaining); err != nil {
+		errs = append(errs, fmt.Errorf("保存回滚后路由所有权失败：%w", err))
+	}
+	return errors.Join(errs...)
 }
 
 // Keep metric recovery inside the same serial command as configuration apply.

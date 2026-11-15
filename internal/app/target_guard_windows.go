@@ -31,32 +31,57 @@ import (
 // ReconcileTargetGuards installs protection before routes or DNS answers change.
 // Call under the same lock as route application; invoke undo after route rollback.
 // Persistent protection is intentionally retained on normal process shutdown.
-func ReconcileTargetGuards(snapshot network.Snapshot, rules []RouteRule, resolved []ResolvedRouteRule) (func() error, error) {
+func ReconcileTargetGuards(snapshot network.Snapshot, rules []RouteRule, resolved []ResolvedRouteRule, roots ...string) (func() error, error) {
 	if !snapshot.Elevated {
 		return nil, ErrElevationRequired
+	}
+	if err := requireNetworkResourceWriter(); err != nil {
+		return nil, err
 	}
 	planned, err := targetGuardRulesFromSnapshot(snapshot, rules, resolved)
 	if err != nil {
 		return nil, err
 	}
-	return reconcileTargetGuards(planned, windowsTargetGuardOperator{}, snapshot)
+	var operator targetGuardOperator = windowsTargetGuardOperator{}
+	for _, root := range roots {
+		operator = managedDNSGuardOperator{base: operator, root: root, snapshot: snapshot}
+	}
+	return reconcileTargetGuards(planned, operator, snapshot)
 }
 
 // CleanupTargetGuards releases this application's filters/provider/sublayer only.
 // Use for explicit feature disable/uninstall, never ordinary process exit.
-func CleanupTargetGuards() error { return cleanupTargetGuards(windowsTargetGuardOperator{}) }
+func CleanupTargetGuards(roots ...string) error {
+	if err := requireNetworkResourceWriter(); err != nil {
+		return err
+	}
+	if len(roots) == 0 {
+		return cleanupTargetGuards(windowsTargetGuardOperator{})
+	}
+	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	if err != nil {
+		return err
+	}
+	var retained []targetGuardFilter
+	for _, root := range roots {
+		retained, err = mergeManagedDNSGuards(root, snapshot, retained)
+		if err != nil {
+			return err
+		}
+	}
+	return (windowsTargetGuardOperator{}).Replace(retained)
+}
 
 func targetGuardRulesFromSnapshot(snapshot network.Snapshot, rules []RouteRule, resolved []ResolvedRouteRule) ([]targetGuardRule, error) {
 	adapter := func(id, name string) targetGuardAdapter {
 		if id == "" && name == "" {
 			return targetGuardAdapter{}
 		}
-		for _, a := range snapshot.Adapters {
-			if (id != "" && a.ID == id) || (id == "" && a.Name == name) {
-				return targetGuardAdapter{a.LUID, a.Up}
-			}
+		a, err := adapterByIDOrName(snapshot, id, name)
+		if err != nil {
+			return targetGuardAdapter{}
 		}
-		return targetGuardAdapter{}
+		return targetGuardAdapter{a.LUID, a.Up}
 	}
 	out := make([]targetGuardRule, 0, len(rules))
 	for _, rule := range rules {
@@ -71,24 +96,25 @@ func targetGuardRulesFromSnapshot(snapshot network.Snapshot, rules []RouteRule, 
 			return nil, fmt.Errorf("rule %s: invalid offline policy", rule.ID)
 		}
 		r := targetGuardRule{ID: rule.ID, Enabled: rule.Enabled, Target: adapter(rule.TargetID, rule.TargetName), Fallback: policy, Backup: adapter(rule.FallbackID, rule.FallbackName)}
-		r.TargetMissing = true
-		for _, a := range snapshot.Adapters {
-			if (rule.TargetID != "" && a.ID == rule.TargetID) || (rule.TargetID == "" && rule.TargetName != "" && a.Name == rule.TargetName) {
-				r.TargetMissing = false
-				break
-			}
-		}
+		_, targetErr := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
+		r.TargetMissing = targetErr != nil
 		if rule.Enabled && r.TargetMissing {
 			log.Printf("WARNING target guard skipped: rule=%q target_id=%q target_name=%q: adapter absent from current snapshot", rule.ID, rule.TargetID, rule.TargetName)
 		}
 		if rule.Enabled {
 			addresses := append([]string(nil), rule.LastAddress...)
+			if domainGenerationMatches(snapshot, rule) {
+				ranges, _ := effectiveFakeIPRanges(nil)
+				retained, _ := sanitizeCachedPrefixes(rule.RetainedAddresses, ranges)
+				addresses = uniqueSortedPrefixes(append(addresses, retained...))
+			}
 			if rule.Kind == "ip" {
 				addresses = append(addresses, rule.Match)
 			}
 			for _, entry := range resolved {
 				if entry.Rule.ID == rule.ID {
-					addresses = append(addresses, entry.Prefixes...)
+					addresses = append([]string(nil), entry.Prefixes...)
+					break
 				}
 			}
 			for _, value := range addresses {
@@ -136,8 +162,9 @@ type targetGuardFilter struct {
 }
 
 // planTargetGuards is pure. Empty Fallback means pause, never implicit fail-open.
-// Empty Prefixes is valid for an unresolved domain; reconcile retains its last
-// known addresses. The caller must not publish new DNS answers before protection.
+// Empty Prefixes is valid for an unresolved domain. Last-known addresses must
+// come from the rule's DNS cache, not historical filters for a former binding.
+// The caller must not publish new DNS answers before protection.
 func planTargetGuards(rules []targetGuardRule) ([]targetGuardFilter, error) {
 	var plan []targetGuardFilter
 	ids := map[string]bool{}
@@ -173,6 +200,13 @@ func planTargetGuards(rules []targetGuardRule) ([]targetGuardFilter, error) {
 			plan = append(plan, targetGuardFilter{r.ID, p.Masked(), luid})
 		}
 	}
+	claims := make(map[netip.Prefix]targetGuardFilter)
+	for _, f := range plan {
+		if previous, ok := claims[f.Prefix]; ok && previous.AllowedLUID != f.AllowedLUID {
+			return nil, fmt.Errorf("target guard conflict: prefix=%s rules=%s,%s have different target adapters", f.Prefix, previous.RuleID, f.RuleID)
+		}
+		claims[f.Prefix] = f
+	}
 	return normalizeTargetGuardFilters(carveTargetGuardOverlaps(plan))
 }
 
@@ -181,20 +215,15 @@ func planTargetGuards(rules []targetGuardRule) ([]targetGuardFilter, error) {
 // packet whose local interface is not AllowedLUID, so a broad guard bound to one
 // link would otherwise kill a narrower target bound to another link. Narrower
 // prefixes with a different LUID are removed from the broader prefix; the
-// remaining ranges keep the broader owner.
+// remaining ranges keep the broader owner. Equal-prefix conflicts are rejected
+// by planTargetGuards before reaching this function.
 func carveTargetGuardOverlaps(plan []targetGuardFilter) []targetGuardFilter {
 	out := make([]targetGuardFilter, 0, len(plan))
 	for _, f := range plan {
 		pieces := []netip.Prefix{f.Prefix}
 		for _, g := range plan {
-			if g.AllowedLUID == f.AllowedLUID {
-				continue
-			}
-			// Equal-prefix conflicts have a stable owner independent of input order.
-			if g.Prefix == f.Prefix {
-				if g.RuleID < f.RuleID || (g.RuleID == f.RuleID && g.AllowedLUID < f.AllowedLUID) {
-					pieces = nil
-				}
+			// Equal-prefix conflicts never reach here; equal LUIDs share one owner.
+			if g.AllowedLUID == f.AllowedLUID || g.Prefix == f.Prefix {
 				continue
 			}
 			if !g.Prefix.IsValid() || g.Prefix.Bits() <= f.Prefix.Bits() {
@@ -203,24 +232,32 @@ func carveTargetGuardOverlaps(plan []targetGuardFilter) []targetGuardFilter {
 			if !f.Prefix.Contains(g.Prefix.Addr()) {
 				continue
 			}
-			var next []netip.Prefix
-			for _, p := range pieces {
-				if g.Prefix.Bits() <= p.Bits() && g.Prefix.Contains(p.Addr()) {
-					continue
-				}
-				if p.Bits() < g.Prefix.Bits() && p.Contains(g.Prefix.Addr()) {
-					next = append(next, subtractPrefix(p, g.Prefix)...)
-				} else {
-					next = append(next, p)
-				}
-			}
-			pieces = next
+			pieces = subtractPrefixPieces(pieces, g.Prefix)
 		}
 		for _, p := range pieces {
 			out = append(out, targetGuardFilter{f.RuleID, p, f.AllowedLUID})
 		}
 	}
 	return out
+}
+
+// subtractPrefixPieces removes inner from every overlapping piece.
+func subtractPrefixPieces(pieces []netip.Prefix, inner netip.Prefix) []netip.Prefix {
+	if !inner.IsValid() {
+		return pieces
+	}
+	var next []netip.Prefix
+	for _, p := range pieces {
+		if inner.Bits() <= p.Bits() && inner.Contains(p.Addr()) {
+			continue
+		}
+		if p.Bits() < inner.Bits() && p.Contains(inner.Addr()) {
+			next = append(next, subtractPrefix(p, inner)...)
+		} else {
+			next = append(next, p)
+		}
+	}
+	return next
 }
 
 // subtractPrefix removes inner from outer, returning the disjoint remainder.
@@ -253,17 +290,28 @@ func nextPrefixAddr(addr netip.Addr, bits int) netip.Addr {
 }
 
 func normalizeTargetGuardFilters(plan []targetGuardFilter) ([]targetGuardFilter, error) {
+	type filterIdentity struct {
+		prefix netip.Prefix
+		luid   uint64
+	}
 	out := make([]targetGuardFilter, 0, len(plan))
-	seen := map[targetGuardFilter]bool{}
+	chosen := map[filterIdentity]int{}
 	for _, f := range plan {
 		if strings.TrimSpace(f.RuleID) == "" || len(f.RuleID) > 256 || strings.ContainsRune(f.RuleID, 0) || !f.Prefix.IsValid() || !f.Prefix.Addr().Is4() {
 			return nil, errors.New("invalid target guard filter")
 		}
 		f.Prefix = f.Prefix.Masked()
-		if !seen[f] {
-			seen[f] = true
-			out = append(out, f)
+		identity := filterIdentity{f.Prefix, f.AllowedLUID}
+		if index, ok := chosen[identity]; ok {
+			// Two rules that resolve to the same prefix and target need one
+			// filter. Keep the lowest rule ID so the choice is order-independent.
+			if f.RuleID < out[index].RuleID {
+				out[index] = f
+			}
+			continue
 		}
+		chosen[identity] = len(out)
+		out = append(out, f)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
@@ -285,11 +333,10 @@ type targetGuardOperator interface {
 	Replace([]targetGuardFilter) error
 }
 
-// reconcileTargetGuards retains previous DNS addresses until a rule is removed
-// or explicitly disabled/default-fallback. This also covers cached DNS answers
-// and open connections after a DNS rotation or process restart. Return undo is
-// for the apply transaction; register it only after success, and run it AFTER
-// restoring routes. On uncertain recovery retain guards and reconcile again.
+// reconcileTargetGuards installs the planner's current and one-cycle retained
+// addresses. Failed resolution supplies the rule's last-known addresses;
+// persisted filters alone cannot establish which target owned a cached address.
+// Return undo is for the apply transaction; run it AFTER restoring routes.
 func reconcileTargetGuards(rules []targetGuardRule, op targetGuardOperator, snapshots ...network.Snapshot) (func() error, error) {
 	if op == nil {
 		return nil, errors.New("nil target guard operator")
@@ -298,16 +345,7 @@ func reconcileTargetGuards(rules []targetGuardRule, op targetGuardOperator, snap
 	if err != nil {
 		return nil, err
 	}
-	expanded := append([]targetGuardRule(nil), rules...)
-	for i := range expanded {
-		expanded[i].Prefixes = append([]netip.Prefix(nil), expanded[i].Prefixes...)
-		for _, f := range previous {
-			if f.RuleID == expanded[i].ID {
-				expanded[i].Prefixes = append(expanded[i].Prefixes, f.Prefix)
-			}
-		}
-	}
-	desired, err := planTargetGuards(expanded)
+	desired, err := planTargetGuards(rules)
 	if err != nil {
 		return nil, err
 	}
@@ -623,6 +661,14 @@ func (dllTargetGuardAPI) AddSublayer(h uintptr, name string) error {
 func (dllTargetGuardAPI) AddFilter(h uintptr, f targetGuardFilter) error { return tgAdd(h, f) }
 
 func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error) {
+	// The production operator rewrites the shared provider/sublayer, which every
+	// data directory sees. Fakes used by tests bypass this check so they can
+	// exercise the replace flow without owning the real machine resources.
+	if o.Native == nil {
+		if err := requireNetworkResourceWriter(); err != nil {
+			return err
+		}
+	}
 	plan, err = normalizeTargetGuardFilters(plan)
 	if err != nil {
 		return err

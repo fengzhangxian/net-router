@@ -28,7 +28,7 @@ func (a *App) adapterBoardOfflineTools(c *ui.Context) {
 	options := []string{}
 	adapters := map[string]network.Adapter{}
 	for _, g := range groups {
-		if g.Adapter.ID == "" || !isAdapterBoardTarget(g.Adapter) {
+		if g.Adapter.ID == "" || !a.adapterBoard.isTarget(g.Adapter) {
 			continue
 		}
 		label := g.Adapter.Name + " · " + g.Adapter.ID
@@ -65,7 +65,7 @@ func (a *App) setAdapterBoardOffline(ids []string, policy string, backup network
 	if policy != "block" && policy != "default" && policy != "backup" {
 		return 0, errors.New("请选择有效断线策略")
 	}
-	if policy == "backup" && (!isAdapterBoardTarget(backup) || backup.ID == "") {
+	if policy == "backup" && (!a.adapterBoard.isTarget(backup) || backup.ID == "") {
 		return 0, errors.New("请选择带稳定标识且可作为出口的备用网卡")
 	}
 	if policy != "backup" {

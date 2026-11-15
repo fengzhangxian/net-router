@@ -57,7 +57,7 @@ func fixture() network.Snapshot {
 	return network.Snapshot{Elevated: true, Adapters: []network.Adapter{
 		{ID: "wired", Name: "Ethernet", Kind: "Ethernet", Up: true, Metric: 25, Automatic: true, Addresses: []string{"192.168.30.2/24"}},
 		{ID: "wifi", Name: "WLAN", Kind: "Wi-Fi", Up: true, Metric: 10, Addresses: []string{"192.168.43.2/24"}},
-		{ID: "vpn", Name: "OpenVPN", Kind: "Virtual", Up: true, Metric: 1, Addresses: []string{"10.7.0.5/24"}},
+		{ID: "vpn", Name: "OpenVPN", Kind: "Virtual", IfType: 53, Tunnel: true, Up: true, Metric: 1, Addresses: []string{"10.7.0.5/24"}},
 	}, Routes: []network.Route{
 		{InterfaceID: "wired", InterfaceName: "Ethernet", Prefix: "0.0.0.0/0", NextHop: "192.168.30.1", Metric: 0},
 		{InterfaceID: "wifi", InterfaceName: "WLAN", Prefix: "0.0.0.0/0", NextHop: "192.168.43.1", Metric: 0},

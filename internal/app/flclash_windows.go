@@ -29,9 +29,18 @@ func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (built
 	if strings.TrimSpace(options.Mode) == "" {
 		options.Mode = "split"
 	}
-	options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(discoverOpenVPNPrefixes(), "\n"))
+	settings, err := (AppSettingsStore{Root: dataRoot}).Load()
+	if err != nil {
+		return builtFlClashProfile{}, err
+	}
+	snapshot, snapshotErr := (network.WindowsNetwork{}).Snapshot()
+	exclusions, warnings := resolveDirectExclusions(snapshot, settings.AdditionalDirectExclusions, nil)
+	if snapshotErr != nil {
+		warnings = append(warnings, "读取网络快照失败，自动直连排除暂不可用："+snapshotErr.Error())
+	}
+	options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(exclusions, "\n"))
 	if options.Mode == "split" || options.Mode == "wifi" {
-		options = includeWifiNetworks(options)
+		options = addWifiNetworks(options, snapshot)
 	}
 	if strings.TrimSpace(source) == "" {
 		return builtFlClashProfile{}, errors.New("请先选择代理 YAML 文件")
@@ -45,6 +54,7 @@ func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (built
 		options, endpoints = includeProxyEndpoints(options, raw, dataRoot)
 	}
 	transformed, summary, err := TransformProfile(raw, options)
+	summary.Warnings = append(summary.Warnings, warnings...)
 	if err != nil {
 		return builtFlClashProfile{Endpoints: endpoints}, err
 	}
@@ -120,7 +130,7 @@ func includeProxyEndpoints(options ProfileOptions, raw []byte, dataRoot string) 
 		servers = nil
 	}
 	// 订阅可能同时包含 proxies 和 proxy-providers，两者的节点出口都要排除。
-	servers = mergeServerLists(servers, providerServerCandidates(raw, dataRoot))
+	servers = mergeServerLists(servers, providerServerCandidates(raw, dataRoot, options.ProviderDataDirectory))
 	if len(servers) == 0 {
 		return options, nil
 	}

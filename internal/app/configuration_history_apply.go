@@ -4,7 +4,7 @@ func (a *App) applyRestoredConfiguration() {
 	if a.busy {
 		return
 	}
-	a.operation("应用恢复后的配置", func() error {
+	a.operation(operationConfig, "应用恢复后的配置", func() error {
 		return a.networkRunner.Do("应用历史配置", func() error {
 			scheme, err := a.schemeStore.Load()
 			if err != nil {

@@ -14,12 +14,13 @@ import (
 
 const defaultExclusions = ""
 
-func mergeTunnelExclusions(configured string, snapshot network.Snapshot) string {
+func mergeTunnelExclusions(configured string, snapshot network.Snapshot, managed ...func(network.Adapter) bool) string {
 	seen := map[string]bool{}
 	prefixes := []string{}
 	for _, value := range strings.Fields(configured) {
 		prefix, err := netip.ParsePrefix(value)
-		if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() || seen[prefix.String()] {
+		// Configured entries may be IPv4 or IPv6; the tunnel itself stays IPv4.
+		if err != nil || prefix.Bits() == 0 || prefix != prefix.Masked() || seen[prefix.String()] {
 			continue
 		}
 		seen[prefix.String()] = true
@@ -30,8 +31,7 @@ func mergeTunnelExclusions(configured string, snapshot network.Snapshot) string 
 		if err != nil || !adapter.Up {
 			continue
 		}
-		name := strings.ToLower(adapter.Name + " " + adapter.Description)
-		if !network.IsVPN(name) || strings.Contains(name, "flclash") {
+		if !network.IsTunnel(adapter) || (len(managed) > 0 && managed[0] != nil && managed[0](adapter)) {
 			continue
 		}
 		prefix, err := netip.ParsePrefix(route.Prefix)
@@ -63,17 +63,89 @@ type ProfileOptions struct {
 	CompanyDNS       string
 	Exclusions       string
 	RouteRules       []RouteRule
+	ManagedDNS       ManagedDNSSettings
 	RulePrefixes     []string
 	DirectDomains    []string
 	DirectProcesses  []string
 	Programs         []ProgramRule
 	DomainRules      []DomainRule
 	ProfileOverrides string
-	TunMTU           int
-	TunStack         string
+	// ProviderDataDirectory locates the proxy program's own data directory so
+	// relative proxy-provider paths resolve there before our own data root.
+	ProviderDataDirectory string
+	TunMTU                int
+	TunStack              string
 	// DirectOnly keeps the persisted "wired" policy when the wireless line
 	// temporarily carries traffic: all ordinary traffic stays direct.
 	DirectOnly bool
+}
+
+// ruleDNSHosts lists /32 (or /128) prefixes for every plain DNS server the
+// rules rely on, so they can be kept outside the TUN capture.
+func ruleDNSHosts(rules []RouteRule, companyDNS string) []string {
+	seen := map[string]bool{}
+	var hosts []string
+	add := func(value string) {
+		addr, err := netip.ParseAddr(strings.TrimSpace(value))
+		if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() {
+			return
+		}
+		prefix := netip.PrefixFrom(addr, addr.BitLen()).String()
+		if !seen[prefix] {
+			seen[prefix] = true
+			hosts = append(hosts, prefix)
+		}
+	}
+	if companyDNS != "" {
+		add(companyDNS)
+	}
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Kind != "domain" {
+			continue
+		}
+		add(rule.DNS)
+	}
+	return hosts
+}
+
+// ruleDNSResolvers builds the nameserver-policy value for a rule's DNS. Plain
+// UDP/TCP resolvers are captured by the TUN adapter's dns-hijack, so their
+// queries loop back into the core and answer fake-IP addresses. Public
+// resolvers therefore lead with their DoH endpoint and keep the plain address
+// as a fallback when TLS to the resolver is blocked; the plain address is
+// excluded from the tunnel, so the fallback is not hijacked either. Intranet
+// resolvers stay as configured because only they know the internal zones.
+const defaultRuleDoH = "https://dns.alidns.com/dns-query"
+
+func ruleDNSResolvers(server, companyDNS string) []string {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		// A rule without an explicit resolver must not fall back to the source
+		// profile's nameserver, which a subscription can route through its proxy
+		// group and turn into fake-IP or HTTP 500. Prefer the configured company
+		// resolver so private zones keep resolving; only a profile without one
+		// needs the public DoH fallback.
+		server = strings.TrimSpace(companyDNS)
+		if server == "" {
+			return []string{defaultRuleDoH + "#DIRECT"}
+		}
+	}
+	if strings.Contains(server, "://") {
+		return []string{server + "#DIRECT"}
+	}
+	if doh, ok := publicDoH[server]; ok {
+		return []string{doh + "#DIRECT", server + "#DIRECT"}
+	}
+	return []string{server + "#DIRECT"}
+}
+
+var publicDoH = map[string]string{
+	"223.5.5.5":    "https://dns.alidns.com/dns-query",
+	"223.6.6.6":    "https://dns.alidns.com/dns-query",
+	"119.29.29.29": "https://doh.pub/dns-query",
+	"1.1.1.1":      "https://cloudflare-dns.com/dns-query",
+	"8.8.8.8":      "https://dns.google/dns-query",
+	"9.9.9.9":      "https://dns.quad9.net/dns-query",
 }
 
 func field(n *yaml.Node, key string) *yaml.Node {
@@ -108,6 +180,128 @@ func mapping(n *yaml.Node, key string) (*yaml.Node, error) {
 		return nil, fmt.Errorf("配置项 %s 不是映射结构", key)
 	}
 	return found, nil
+}
+
+// managedDNSPattern accepts only names whose overlap can be decided locally.
+// External rule sets and arbitrary wildcards cannot safely be assumed disjoint.
+func managedDNSPattern(value string) (base string, suffix, wildcard bool, err error) {
+	base = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(value)), ".")
+	if strings.HasPrefix(base, "+.") {
+		suffix, base = true, strings.TrimPrefix(base, "+.")
+	} else if strings.HasPrefix(base, "*.") {
+		suffix, wildcard, base = true, true, strings.TrimPrefix(base, "*.")
+	}
+	if base == "" {
+		return "", false, false, errors.New("empty domain")
+	}
+	for _, label := range strings.Split(base, ".") {
+		if label == "" {
+			return "", false, false, errors.New("empty domain label")
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return "", false, false, fmt.Errorf("unsupported domain pattern %q", value)
+			}
+		}
+	}
+	return base, suffix, wildcard, nil
+}
+
+func managedDNSWithin(name, domain string) bool {
+	return name == domain || strings.HasSuffix(name, "."+domain)
+}
+
+func applyManagedDNSProfile(root, dns, policy *yaml.Node, settings ManagedDNSSettings, domains []string) error {
+	address, err := netip.ParseAddrPort(strings.TrimSpace(settings.ListenAddress))
+	if err != nil || !address.Addr().Is4() || !address.Addr().IsLoopback() || address.Port() == 0 {
+		return errors.New("managed DNS 监听地址须为 IPv4 回环地址和非零端口")
+	}
+	// Reject merged mappings rather than overlook inherited hosts or DNS policy.
+	for _, node := range []*yaml.Node{root, dns} {
+		if field(node, "<<") != nil {
+			return errors.New("managed DNS 不支持根节点或 dns 的 YAML 合并，请展开配置")
+		}
+	}
+	for i, value := range domains {
+		base, suffix, _, parseErr := managedDNSPattern(value)
+		if parseErr != nil || suffix {
+			return fmt.Errorf("managed DNS 受管域名无效：%s", value)
+		}
+		domains[i] = base
+	}
+	filter := func(node *yaml.Node, hosts bool) error {
+		if node == nil {
+			return nil
+		}
+		if node.Kind != yaml.MappingNode {
+			return errors.New("managed DNS 要求 hosts 和 nameserver-policy 使用普通映射")
+		}
+		kept := make([]*yaml.Node, 0, len(node.Content))
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i].Value
+			lowerKey := strings.ToLower(key)
+			if !hosts && (strings.HasPrefix(lowerKey, "geosite:") || strings.HasPrefix(lowerKey, "rule-set:")) {
+				// Mihomo evaluates these matchers in YAML order. The managed
+				// suffix trie is prepended below, before every source matcher.
+				kept = append(kept, node.Content[i], node.Content[i+1])
+				continue
+			}
+			base, suffix, wildcard, parseErr := managedDNSPattern(key)
+			if parseErr != nil {
+				return fmt.Errorf("managed DNS 无法判定配置键 %q 的覆盖范围，请展开为明确域名：%w", key, parseErr)
+			}
+			remove := false
+			for _, domain := range domains {
+				if managedDNSWithin(base, domain) {
+					remove = true
+				} else if suffix && managedDNSWithin(domain, base) {
+					// A parent suffix policy loses to the more specific managed
+					// suffix. Hosts bypass DNS entirely, and parent wildcards have
+					// different matching rules: reject those broad conflicts so
+					// unrelated domains retain their source behavior.
+					if hosts || wildcard {
+						return fmt.Errorf("managed DNS 配置键 %q 同时覆盖受管及其他域名，请拆分该条目", key)
+					}
+				}
+			}
+			if !remove {
+				kept = append(kept, node.Content[i], node.Content[i+1])
+			}
+		}
+		node.Content = kept
+		return nil
+	}
+	if err := filter(policy, false); err != nil {
+		return err
+	}
+	if err := filter(field(root, "hosts"), true); err != nil {
+		return err
+	}
+	var fakeFilter []string
+	if node := field(dns, "fake-ip-filter"); node != nil {
+		if err := node.Decode(&fakeFilter); err != nil {
+			return errors.New("fake-ip-filter 格式错误")
+		}
+	}
+	// v1.19.33 preserves YAML policy order and builds a trie for each run of
+	// explicit names, separated by geosite/rule-set matchers. Put our suffixes
+	// first; appending them would let an earlier source matcher bypass the proxy.
+	// Keep all remaining entries in their original order for ordinary domains.
+	managedPolicy := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	for _, domain := range domains {
+		// #DIRECT pins the built-in direct outbound. Without it, a source
+		// profile with dns.respect-rules=true turns this loopback resolver into
+		// "RULES" and may send it through a proxy or a bound interface.
+		put(managedPolicy, "+."+domain, []string{address.String() + "#DIRECT"})
+		if !containsString(fakeFilter, "+."+domain) {
+			fakeFilter = append(fakeFilter, "+."+domain)
+		}
+	}
+	policy.Content = append(managedPolicy.Content, policy.Content...)
+	put(dns, "fake-ip-filter", fakeFilter)
+	put(dns, "use-system-hosts", false)
+	put(dns, "fake-ip-filter-mode", "blacklist")
+	return nil
 }
 
 func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummary, error) {
@@ -204,7 +398,9 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	seen := map[string]bool{}
 	for _, line := range strings.Fields(exclusions) {
 		p, err := netip.ParsePrefix(line)
-		if err != nil || !p.Addr().Is4() || p.Bits() == 0 || p != p.Masked() {
+		// Mihomo accepts IPv4 and IPv6 in tun.route-exclude-address; the tunnel
+		// itself stays IPv4-only, but the caller may pass VPN-side IPv6 prefixes.
+		if err != nil || p.Bits() == 0 || p != p.Masked() {
 			return nil, summary, fmt.Errorf("无效排除网段：%s", line)
 		}
 		if !seen[line] {
@@ -247,6 +443,18 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			seen[prefix] = true
 			prefixes = append(prefixes, prefix)
 		}
+	}
+	// Keep the resolvers that rule domains name outside the tunnel. A captured
+	// UDP/TCP query loops back into the core and comes back as a fake-IP answer,
+	// which then leaks into routes and access rules; excluding the resolver
+	// address keeps the lookup on the physical line for any resolver, public or
+	// intranet, including ones this build has no DoH mapping for.
+	for _, server := range ruleDNSHosts(options.RouteRules, options.CompanyDNS) {
+		if seen[server] {
+			continue
+		}
+		seen[server] = true
+		prefixes = append(prefixes, server)
 	}
 	directOnly := directMode
 	if directOnly && !seen["0.0.0.0/0"] {
@@ -359,11 +567,15 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			addedGuards[guard] = true
 		}
 	}
+	verificationDomains := []string{}
 	for _, rule := range options.RouteRules {
-		if rule.Kind == "domain" {
-			directDomainSuffixes = append(directDomainSuffixes, rule.Match)
+		if !rule.Enabled || rule.Kind != "domain" || strings.TrimSpace(rule.Match) == "" {
+			continue
 		}
+		directDomainSuffixes = append(directDomainSuffixes, rule.Match)
+		verificationDomains = append(verificationDomains, rule.Match)
 	}
+	put(root, "x-net-router-domain-rules", uniqueSortedDomains(verificationDomains))
 	directDomainSuffixes = uniqueSortedDomains(directDomainSuffixes)
 	for _, domain := range directDomainSuffixes {
 		guard := "DOMAIN-SUFFIX," + domain + ",DIRECT"
@@ -394,8 +606,13 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		guard := "IP-CIDR," + rule.Match + ",DIRECT,no-resolve"
 		if rule.Kind == "domain" {
 			guard = "DOMAIN-SUFFIX," + rule.Match + ",DIRECT"
-			if rule.DNS != "" {
-				domainPolicies[rule.Match] = rule.DNS
+			// Every enabled rule domain gets an explicit policy, even when the
+			// rule has no DNS of its own. A subscription update can replace the
+			// whole dns.nameserver-policy map; relying only on non-empty rule.DNS
+			// would leave those domains on the source resolver and reintroduce
+			// fake-IP or a proxy-group DoH that answers HTTP 500.
+			if domain := strings.TrimSpace(rule.Match); domain != "" {
+				domainPolicies[domain] = strings.TrimSpace(rule.DNS)
 			}
 		}
 		if !containsString(existing, guard) && !addedGuards[guard] {
@@ -409,6 +626,14 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	}
 	put(root, "rules", append(guards, protectedRules...))
 	put(root, "find-process-mode", "always")
+	// Mihomo persists fake-IP leases in cache.db when store-fake-ip is true, so a
+	// stale lease survives reloads, cache flushes and restarts. The router always
+	// regenerates the mapping and must never let an old lease outlive a reload.
+	profile, err := mapping(root, "profile")
+	if err != nil {
+		return nil, summary, err
+	}
+	put(profile, "store-fake-ip", false)
 	dns, err := mapping(root, "dns")
 	if err != nil {
 		return nil, summary, err
@@ -428,7 +653,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		}
 	}
 	for domain, dns := range domainPolicies {
-		put(policy, "+."+domain, []string{dns + "#DIRECT"})
+		put(policy, "+."+domain, ruleDNSResolvers(dns, options.CompanyDNS))
 	}
 	filter := []string{}
 	if node := field(dns, "fake-ip-filter"); node != nil {
@@ -448,6 +673,11 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		}
 	}
 	put(dns, "fake-ip-filter", filter)
+	if options.ManagedDNS.Enabled && len(verificationDomains) > 0 {
+		if err := applyManagedDNSProfile(root, dns, policy, options.ManagedDNS, uniqueSortedDomains(verificationDomains)); err != nil {
+			return nil, summary, err
+		}
+	}
 	put(root, "allow-lan", false)
 	put(root, "bind-address", "127.0.0.1")
 	groups := field(root, "proxy-groups")

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"net-router/internal/logging"
 	"net-router/internal/storage"
 )
 
@@ -109,7 +110,9 @@ func (t *applyTransaction) Step(name string, fn func() error) error {
 	t.state.Steps[index].FinishedAt = time.Now().Format(time.RFC3339)
 	if err != nil {
 		t.state.Steps[index].Status = "failed"
-		t.state.Steps[index].Detail = err.Error()
+		// Keep the stage name, error type and short reason for diagnosis, but
+		// never persist a controller secret or tokenized URL in the journal.
+		t.state.Steps[index].Detail = logging.RedactSensitive(err.Error())
 		_ = t.save()
 		return err
 	}
@@ -158,6 +161,10 @@ func (t *applyTransaction) Rollback(cause error) error {
 		}
 	}
 	for _, name := range t.state.Files {
+		// Published answers outlive a transaction and its restored runtime.
+		if name == managedDNSPublicationFileName {
+			continue
+		}
 		backup := filepath.Join(t.backupDir, name)
 		raw, err := os.ReadFile(backup)
 		if errors.Is(err, os.ErrNotExist) {
@@ -240,7 +247,7 @@ func recoverInterruptedApply(root string) (bool, error) {
 	// network. Rolling those files back without undoing the change would lose
 	// the original values or leave untracked routes behind, so they are merged
 	// instead of replaced; the next reconcile then restores the network.
-	merged := map[string]bool{}
+	merged := map[string]bool{managedDNSPublicationFileName: true}
 	if err := mergeRecoveredRouteState(root, backupDir); err != nil {
 		errs = append(errs, err)
 	}
@@ -301,13 +308,18 @@ func mergeRecoveredRouteState(root, backupDir string) error {
 	routes := make([]ManagedNetworkRoute, 0, len(current.Routes)+len(backup.Routes))
 	for _, list := range [][]ManagedNetworkRoute{backup.Routes, current.Routes} {
 		for _, route := range list {
-			key := managedRouteKey(route)
+			key := managedPhysicalKey(route)
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
 			routes = append(routes, route)
 		}
+	}
+	var publicationErr error
+	routes, publicationErr = mergeManagedDNSRoutes(root, routes)
+	if publicationErr != nil {
+		return publicationErr
 	}
 	if len(routes) == 0 {
 		return nil

@@ -1,0 +1,516 @@
+//go:build windows
+
+package app
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+	"net-router/internal/logging"
+	"net-router/internal/network"
+)
+
+// Policy updates retain the publication ledger: answers already held by clients
+// remain protected through listener reconfiguration and transaction rollback.
+type managedDNSRuntime struct {
+	server           *ManagedDNSServer
+	settings         ManagedDNSSettings
+	mu               sync.RWMutex
+	generation       uint64
+	retired          bool
+	rules            []RouteRule
+	companyDNS       string
+	appSettings      AppSettings
+	root             string
+	exchangeUpstream func(context.Context, []byte, string) ([]byte, error)
+	snapshot         func() (network.Snapshot, error)
+	// publishBatch 由测试注入；生产路径直接调用批量发布。
+	publishBatch func(context.Context, []RouteRule, []managedDNSAnswer, AppSettings) error
+	publish      func(context.Context, string, network.Snapshot, []RouteRule, string, []netip.Addr, AppSettings) error
+}
+
+var managedDNSRuntimes = struct {
+	sync.Mutex
+	items map[string]*managedDNSRuntime
+}{items: make(map[string]*managedDNSRuntime)}
+
+func managedDNSRule(rules []RouteRule, domain string) (RouteRule, error) {
+	return matchingManagedDNSRule(rules, domain)
+}
+
+func (r *managedDNSRuntime) policy() ([]RouteRule, string, AppSettings) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]RouteRule(nil), r.rules...), r.companyDNS, r.appSettings
+}
+
+// 每个运行时（含独立候选）拥有自己的代次空间；提交在发布锁内校验。
+type managedDNSPolicyContextKey struct{}
+
+func (r *managedDNSRuntime) publicationPolicy(ctx context.Context) (context.Context, []RouteRule, AppSettings) {
+	r.mu.RLock()
+	generation := r.generation
+	rules, settings := append([]RouteRule(nil), r.rules...), r.appSettings
+	r.mu.RUnlock()
+	check := func() error {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		if r.retired || r.generation != generation {
+			return fmt.Errorf("managed DNS policy changed")
+		}
+		return nil
+	}
+	return context.WithValue(ctx, managedDNSPolicyContextKey{}, check), rules, settings
+}
+
+// 同一代次内可继续应答；推进代次后，等待过发布锁的旧提交在校验时即失败关闭。
+func (r *managedDNSRuntime) updatePolicy(rules []RouteRule, companyDNS string, settings AppSettings) error {
+	unlock, err := LockManagedDNSPublication(5 * time.Second)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// 代次与规则必须一起切换，避免新代次携带旧规则进入提交。
+	r.generation++
+	r.rules = append([]RouteRule(nil), rules...)
+	r.companyDNS = companyDNS
+	r.appSettings = settings
+	return nil
+}
+
+// retire 用于监听器被替换或关闭：此后任何按旧策略发起的提交都不得落地。
+func (r *managedDNSRuntime) retire() error {
+	unlock, err := LockManagedDNSPublication(5 * time.Second)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	r.mu.Lock()
+	r.retired = true
+	r.generation++
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *managedDNSRuntime) unretire() {
+	r.mu.Lock()
+	r.retired = false
+	r.mu.Unlock()
+}
+
+// Canonicalize numeric endpoints before comparing. HTTPS uses a distinct TLS
+// protocol; reject literal self endpoints there too. Hostname DoH bootstrap is
+// performed by the upstream transport, never by the managed listener itself.
+func managedDNSCheckUpstream(upstream, listener string) error {
+	endpoint, err := netip.ParseAddrPort(listener)
+	if err != nil {
+		return err
+	}
+	var remote netip.AddrPort
+	if strings.HasPrefix(upstream, "https://") {
+		u, e := url.Parse(upstream)
+		if e != nil || u.User != nil || u.Hostname() == "" {
+			return fmt.Errorf("invalid managed DNS upstream")
+		}
+		ip, e := netip.ParseAddr(u.Hostname())
+		if e != nil {
+			return nil
+		}
+		port := u.Port()
+		if port == "" {
+			port = "443"
+		}
+		remote, err = netip.ParseAddrPort("[" + ip.String() + "]:" + port)
+	} else {
+		address, e := managedDNSUpstreamAddress(upstream)
+		if e != nil {
+			return e
+		}
+		remote, err = netip.ParseAddrPort(address)
+	}
+	if err != nil {
+		return err
+	}
+	if remote.Port() == endpoint.Port() && remote.Addr().Unmap() == endpoint.Addr().Unmap() {
+		return fmt.Errorf("managed DNS upstream points to its own listener")
+	}
+	return nil
+}
+
+// Bound both log volume and memory under arbitrary subdomain traffic. Only
+// failures are logged, with a shared per-root/phase interval across candidates.
+var managedDNSFailureLogs = struct {
+	sync.Mutex
+	last map[string]time.Time
+}{last: make(map[string]time.Time)}
+
+var managedDNSLogURL = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s<>"']+`)
+
+func (r *managedDNSRuntime) logFailure(domain, phase string, err error) {
+	if err == nil || r.root == "" {
+		return
+	}
+	now := time.Now()
+	key := r.root + "|" + phase
+	managedDNSFailureLogs.Lock()
+	if now.Sub(managedDNSFailureLogs.last[key]) < 10*time.Second {
+		managedDNSFailureLogs.Unlock()
+		return
+	}
+	if len(managedDNSFailureLogs.last) >= 128 {
+		for k, at := range managedDNSFailureLogs.last {
+			if now.Sub(at) >= 10*time.Second {
+				delete(managedDNSFailureLogs.last, k)
+			}
+		}
+		if len(managedDNSFailureLogs.last) >= 128 {
+			managedDNSFailureLogs.Unlock()
+			return
+		}
+	}
+	managedDNSFailureLogs.last[key] = now
+	managedDNSFailureLogs.Unlock()
+	// url.Error includes a complete URL, potentially with query credentials.
+	// Strip all URL-shaped spans even when wrapped by other error types.
+	detail := managedDNSLogURL.ReplaceAllString(err.Error(), "[upstream URL redacted]")
+	clean := func(text string, limit int) string {
+		text = strings.Map(func(c rune) rune {
+			if c < 32 || c == 127 {
+				return ' '
+			}
+			return c
+		}, text)
+		runes := []rune(text)
+		if len(runes) > limit {
+			return string(runes[:limit]) + "…"
+		}
+		return text
+	}
+	logging.AppendRuntimeLog(r.root, fmt.Sprintf("managed DNS failure domain=%s phase=%s error=%s", clean(domain, 253), phase, clean(detail, 768)))
+}
+
+func (r *managedDNSRuntime) exchange(ctx context.Context, wire []byte) (answer []byte, resultErr error) {
+	domain := "<invalid-question>"
+	defer func() { r.logFailure(domain, "exchange", resultErr) }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var request dnsmessage.Message
+	if err := request.Unpack(wire); err != nil {
+		return nil, err
+	}
+	if request.Response || len(request.Questions) != 1 {
+		return nil, fmt.Errorf("managed DNS requires one question")
+	}
+	domain = request.Questions[0].Name.String()
+	rules, company, _ := r.policy()
+	rule, err := managedDNSRule(rules, request.Questions[0].Name.String())
+	if err != nil {
+		return nil, err
+	}
+	servers := ruleDNSResolvers(rule.DNS, company)
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("managed DNS upstream is not configured")
+	}
+	upstream := strings.TrimSuffix(servers[0], "#DIRECT")
+	if err = managedDNSCheckUpstream(upstream, r.settings.ListenAddress); err != nil {
+		return nil, err
+	}
+	exchange := r.exchangeUpstream
+	if exchange == nil {
+		exchange = exchangeManagedDNS
+	}
+	answer, err = exchange(ctx, wire, upstream)
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	return answer, nil
+}
+
+func managedDNSValidateAddresses(addresses []netip.Addr, settings AppSettings) error {
+	if len(addresses) == 0 {
+		return fmt.Errorf("managed DNS has no safe IPv4 answer")
+	}
+	if _, err := normalizeFakeIPRanges(settings.FakeIPRanges); err != nil {
+		return err
+	}
+	ranges, _ := effectiveFakeIPRanges(settings.FakeIPRanges)
+	for _, ip := range addresses {
+		if !ip.Is4() || !ip.IsGlobalUnicast() || isFakeIPAddress(ip, ranges) {
+			return fmt.Errorf("managed DNS has an unsafe address")
+		}
+	}
+	return nil
+}
+
+func (r *managedDNSRuntime) publishAddresses(ctx context.Context, snapshot network.Snapshot, rules []RouteRule, domain string, addresses []netip.Addr, settings AppSettings) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := managedDNSValidateAddresses(addresses, settings); err != nil {
+		return err
+	}
+	publish := r.publish
+	if publish == nil {
+		publish = PublishManagedDNSAddresses
+	}
+	if err := publish(ctx, r.root, snapshot, rules, domain, addresses, settings); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (r *managedDNSRuntime) prepare(ctx context.Context, domain string, addresses []netip.Addr, _ time.Duration) (resultErr error) {
+	defer func() { r.logFailure(domain, "prepare", resultErr) }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, rules, settings := r.publicationPolicy(ctx)
+	if err := managedDNSValidateAddresses(addresses, settings); err != nil {
+		return err
+	}
+	// The publisher reads its own fresh snapshot under the gate, so taking one
+	// here would only add a second full enumeration to every cold query.
+	return r.publishAddresses(ctx, network.Snapshot{}, rules, domain, addresses, settings)
+}
+
+func (r *managedDNSRuntime) start() error {
+	server, err := StartManagedDNSServer(ManagedDNSConfig{Address: r.settings.ListenAddress, Timeout: time.Duration(r.settings.QueryTimeoutMilliseconds) * time.Millisecond, MaxConcurrent: r.settings.MaxConcurrent, Exchange: r.exchange, Prepare: r.prepare})
+	if err != nil {
+		return fmt.Errorf("start managed DNS: %w", err)
+	}
+	r.server = server
+	return nil
+}
+
+// activeManagedDNSPolicy returns the listener policy currently serving queries.
+// A caller that prepares a new policy keeps this snapshot so a failed apply can
+// restore what clients were already using without re-resolving the roots.
+func activeManagedDNSPolicy(root string) (AppSettings, []RouteRule, string, bool) {
+	managedDNSRuntimes.Lock()
+	current := managedDNSRuntimes.items[root]
+	managedDNSRuntimes.Unlock()
+	if current == nil {
+		return AppSettings{}, nil, "", false
+	}
+	rules, company, settings := current.policy()
+	return settings, rules, company, true
+}
+
+func restoreManagedDNSPolicy(root string, settings AppSettings, rules []RouteRule, companyDNS string) error {
+	if _, err := ensureManagedDNSRuntime(root, settings, rules, companyDNS); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRule, companyDNS string) (*managedDNSRuntime, error) {
+	normalized, err := normalizeManagedDNSSettings(settings.ManagedDNS)
+	if err != nil {
+		return nil, err
+	}
+	settings.ManagedDNS = normalized
+	managedDNSRuntimes.Lock()
+	defer managedDNSRuntimes.Unlock()
+	current := managedDNSRuntimes.items[root]
+	if !normalized.Enabled {
+		if current != nil {
+			if err = current.retire(); err != nil {
+				return nil, err
+			}
+			if err = current.server.Close(); err != nil {
+				return nil, err
+			}
+			delete(managedDNSRuntimes.items, root)
+		}
+		return nil, nil
+	}
+	if current != nil && current.settings == normalized {
+		// 就地换策略：先推进代次，持发布锁等待的旧提交随后校验失败。
+		if err = current.updatePolicy(rules, companyDNS, settings); err != nil {
+			return nil, err
+		}
+		return current, nil
+	}
+	candidate := &managedDNSRuntime{root: root, settings: normalized, rules: append([]RouteRule(nil), rules...), companyDNS: companyDNS, appSettings: settings}
+	// Different addresses can be bound before closing the previous listener, but
+	// the old policy stops accepting publications before the new one is started.
+	sameAddress := current != nil && current.settings.ListenAddress == normalized.ListenAddress
+	if current != nil {
+		if err = current.retire(); err != nil {
+			return nil, err
+		}
+	}
+	if sameAddress {
+		if err = current.server.Close(); err != nil {
+			current.unretire()
+			return nil, err
+		}
+	}
+	if err = candidate.start(); err != nil {
+		if sameAddress {
+			current.unretire()
+			if restoreErr := current.start(); restoreErr != nil {
+				delete(managedDNSRuntimes.items, root)
+				return nil, fmt.Errorf("%w; restore managed DNS: %v", err, restoreErr)
+			}
+		}
+		return nil, err
+	}
+	if current != nil && !sameAddress {
+		_ = current.server.Close()
+	}
+	managedDNSRuntimes.items[root] = candidate
+	return candidate, nil
+}
+
+// 先维持在线监听，再用独立候选准备。失败时保留监听及台账，单查询仍严格校验。
+func prepareManagedDNSRuntime(root string, settings AppSettings, snapshot network.Snapshot, rules []RouteRule, companyDNS string) error {
+	normalized, err := normalizeManagedDNSSettings(settings.ManagedDNS)
+	if err != nil {
+		return err
+	}
+	settings.ManagedDNS = normalized
+	if !normalized.Enabled {
+		_, err = ensureManagedDNSRuntime(root, settings, rules, companyDNS)
+		return err
+	}
+	if _, _, _, active := activeManagedDNSPolicy(root); !active {
+		// 冷启动先使用空策略提供 fail-closed 应答，候选准备成功后才切换。
+		if _, err = ensureManagedDNSRuntime(root, settings, nil, companyDNS); err != nil {
+			return err
+		}
+	}
+	candidate := &managedDNSRuntime{root: root, settings: normalized, rules: append([]RouteRule(nil), rules...), companyDNS: companyDNS, appSettings: settings}
+	if err = candidate.prepareRoots(snapshot); err != nil {
+		return err
+	}
+	if _, err = ensureManagedDNSRuntime(root, settings, candidate.rules, companyDNS); err != nil {
+		return err
+	}
+	copy(rules, candidate.rules)
+	return nil
+}
+
+// snapshotOrDefault 只在发布器需要时枚举一次网络状态。
+func (r *managedDNSRuntime) snapshotOrDefault() func() (network.Snapshot, error) {
+	if r.snapshot != nil {
+		return r.snapshot
+	}
+	return (network.WindowsNetwork{}).Snapshot
+}
+
+func (r *managedDNSRuntime) prepareRoots(_ network.Snapshot) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Duration(r.settings.QueryTimeoutMilliseconds)*time.Millisecond)
+	defer cancel()
+	type result struct {
+		index int
+		ips   []netip.Addr
+		err   error
+	}
+	results := make(chan result, len(r.rules))
+	count := 0
+	for i, rule := range r.rules {
+		if !rule.Enabled || rule.Kind != "domain" {
+			continue
+		}
+		count++
+		go func(i int, rule RouteRule) {
+			item := result{index: i}
+			defer func() { results <- item }()
+			name, err := dnsmessage.NewName(strings.TrimSuffix(rule.Match, ".") + ".")
+			if err != nil {
+				item.err = err
+				return
+			}
+			request := dnsmessage.Message{Header: dnsmessage.Header{ID: 1, RecursionDesired: true}, Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
+			wire, err := request.Pack()
+			if err != nil {
+				item.err = err
+				return
+			}
+			queryCtx, queryCancel := context.WithTimeout(ctx, time.Duration(r.settings.QueryTimeoutMilliseconds)*time.Millisecond)
+			defer queryCancel()
+			answer, err := r.exchange(queryCtx, wire)
+			if err != nil {
+				item.err = err
+				return
+			}
+			var response dnsmessage.Message
+			if err = response.Unpack(answer); err != nil {
+				item.err = err
+				return
+			}
+			if response.Truncated || response.RCode != dnsmessage.RCodeSuccess {
+				item.err = fmt.Errorf("managed DNS upstream has no complete answer")
+				return
+			}
+			item.ips, _, item.err = managedDNSAddresses(response)
+			if item.err == nil {
+				item.err = managedDNSValidateAddresses(item.ips, r.appSettings)
+			}
+		}(i, rule)
+	}
+	resolved := make([]result, len(r.rules))
+collect:
+	for n := 0; n < count; n++ {
+		select {
+		case item := <-results:
+			// 单条域名失败只跳过该域名，其余地址照常提交。
+			if item.err != nil {
+				r.logFailure(r.rules[item.index].Match, "prepare-root", item.err)
+				continue
+			}
+			resolved[item.index] = item
+		case <-ctx.Done():
+			r.logFailure("<roots>", "prepare-root", ctx.Err())
+			break collect
+		}
+	}
+	var answers []managedDNSAnswer
+	for i, item := range resolved {
+		if len(item.ips) > 0 {
+			answers = append(answers, managedDNSAnswer{r.rules[i].Match, item.ips})
+		}
+	}
+	if len(answers) == 0 {
+		return nil
+	}
+	// 解析有各自上限；网络提交单独使用较宽预算，整批仅取一次新快照。
+	publishCtx, publishCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer publishCancel()
+	publishCtx, rules, settings := r.publicationPolicy(publishCtx)
+	var err error
+	// 快照由发布器在发布锁内统一读取一次；这里不再预先枚举，避免一次提交两次全量扫描。
+	if r.publishBatch != nil {
+		err = r.publishBatch(publishCtx, rules, answers, settings)
+	} else {
+		err = publishManagedDNSBatchWithOperators(publishCtx, r.root, network.Snapshot{}, rules, answers, settings, windowsManagedRouteOperator{}, windowsTargetGuardOperator{}, r.snapshotOrDefault())
+	}
+	if err != nil {
+		r.logFailure("<roots>", "prepare-root", err)
+		return fmt.Errorf("prepare managed DNS batch: %w", err)
+	}
+	for i, item := range resolved {
+		if len(item.ips) == 0 {
+			continue
+		}
+		r.rules[i].LastAddress = nil
+		for _, ip := range item.ips {
+			r.rules[i].LastAddress = append(r.rules[i].LastAddress, netip.PrefixFrom(ip, 32).String())
+		}
+	}
+	return nil
+}

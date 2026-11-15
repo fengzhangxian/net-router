@@ -1,13 +1,160 @@
 package app
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net-router/internal/logging"
 	"net-router/internal/network"
+	"net/http"
+	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+// refreshRuleResolutionAfterReload re-resolves every enabled domain rule through
+// the core that just loaded the generated profile. Newly added domains are
+// queried even though they have no cache, and fake answers are discarded before
+// routes or LastAddress are persisted.
+// refreshRuleResolutionAfterReload resolves the rule domains through the live
+// core. Only a fake-IP answer is fatal: that means protection is missing and the
+// runtime must be reloaded. Everything else (target offline, NXDOMAIN, cache
+// flush unconfirmed) is a warning so an unavailable domain can never turn a
+// healthy apply into failure or trigger an endless retry loop.
+func refreshRuleResolutionAfterReload(dataRoot string, snapshot network.Snapshot, rules []RouteRule, runtimeName string, fakeRanges []string) ([]ResolvedRouteRule, []string, error) {
+	values := flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName, fakeRanges)
+	ranges, rangeWarnings := effectiveFakeIPRanges(values)
+	warnings := append([]string(nil), rangeWarnings...)
+	client := &http.Client{Timeout: 4 * time.Second}
+	controller, err := configuredFlClashController(dataRoot)
+	if err != nil {
+		warnings = append(warnings, "FlClash DNS 核验不可用："+err.Error())
+		resolved, resolveWarnings := ResolveRouteRulesWithOptions(snapshot, rules, nil, RouteResolutionOptions{FakeIPRanges: values})
+		return resolved, uniqueStrings(append(warnings, resolveWarnings...)), nil
+	}
+	// A stale fake-IP lease survives a rule reload in the core's pool; flush it
+	// before asking the live DNS server so the answer reflects the new profile.
+	// The Windows cache is flushed later, after guards are updated.
+	if flushErr := flushFlClashDNSCache(client, controller); flushErr != nil {
+		warnings = append(warnings, "FlClash DNS 缓存刷新未确认："+flushErr.Error())
+	}
+	ruleWarnings, fakeDomains, ruleErr := syncRulesFromFlClash(client, controller, snapshot, rules, ranges)
+	warnings = append(warnings, ruleWarnings...)
+	if ruleErr != nil {
+		return nil, uniqueStrings(warnings), ruleErr
+	}
+	if len(fakeDomains) > 0 {
+		return nil, uniqueStrings(warnings), fmt.Errorf("FlClash DNS 仍返回 fake-IP：%s", strings.Join(fakeDomains, "、"))
+	}
+	// Build routes from the addresses just verified (or their retained fallback).
+	// A second live query can rotate or return fake-IP after verification, leaving
+	// the published routes inconsistent with the result that passed the gate.
+	verified := make(map[string][]netip.Addr)
+	for _, rule := range rules {
+		if rule.Kind != "domain" {
+			continue
+		}
+		kept, _ := sanitizeCachedPrefixes(rule.LastAddress, ranges)
+		key := rule.Match + "\x00" + rule.DNS
+		for _, value := range kept {
+			prefix, err := netip.ParsePrefix(value)
+			if err == nil {
+				verified[key] = append(verified[key], prefix.Addr())
+			}
+		}
+	}
+	resolved, resolveWarnings := ResolveRouteRulesWithOptions(snapshot, rules, func(_ context.Context, domain, dns string) ([]netip.Addr, error) {
+		return verified[domain+"\x00"+dns], nil
+	}, RouteResolutionOptions{FakeIPRanges: values})
+	warnings = uniqueStrings(append(warnings, resolveWarnings...))
+	return resolved, warnings, nil
+}
+
+// syncRulesFromFlClash queries every enabled domain rule through the live core
+// and replaces LastAddress with the observed addresses. Fake answers clear the
+// cache instead of being persisted, including for domains with no prior cache.
+func syncRulesFromFlClash(client *http.Client, controller flClashController, snapshot network.Snapshot, rules []RouteRule, ranges []netip.Prefix) ([]string, []string, error) {
+	warnings := []string{}
+	fakeDomains := []string{}
+	probed := 0
+	serverFailures := 0
+	for index := range rules {
+		rule := rules[index]
+		if !rule.Enabled || rule.Kind != "domain" || strings.TrimSpace(rule.Match) == "" {
+			continue
+		}
+		target, targetErr := effectiveRuleAdapter(snapshot, rule)
+		if targetErr != nil || !target.Up {
+			continue
+		}
+		probed++
+		addresses, queryErr := flClashQueryDomainWithRetry(client, controller, rule.Match)
+		if queryErr != nil {
+			if isFlClashControllerServerError(queryErr) {
+				// One upstream timeout only affects one name. Count it; only a
+				// failure of every probe means the core's DNS server is broken.
+				serverFailures++
+				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, queryErr))
+				continue
+			}
+			warnings = append(warnings, fmt.Sprintf("%s：应用后 DNS 核验失败：%s", rule.Match, queryErr.Error()))
+			continue
+		}
+		prefixes := []string{}
+		fakeAnswers := []string{}
+		invalidAnswers := []string{}
+		if len(addresses) == 0 {
+			// NXDOMAIN/blocked answers are not systemic failures, but they must not
+			// replace a known-good cache with an empty route.
+			warnings = append(warnings, fmt.Sprintf("%s：FlClash DNS 暂时无法解析，保留上次已知地址", rule.Match))
+			kept, _ := sanitizeCachedPrefixes(rules[index].LastAddress, ranges)
+			rules[index].LastAddress = kept
+			continue
+		}
+		for _, address := range addresses {
+			address = address.Unmap()
+			if !address.Is4() || address.IsUnspecified() || address.IsLoopback() {
+				invalidAnswers = append(invalidAnswers, address.String())
+				continue
+			}
+			if isFakeIPAddress(address, ranges) {
+				fakeAnswers = append(fakeAnswers, address.String())
+				continue
+			}
+			prefixes = append(prefixes, netip.PrefixFrom(address, 32).String())
+		}
+		if len(invalidAnswers) > 0 {
+			warnings = append(warnings, fmt.Sprintf("%s：FlClash DNS 返回无效地址 %s，已忽略", rule.Match, strings.Join(uniqueStrings(invalidAnswers), "、")))
+		}
+		if len(fakeAnswers) > 0 {
+			fakeDomains = append(fakeDomains, rule.Match)
+			warnings = append(warnings, fmt.Sprintf("%s：FlClash DNS 仍返回 fake-IP 地址 %s，已忽略", rule.Match, strings.Join(uniqueStrings(fakeAnswers), "、")))
+			// Drop only polluted cache entries; a previously real address stays
+			// available for offline fallback and must never be replaced by fake.
+			kept, _ := sanitizeCachedPrefixes(rules[index].LastAddress, ranges)
+			rules[index].LastAddress = kept
+			continue
+		}
+		if len(prefixes) > 0 {
+			rules[index].LastAddress = uniqueSortedPrefixes(prefixes)
+			continue
+		}
+		// A blocked or empty answer is not a usable address. Keep the sanitized
+		// known-good cache instead of replacing it with 0.0.0.0, loopback or an
+		// empty list, so a later transient failure still has a real fallback.
+		kept, _ := sanitizeCachedPrefixes(rules[index].LastAddress, ranges)
+		rules[index].LastAddress = kept
+	}
+	if probed > 0 && serverFailures == probed {
+		return warnings, fakeDomains, fmt.Errorf("%w：所有规则域名的 DNS 查询重试后仍失败", errFlClashDNSVerification)
+	}
+	return warnings, fakeDomains, nil
+}
 
 type ConfigurationSyncResult struct {
 	Summary         ProfileSummary
@@ -26,6 +173,23 @@ type ConfigurationSyncResult struct {
 
 func SyncConfiguration(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, forceSubscription bool, persistedMode string) (ConfigurationSyncResult, error) {
 	return SyncConfigurationWithOptions(dataRoot, scheme, snapshot, forceSubscription, persistedMode, false)
+}
+
+func managedDNSCachedLookup(rules []RouteRule) DomainLookup {
+	answers := make(map[string][]netip.Addr)
+	for _, rule := range rules {
+		if rule.Enabled && rule.Kind == "domain" {
+			for _, value := range rule.LastAddress {
+				if prefix, err := netip.ParsePrefix(value); err == nil && prefix.Bits() == 32 {
+					key := rule.Match + "\x00" + rule.DNS
+					answers[key] = append(answers[key], prefix.Addr())
+				}
+			}
+		}
+	}
+	return func(_ context.Context, domain, dns string) ([]netip.Addr, error) {
+		return answers[domain+"\x00"+dns], nil
+	}
 }
 
 type configurationContext struct {
@@ -47,28 +211,48 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 	companyDNS := effectiveCompanyDNS(scheme, snapshot, effectiveMode)
 	rules = applyDefaultRuleDNS(rules, companyDNS, snapshot)
 	ctx.Rules = rules
-	ctx.Resolved, ctx.Warnings = ResolveRouteRules(snapshot, rules, nil)
-	policy, err := (RoutingPolicyStore{Root: dataRoot}).Load()
-	if err != nil {
-		return ctx, fmt.Errorf("网络直连策略读取失败：%w", err)
-	}
-	ctx.Policy = policy
 	settings, err := (AppSettingsStore{Root: dataRoot}).Load()
 	if err != nil {
 		return ctx, fmt.Errorf("应用设置读取失败：%w", err)
 	}
 	ctx.Settings = settings
+	ruleFakeRanges := flClashRuntimeFakeIPRangeValues(dataRoot, flClashRuntimeName(effectiveMode), settings.FakeIPRanges)
+	prepareDomainRouteRetention(snapshot, rules, loadProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes, ruleFakeRanges)
+	// Resolve through the live core when available. During a subscription reload
+	// the Windows resolver can fail for every rule at once while the controller
+	// already answers correctly; using the OS resolver here only produced a burst
+	// of "保留上次已知地址" warnings that the later refresh immediately replaced.
+	var domainLookup func(context.Context, string, string) ([]netip.Addr, error)
+	if controller, controllerErr := configuredFlClashController(dataRoot); controllerErr == nil {
+		client := &http.Client{Timeout: 4 * time.Second}
+		domainLookup = func(_ context.Context, domain, _ string) ([]netip.Addr, error) {
+			return flClashQueryDomain(client, controller, domain)
+		}
+	}
+	if settings.ManagedDNS.Enabled {
+		// A preview must not trigger the live proxy's publication side effects.
+		domainLookup = managedDNSCachedLookup(rules)
+	}
+	ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, rules, domainLookup, RouteResolutionOptions{FakeIPRanges: ruleFakeRanges})
+	policy, err := (RoutingPolicyStore{Root: dataRoot}).Load()
+	if err != nil {
+		return ctx, fmt.Errorf("网络直连策略读取失败：%w", err)
+	}
+	ctx.Policy = policy
 	ctx.Options = ProfileOptions{
 		Mode:             effectiveMode,
 		Wifi:             scheme.WifiName,
 		Wired:            scheme.WiredName,
 		CompanyDNS:       companyDNS,
-		Exclusions:       mergeTunnelExclusions(scheme.ProfileExclusions, snapshot),
+		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
+			return IsManagedProxyTunnelAdapter(snapshot, settings, adapter)
+		}),
 		RouteRules:       enabledRouteRules(rules),
 		DirectDomains:    policy.DirectDomains,
 		Programs:         policy.Programs,
 		DomainRules:      policy.DomainRules,
 		ProfileOverrides: settings.ProfileOverrides,
+		ProviderDataDirectory: strings.TrimSpace(settings.ProxyDataDirectory),
 		TunMTU:           settings.TunMTU,
 		TunStack:         settings.TunStack,
 	}
@@ -110,11 +294,51 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		persisted = "split"
 	}
 	directOnly := effectiveModeDirect(persisted, result.EffectiveMode)
+	// The listener policy is switched while loading the new context. Keep the
+	// previous one so a failed apply restores the answers clients already use.
+	previousDNS, previousDNSRules, previousDNSCompany, hadManagedDNS := activeManagedDNSPolicy(dataRoot)
 	ctx, err := loadConfigurationContext(dataRoot, scheme, snapshot, result.EffectiveMode)
 	if err != nil {
 		return result, err
 	}
+	// Prepare the listener and the answers it may publish before the apply takes
+	// the publication gate: the core will be pointed at this listener by the
+	// profile, so every rule root must already have protection and routes.
+	if err = prepareManagedDNSRuntime(dataRoot, ctx.Settings, snapshot, ctx.Rules, ctx.Options.CompanyDNS); err != nil {
+		return result, fmt.Errorf("受管 DNS 准备失败：%w", err)
+	}
+	dnsCommitted := false
+	defer func() {
+		if !dnsCommitted {
+			if !hadManagedDNS {
+				previousDNS.ManagedDNS.Enabled = false
+			}
+			if restoreErr := restoreManagedDNSPolicy(dataRoot, previousDNS, previousDNSRules, previousDNSCompany); restoreErr != nil {
+				logging.AppendRuntimeLog(dataRoot, "恢复受管 DNS 策略失败："+restoreErr.Error())
+			}
+		}
+	}()
+	unlockPublication, publicationErr := LockManagedDNSPublication(20 * time.Second)
+	if publicationErr != nil {
+		return result, fmt.Errorf("%w，请稍后重试应用", publicationErr)
+	}
+	defer unlockPublication()
+	if ctx.Settings.ManagedDNS.Enabled {
+		// Preflight installed resources, so the old input snapshot is stale.
+		fresh, snapshotErr := (network.WindowsNetwork{}).Snapshot()
+		if snapshotErr != nil {
+			return result, snapshotErr
+		}
+		snapshot = fresh
+		ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, ctx.Rules, managedDNSCachedLookup(ctx.Rules), RouteResolutionOptions{FakeIPRanges: ctx.Settings.FakeIPRanges})
+		ctx.Options.RulePrefixes = nil
+		for _, resolved := range ctx.Resolved {
+			ctx.Options.RulePrefixes = append(ctx.Options.RulePrefixes, resolved.Prefixes...)
+		}
+		ctx.Options.RulePrefixes = uniqueSortedPrefixes(ctx.Options.RulePrefixes)
+	}
 	ctx.Options.DirectOnly = directOnly
+	ctx.Options.ManagedDNS = ctx.Settings.ManagedDNS
 	result.ResolvedRules, result.Warnings = ctx.Resolved, ctx.Warnings
 	settings := ctx.Settings
 	previousMode := persistedMode
@@ -127,11 +351,14 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		return result, fmt.Errorf("创建应用事务失败：%w", err)
 	}
 	fail := func(cause error) (ConfigurationSyncResult, error) {
+		result.FlClashApplied = false
 		return result, tx.Rollback(cause)
 	}
 	err = applyConfigurationWithTargetGuard(tx, settings.TargetGuardEnabled, targetGuardActions{
-		Reconcile: func() (func() error, error) { return ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved) },
-		Cleanup:   CleanupTargetGuards,
+		Reconcile: func() (func() error, error) {
+			return ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved, dataRoot)
+		},
+		Cleanup: func() error { return CleanupTargetGuards(dataRoot) },
 	}, func() error {
 		tx.OnRollback(func() error { rollbackContext.captureAppliedState(); return nil })
 		tx.OnRestore(func() error { return rollbackContext.restore() })
@@ -225,11 +452,22 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 				}); err != nil {
 					return err
 				}
-				if result.Generated {
+				// Reload when the profile changed, or when the running core has
+				// drifted back to fake-IP answers for a rule domain even though the
+				// generated profile is unchanged.
+				if result.Generated || flClashDomainDNSStale(dataRoot, flClashRuntimeName(result.EffectiveMode), ctx.Rules) {
 					if err = tx.Step("加载 FlClash 运行配置", func() error {
 						runtimeName := flClashRuntimeName(result.EffectiveMode)
 						rollbackContext.flClashTouched = true
-						if applyErr := applyFlClashRuntimeWithForce(filepath.Join(dataRoot, runtimeName), forceFlClashReload); applyErr != nil {
+						if applyErr := applyFlClashRuntimeWithDNSMode(filepath.Join(dataRoot, runtimeName), forceFlClashReload, true); applyErr != nil {
+							// A core that loaded but still answers fake-IP is a broken
+							// state, not a transient. Warning-only handling would make
+							// the stale-DNS watchdog reload it again every tick without
+							// backoff. Roll back and let recovery back off instead.
+							if errors.Is(applyErr, errFlClashDNSVerification) {
+								result.FlClashApplied = false
+								return applyErr
+							}
 							// Keep routes and guards consistent with the wireless line
 							// and report the failure. A fatal error here would roll
 							// everything back and make the inspection retry in a loop.
@@ -242,23 +480,74 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 						return err
 					}
 				}
+				if result.FlClashApplied && hasEnabledDomainRule(ctx.Rules) {
+					if err = tx.Step("核验域名解析", func() error {
+						resolved, dnsWarnings, fatalErr := refreshRuleResolutionAfterReload(dataRoot, snapshot, ctx.Rules, flClashRuntimeName(result.EffectiveMode), settings.FakeIPRanges)
+						ctx.Resolved = resolved
+						result.ResolvedRules = resolved
+						result.Warnings = uniqueStrings(append(result.Warnings, dnsWarnings...))
+						if fatalErr != nil {
+							result.FlClashApplied = false
+							result.Warnings = append(result.Warnings, fatalErr.Error())
+							return fatalErr
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if result.EffectiveMode == "wired" {
 			result.ProxyEndpoints = nil
 		}
 		preserveProxyRoutes := result.EffectiveMode == "split"
-		if err = tx.Step("重建专用路由", func() error {
-			routeWarnings, routeErr := ReconcileManagedRoutes(dataRoot, snapshot, result.EffectiveMode, scheme.WifiName, scheme.WiredName, result.ProxyEndpoints, result.ResolvedRules, preserveProxyRoutes)
-			result.Warnings = uniqueStrings(append(result.Warnings, routeWarnings...))
-			if routeErr != nil {
-				return fmt.Errorf("应用 Windows 专用路由失败：%w", routeErr)
+		publication := configurationPublishSteps{
+			RebuildRoutes: func() error {
+				routeWarnings, routeErr := ReconcileManagedRoutes(dataRoot, snapshot, result.EffectiveMode, scheme.WifiName, scheme.WiredName, result.ProxyEndpoints, result.ResolvedRules, preserveProxyRoutes)
+				result.Warnings = uniqueStrings(append(result.Warnings, routeWarnings...))
+				if routeErr != nil {
+					return fmt.Errorf("应用 Windows 专用路由失败：%w", routeErr)
+				}
+				return nil
+			},
+			FlushDNS: func() error {
+				if hasEnabledDomainRule(ctx.Rules) {
+					// Guards and routes are now in place before publishing fresh answers.
+					if flushErr := flushWindowsDNSCache(); flushErr != nil {
+						result.Warnings = append(result.Warnings, "Windows DNS 缓存刷新未确认："+flushErr.Error())
+					}
+				}
+				return nil
+			},
+		}
+		if settings.TargetGuardEnabled {
+			publication.RefreshGuard = func() error {
+				undo, guardErr := ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved, dataRoot)
+				if guardErr != nil {
+					return guardErr
+				}
+				// Guards must exist before Windows may hand out the new answers:
+				// the undo therefore runs after routes are restored, never before.
+				tx.OnRestored(undo)
+				return nil
 			}
-			return nil
-		}); err != nil {
+		}
+		if result.FlClashApplied {
+			publication.VerifySystemDNS = func() error {
+				warnings, verifyErr := completeDeferredFlClashDNS(dataRoot, flClashRuntimeName(result.EffectiveMode), ctx.Rules, settings.FakeIPRanges)
+				result.Warnings = uniqueStrings(append(result.Warnings, warnings...))
+				if verifyErr != nil {
+					result.FlClashApplied = false
+				}
+				return verifyErr
+			}
+		}
+		if err = publishConfigurationState(tx, publication); err != nil {
 			return err
 		}
 		if err = tx.Step("保存目标解析地址", func() error {
+			commitDomainRouteGenerations(snapshot, ctx.Rules)
 			return (RouteRuleStore{Root: dataRoot}).Save(ctx.Rules)
 		}); err != nil {
 			return err
@@ -272,6 +561,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	if err = tx.Complete(); err != nil {
 		return fail(err)
 	}
+	dnsCommitted = true
 	if scheme.WiredID != "" {
 		profileSyncedAt := scheme.LastProfileSync
 		if result.DidFetchProfile {
@@ -281,6 +571,9 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			result.Warnings = append(result.Warnings, "方案已应用，但同步时间保存失败："+err.Error())
 		}
 	}
+	for _, warning := range uniqueStrings(result.Warnings) {
+		logging.AppendRuntimeLog(dataRoot, "配置应用警告："+warning)
+	}
 	return result, nil
 }
 
@@ -289,8 +582,166 @@ type targetGuardActions struct {
 	Cleanup   func() error
 }
 
-// The protected changes include runtime publication, route writes and saving
-// resolved addresses. A guard failure must prevent all of them.
+type configurationPublishSteps struct {
+	RefreshGuard    func() error
+	RebuildRoutes   func() error
+	FlushDNS        func() error
+	VerifySystemDNS func() error
+}
+
+// publishConfigurationState installs guards and routes before deliberately
+// clearing the OS cache and probing it. This narrows the publication window;
+// the earlier core PUT can already answer uncached clients with new addresses.
+func publishConfigurationState(tx *applyTransaction, steps configurationPublishSteps) error {
+	if steps.RefreshGuard != nil {
+		if err := tx.Step("更新已解析目标保护", steps.RefreshGuard); err != nil {
+			return err
+		}
+	}
+	if steps.RebuildRoutes != nil {
+		if err := tx.Step("重建专用路由", steps.RebuildRoutes); err != nil {
+			return err
+		}
+	}
+	if steps.FlushDNS != nil {
+		if err := tx.Step("刷新系统 DNS 缓存", steps.FlushDNS); err != nil {
+			return err
+		}
+	}
+	if steps.VerifySystemDNS != nil {
+		if err := tx.Step("核验系统 DNS 路径", steps.VerifySystemDNS); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verifySystemRuleDomains checks the application-facing resolver after the OS
+// cache was flushed. It uses the same settings.FakeIPRanges source as the
+// watchdog and resolution, so a custom range is rejected even when the
+// generated config only carries its single fake-ip-range.
+func verifySystemRuleDomains(rules []RouteRule, fakeRanges []string) ([]string, error) {
+	domains := []string{}
+	for _, rule := range rules {
+		if rule.Enabled && rule.Kind == "domain" && strings.TrimSpace(rule.Match) != "" {
+			domains = append(domains, strings.TrimSpace(rule.Match))
+		}
+	}
+	domains = uniqueStrings(domains)
+	if len(domains) == 0 {
+		return nil, nil
+	}
+	ranges, rangeWarnings := effectiveFakeIPRanges(fakeRanges)
+	warnings := append([]string(nil), rangeWarnings...)
+	type probeResult struct {
+		warning string
+		err     error
+	}
+	results := make([]probeResult, len(domains))
+	var probes sync.WaitGroup
+	for index, domain := range domains {
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			addresses, err := lookupSystemDomain(domain)
+			if err != nil || len(addresses) == 0 {
+				results[index].warning = fmt.Sprintf("%s 暂时无法解析，保留上次已知地址", domain)
+				return
+			}
+			if invalid := invalidOnlyAddresses(addresses); len(invalid) > 0 {
+				// An invalid-only answer can be a stale cache flush in progress.
+				// Give it one more chance; if it persists, applications cannot
+				// resolve this name and the deferred gate must not record success.
+				time.Sleep(flClashDNSRetryDelay)
+				addresses, err = lookupSystemDomain(domain)
+				if err != nil || len(addresses) == 0 {
+					results[index].warning = fmt.Sprintf("%s 暂时无法解析，保留上次已知地址", domain)
+					return
+				}
+				if invalid = invalidOnlyAddresses(addresses); len(invalid) > 0 {
+					detail := formatAddresses(invalid)
+					results[index].warning = fmt.Sprintf("域名 %s 暂时无法解析：系统 DNS 仅返回无效地址 %s", domain, detail)
+					results[index].err = fmt.Errorf("系统 DNS 返回无效地址：%s → %s", domain, detail)
+					return
+				}
+			}
+			for _, address := range addresses {
+				address = address.Unmap()
+				if !address.Is4() || address.IsUnspecified() || address.IsLoopback() {
+					continue
+				}
+				if isFakeIPAddress(address, ranges) {
+					results[index].err = fmt.Errorf("系统 DNS 仍返回 fake-IP：%s → %s", domain, address)
+					return
+				}
+			}
+		}()
+	}
+	probes.Wait()
+	var firstErr error
+	for _, result := range results {
+		if result.warning != "" {
+			warnings = append(warnings, result.warning)
+		}
+		if result.err != nil && firstErr == nil {
+			firstErr = result.err
+		}
+	}
+	return warnings, firstErr
+}
+
+// completeDeferredFlClashDNS closes the transaction-only DNS gate after guards
+// and routes exist. The applied hash is written only when this OS probe passes,
+// so a failure cannot leave a success checkpoint behind. A core PUT may already
+// publish new answers before this point; the ordering narrows that window.
+func completeDeferredFlClashDNS(dataRoot, runtimeName string, rules []RouteRule, fakeRanges []string) ([]string, error) {
+	path := filepath.Join(dataRoot, runtimeName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取 FlClash 运行配置失败：%w", err)
+	}
+	expected, err := parseFlClashExpectedRuntime(raw)
+	if err != nil {
+		return nil, err
+	}
+	// Both probes must judge the same range set: the builtin range, the
+	// operator setting and the fake-ip-range actually present in this runtime.
+	// Reading the runtime first keeps the OS gate from accepting an address the
+	// controller gate would reject.
+	values := flClashFakeIPRangeValues(expected, fakeRanges)
+	warnings, verifyErr := verifySystemRuleDomains(rules, values)
+	if verifyErr != nil {
+		return warnings, verifyErr
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+	controller, err := configuredFlClashController(dataRoot)
+	if err != nil {
+		return warnings, fmt.Errorf("FlClash DNS 核验不可用：%w", err)
+	}
+	if flushErr := flushFlClashDNSCache(client, controller); flushErr != nil {
+		warnings = append(warnings, "FlClash DNS 缓存刷新未确认："+flushErr.Error())
+	}
+	expected.DomainRules = nil
+	for _, rule := range rules {
+		if rule.Enabled && rule.Kind == "domain" && strings.TrimSpace(rule.Match) != "" {
+			expected.DomainRules = append(expected.DomainRules, strings.TrimSpace(rule.Match))
+		}
+	}
+	// The OS gate above uses the same merged values; the controller helper also
+	// merges defensively so a caller that passes only settings stays protected.
+	controllerWarnings, controllerErr := verifyFlClashDomainDNS(client, controller, expected, values, false)
+	warnings = uniqueStrings(append(warnings, controllerWarnings...))
+	if controllerErr != nil {
+		return warnings, controllerErr
+	}
+	sum := sha256.Sum256(raw)
+	return warnings, saveFlClashAppliedRuntime(
+		filepath.Join(dataRoot, flClashAppliedRuntimeFileName), runtimeName, hex.EncodeToString(sum[:]))
+}
+
+// applyConfigurationWithTargetGuard installs guard state first and only then
+// runs the protected changes, which include runtime publication, route writes
+// and saving resolved addresses. A guard failure must prevent all of them.
 func applyConfigurationWithTargetGuard(tx *applyTransaction, enabled bool, guards targetGuardActions, apply func() error) error {
 	if err := tx.Step("目标断线保护", func() error {
 		if !enabled {
@@ -393,6 +844,15 @@ func bindBuiltInRules(rules []RouteRule, snapshot network.Snapshot, scheme Deskt
 		}
 	}
 	return next
+}
+
+func hasEnabledDomainRule(rules []RouteRule) bool {
+	for _, rule := range rules {
+		if rule.Enabled && rule.Kind == "domain" && strings.TrimSpace(rule.Match) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func enabledRouteRules(rules []RouteRule) []RouteRule {

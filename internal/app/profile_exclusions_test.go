@@ -9,10 +9,10 @@ import (
 func TestMergeTunnelExclusionsProtectsVPNNetworks(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters = append(snapshot.Adapters, network.Adapter{
-		ID: "nodebaby", Name: "NodeBabyLink", Kind: "Virtual", Up: true,
+		ID: "nodebaby", Name: "NodeBabyLink", Kind: "Virtual", IfType: 53, Tunnel: true, Up: true,
 	})
 	snapshot.Adapters = append(snapshot.Adapters, network.Adapter{
-		ID: "flclash", Name: "FlClash", Kind: "Virtual", Up: true,
+		ID: "flclash", Name: "FlClash", Kind: "Virtual", IfType: 53, Tunnel: true, Up: true,
 	})
 	snapshot.Routes = append(snapshot.Routes,
 		network.Route{InterfaceID: "nodebaby", Prefix: "192.168.31.0/24", NextHop: "0.0.0.0"},

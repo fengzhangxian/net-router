@@ -3,7 +3,6 @@ package app
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -12,11 +11,21 @@ import (
 // the user must refresh and confirm the preview again.
 var errRuleDraftBaseStale = errors.New("配置已在其他操作中变化，请刷新后重新预览")
 
-// ApplyStatusState reports the current or most recent apply operation. Existing
-// settings, DNS, scheme, subscription and import paths report through
-// operation(), while rule drafts report with Kind "rule".
+type operationKind string
+
+const (
+	operationRule         operationKind = "rule"
+	operationScheme       operationKind = "scheme"
+	operationDNS          operationKind = "dns"
+	operationSubscription operationKind = "subscription"
+	operationConfig       operationKind = "config"
+	operationSettings     operationKind = "settings"
+)
+
+// ApplyStatusState reports the current or most recent apply operation. The
+// operation kind is passed explicitly by the caller; Label is display-only.
 type ApplyStatusState struct {
-	Kind           string
+	Kind           operationKind
 	Label          string
 	Running        bool
 	Stage          string
@@ -31,14 +40,14 @@ type ApplyStatusState struct {
 
 type applyStatusScope struct {
 	app       *App
-	kind      string
+	kind      operationKind
 	label     string
 	startedAt string
 }
 
 // BeginApplyStatus is the extension entry for any apply/save path. Call it on
 // the UI thread and call Done from the final win.Update callback.
-func (a *App) BeginApplyStatus(kind, label string) *applyStatusScope {
+func (a *App) BeginApplyStatus(kind operationKind, label string) *applyStatusScope {
 	now := time.Now().Format(time.RFC3339)
 	lastSuccess := a.applyStatus.LastSuccessAt
 	a.applyStatus = ApplyStatusState{
@@ -110,25 +119,6 @@ func (s *applyStatusScope) DoneSaved(message string) {
 
 func (a *App) ApplyStatusSnapshot() ApplyStatusState {
 	return a.applyStatus
-}
-
-func applyStatusKind(label string) string {
-	switch {
-	case strings.Contains(label, "规则"):
-		return "rule"
-	case strings.Contains(label, "方案"):
-		return "scheme"
-	case strings.Contains(label, "DNS"):
-		return "dns"
-	case strings.Contains(label, "订阅"):
-		return "subscription"
-	case strings.Contains(label, "配置"):
-		return "config"
-	case strings.HasPrefix(label, "应用"):
-		return "scheme"
-	default:
-		return "settings"
-	}
 }
 
 // saveConfigurationHistoryBeforeApplyLocked is the single integration point
@@ -454,7 +444,7 @@ func (a *App) applyRuleChanges() {
 		a.ApplyRuleDraft()
 		return
 	}
-	a.operation("同步规则", func() error {
+	a.operation(operationRule, "同步规则", func() error {
 		_, err := a.synchronizeSavedScheme(false, true)
 		return err
 	})

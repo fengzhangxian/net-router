@@ -1,9 +1,14 @@
 package app
 
 import (
+	"context"
+	"errors"
+	"gopkg.in/yaml.v3"
 	"net-router/internal/network"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -72,21 +77,93 @@ func TestRouteInSnapshotFindsManagedRoute(t *testing.T) {
 	}
 }
 
-func TestDiscoverOpenVPNPrefixesFindsConfiguredRemote(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-	configDir := filepath.Join(home, "OpenVPN", "config", "office")
-	if err := os.MkdirAll(configDir, 0700); err != nil {
+func TestDiscoverDirectExclusionsFromSnapshotWithoutVendorFiles(t *testing.T) {
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	snapshot := network.Snapshot{
+		Adapters: []network.Adapter{
+			{ID: "physical", Kind: "Ethernet", Up: true},
+			{ID: "vpn", Kind: "Virtual", Up: true, Addresses: []string{"10.24.7.2/24"}},
+			{ID: "down", Kind: "Ethernet"},
+			{ID: "tun", Kind: "TUN", Up: true, Addresses: []string{"198.18.0.1/30"}},
+		},
+		Routes: []network.Route{
+			{InterfaceID: "physical", Prefix: "0.0.0.0/0", NextHop: "192.0.2.1"},
+			{InterfaceID: "physical", Prefix: "203.0.113.0/24", NextHop: "192.0.2.254"},
+			{InterfaceID: "physical", Prefix: "192.0.2.0/24", NextHop: "0.0.0.0"},
+			{InterfaceID: "vpn", Prefix: "0.0.0.0/1", NextHop: "10.24.7.1"},
+			{InterfaceID: "vpn", Prefix: "128.0.0.0/1", NextHop: "10.24.7.1"},
+			{InterfaceID: "down", Prefix: "0.0.0.0/0", NextHop: "192.0.2.99"},
+			{InterfaceID: "tun", Prefix: "0.0.0.0/1", NextHop: "198.18.0.1"},
+		},
+		IPv6Routes: []network.Route{{InterfaceID: "physical", Prefix: "::/0", NextHop: "fe80::1"}},
+	}
+	got := discoverDirectExclusionPrefixes(snapshot)
+	want := []string{"10.24.7.0/24", "10.24.7.1/32", "192.0.2.1/32", "192.0.2.254/32", "fe80::1/128"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range snapshot.Adapters {
+		snapshot.Adapters[i].Name = "arbitrary renamed adapter"
+	}
+	if renamed := discoverDirectExclusionPrefixes(snapshot); !reflect.DeepEqual(renamed, want) {
+		t.Fatalf("name changed discovery: %v", renamed)
+	}
+}
+
+func TestDiscoverDirectExclusionsMergeAndDNSFailure(t *testing.T) {
+	lookup := func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "broken.example" {
+			return nil, errors.New("offline")
+		}
+		return []netip.Addr{netip.MustParseAddr("203.0.113.7"), netip.MustParseAddr("2001:db8::7")}, nil
+	}
+	got, warnings := resolveDirectExclusions(network.Snapshot{}, "203.0.113.7\n203.0.113.0/24\nservice.example\nbroken.example", lookup)
+	want := []string{"2001:db8::7/128", "203.0.113.0/24", "203.0.113.7/32"}
+	if !reflect.DeepEqual(got, want) || len(warnings) != 1 || !strings.Contains(warnings[0], "broken.example") {
+		t.Fatalf("got=%v warnings=%v", got, warnings)
+	}
+}
+
+func TestTransformProfileCarriesSnapshotIPv6Exclusions(t *testing.T) {
+	options := profileOptions()
+	options.Exclusions = "192.0.2.1/32\nfe80::1/128"
+	out, _, err := TransformProfile([]byte(sampleProfile), options)
+	if err != nil {
 		t.Fatal(err)
 	}
-	config := "client\ndev tun\nremote 13.213.151.158 1194\n"
-	if err := os.WriteFile(filepath.Join(configDir, "office.ovpn"), []byte(config), 0600); err != nil {
+	var document map[string]any
+	if err = yaml.Unmarshal(out, &document); err != nil {
 		t.Fatal(err)
 	}
-	got := discoverOpenVPNPrefixes()
-	if len(got) != 1 || got[0] != "13.213.151.158/32" {
-		t.Fatalf("prefixes=%v", got)
+	exclusions := strings.Join(stringSlice(document["tun"].(map[string]any)["route-exclude-address"]), "\n")
+	if !strings.Contains(exclusions, "192.0.2.1/32") || !strings.Contains(exclusions, "fe80::1/128") {
+		t.Fatalf("exclusions=%s", exclusions)
+	}
+}
+
+func TestSettingsAdditionalDirectExclusionsValidation(t *testing.T) {
+	for _, invalid := range []string{"https://example.com", "999.1.1.1", "*.example.com", "0.0.0.0/0", "128.0.0.0/1", "::/0", "2001:db8::/1", "bad name"} {
+		if _, err := normalizeAdditionalDirectExclusions("\n192.0.2.1\n" + invalid); err == nil || !strings.Contains(err.Error(), "第 3 行") {
+			t.Errorf("%q: %v", invalid, err)
+		}
+	}
+	store := AppSettingsStore{Root: t.TempDir()}
+	settings, err := store.Load()
+	if err != nil || settings.AdditionalDirectExclusions != "" {
+		t.Fatalf("default: %+v %v", settings, err)
+	}
+	settings.AdditionalDirectExclusions = "192.0.2.1\nExample.COM\n2001:db8::1"
+	if err := store.Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load()
+	if err != nil || loaded.AdditionalDirectExclusions != "192.0.2.1/32\nexample.com\n2001:db8::1/128" {
+		t.Fatalf("roundtrip: %q %v", loaded.AdditionalDirectExclusions, err)
+	}
+	a := &App{appSettings: loaded, additionalDirectExclusions: "\ninvalid value", settingsBaselineSet: true}
+	if message := settingsIssueFor(a.settingsValidation(), "additionalDirectExclusions"); !strings.Contains(message, "第 2 行") {
+		t.Fatalf("UI validation: %q", message)
 	}
 }
 

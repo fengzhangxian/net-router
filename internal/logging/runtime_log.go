@@ -3,12 +3,9 @@ package logging
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 )
-
-var subscriptionURLPattern = regexp.MustCompile(`https?://[^\s]+`)
 
 func AppendRuntimeLog(dataRoot, message string) {
 	if strings.TrimSpace(dataRoot) == "" || strings.TrimSpace(message) == "" {
@@ -17,7 +14,9 @@ func AppendRuntimeLog(dataRoot, message string) {
 	if err := os.MkdirAll(dataRoot, 0700); err != nil {
 		return
 	}
-	message = subscriptionURLPattern.ReplaceAllString(message, "<订阅地址>")
+	// Every caller passes untrusted error text; scrub it here so no caller can
+	// leak a controller secret, Authorization header or subscription token.
+	message = RedactSensitive(message)
 	line := time.Now().Format(time.RFC3339) + " " + message + "\n"
 	file, err := os.OpenFile(filepath.Join(dataRoot, "net-router.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {

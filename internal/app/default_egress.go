@@ -24,11 +24,9 @@ const (
 )
 
 // egressRoleOf classifies adapters that may take part in default-egress
-// ordering. Virtual adapters that are not VPNs (Hyper-V, loopback helpers)
-// stay out of the list entirely.
+// ordering. Virtual adapters without tunnel metadata stay out of the list.
 func egressRoleOf(a network.Adapter) string {
-	label := strings.TrimSpace(a.Name + " " + a.Description)
-	if network.IsVPN(label) {
+	if network.IsTunnel(a) {
 		return egressRoleVPN
 	}
 	if a.Kind == "Ethernet" || a.Kind == "Wi-Fi" {

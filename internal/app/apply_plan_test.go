@@ -8,6 +8,24 @@ import (
 	"testing"
 )
 
+func TestApplyPlanConflictsExemptOnlyManagedTunnel(t *testing.T) {
+	snapshot := network.Snapshot{
+		Adapters: []network.Adapter{
+			{ID: "managed", Name: "private tunnel", Kind: "Virtual", Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}},
+			{ID: "other", Name: "FlClash unrelated", Kind: "Virtual", IfType: 6, Up: true},
+		},
+		Routes: []network.Route{{InterfaceID: "managed", Prefix: "0.0.0.0/0"}, {InterfaceID: "other", Prefix: "0.0.0.0/0"}},
+	}
+	got := DetectNetworkConflictsWithSettings(snapshot, DesktopScheme{}, AppSettings{})
+	if len(got) != 1 || got[0].Adapter != "FlClash unrelated" {
+		t.Fatalf("conflicts=%+v", got)
+	}
+	got = DetectNetworkConflictsWithSettings(snapshot, DesktopScheme{}, AppSettings{ProxyTunnelInterface: "other"})
+	if len(got) != 1 || got[0].Adapter != "private tunnel" {
+		t.Fatalf("configured conflicts=%+v", got)
+	}
+}
+
 func TestCachedProviderServersReadsExistingCacheWithoutFetching(t *testing.T) {
 	root := t.TempDir()
 	link := "http://127.0.0.1:1/provider.yaml"
@@ -19,7 +37,7 @@ func TestCachedProviderServersReadsExistingCacheWithoutFetching(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := []byte("proxy-providers:\n  remote:\n    type: http\n    url: " + link + "\n")
-	if got := cachedProviderServers(raw, root); !reflect.DeepEqual(got, []string{"203.0.113.8"}) {
+	if got := cachedProviderServers(raw, root, ""); !reflect.DeepEqual(got, []string{"203.0.113.8"}) {
 		t.Fatalf("cached provider servers = %v", got)
 	}
 	if _, err := os.Stat(path); err != nil {

@@ -44,7 +44,7 @@ func TestAdapterBoardAssignmentsAreExactAtomicUndoableDrafts(t *testing.T) {
 		t.Fatalf("IP expanded: %+v", a.routeRules)
 	}
 	id := a.routeRules[0].ID
-	offline := network.Adapter{ID: "offline", Name: "Tailscale"}
+	offline := network.Adapter{ID: "offline", Name: "Remote Link", IfType: 53, Tunnel: true, Kind: "Virtual"}
 	if _, err = a.assignAdapterBoard([]string{id, "gone"}, "", offline); err == nil {
 		t.Fatal("stale batch accepted")
 	}
@@ -93,8 +93,8 @@ func TestAdapterBoardTargetEligibility(t *testing.T) {
 	for _, adapter := range []network.Adapter{
 		{ID: "eth", Name: "以太网", Kind: "Ethernet"},
 		{ID: "wifi", Name: "Wi-Fi", Kind: "Wi-Fi"},
-		{ID: "ovpn", Name: "OpenVPN Wintun 连接", Kind: "Virtual"},
-		{ID: "ts", Name: "Tailscale", Kind: "Virtual"},
+		{ID: "ovpn", Name: "Private Link", IfType: 53, Tunnel: true, Kind: "Virtual"},
+		{ID: "ts", Name: "Remote Link", IfType: 53, Tunnel: true, Kind: "Virtual"},
 	} {
 		if !isAdapterBoardTarget(adapter) {
 			t.Fatalf("rejected usable target %+v", adapter)
@@ -102,7 +102,8 @@ func TestAdapterBoardTargetEligibility(t *testing.T) {
 	}
 	a := newRuleEditTestApp(t)
 	a.snapshot = testNetworkSnapshot()
-	a.snapshot.Adapters = append(a.snapshot.Adapters, network.Adapter{ID: "flclash", Name: "FlClash", Kind: "Virtual", Up: true})
+	a.snapshot.Adapters = append(a.snapshot.Adapters, network.Adapter{ID: "flclash", Name: "FlClash", Kind: "Virtual", IfType: 53, Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}})
+	a.adapterBoard.IsManagedTunnel = func(adapter network.Adapter) bool { return adapter.ID == "flclash" }
 	a.snapshot.Routes = []network.Route{{InterfaceID: "flclash", InterfaceName: "FlClash", Prefix: "0.0.0.0/1"}}
 	if _, err := a.assignAdapterBoard(nil, "10.1.2.3", a.snapshot.Adapters[2]); err == nil {
 		t.Fatal("bound a rule to the proxy TUN")

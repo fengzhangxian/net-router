@@ -2,9 +2,16 @@ package app
 
 import (
 	"fmt"
+	"io"
+	"net/url"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"net-router/internal/network"
@@ -215,8 +222,13 @@ func (a *App) statusBar(c *ui.Context) {
 					text = "正在处理，请稍候…"
 				}
 			case text == "":
-				color = muted
-				text = "就绪 · 变更后自动同步"
+				if notice := sharedNetworkResourceNotice(); notice != "" {
+					color = warning
+					text = notice
+				} else {
+					color = muted
+					text = "就绪 · 变更后自动同步"
+				}
 			}
 			statusLed(c, color, 6)
 			ui.Text(c, text).FontSize(11.5).TextColor(ink).Grow(1).MinWidth(0).SingleLine().Tooltip(text)
@@ -379,7 +391,7 @@ func (a *App) dualNetwork(c *ui.Context) {
 					source := &a.subscriptions[index]
 					kind, detail := "本地 YAML", source.ProfileSource
 					if source.URL != "" {
-						kind, detail = "动态订阅", source.URL
+						kind, detail = "动态订阅", redactedSubscriptionURL(source.URL)
 					}
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						a.ruleCheck(c, RuleKindSubscription, source.ID)
@@ -672,6 +684,12 @@ func (a *App) settingsNetworkCard(c *ui.Context) {
 		ui.Checkbox(c, &a.targetGuard, "目标断线保护（实验性）").
 			Tooltip("为访问规则安装持久防火墙拦截；默认关闭，保存后应用。网卡重建后仍可能影响连通性。")
 		ui.Text(c, "目标线路断开时拦截对应流量").FontSize(11).TextColor(muted)
+		ui.Checkbox(c, &a.managedDNS, "域名解析先装路由再返回（实验性）").
+			Tooltip("开启后，命中规则的域名 A 查询先确认目标地址的专用路由与保护已就绪，再应答客户端；未就绪或上游失败会直接返回 SERVFAIL，相关域名可能暂时无法解析。仅支持 IPv4 回环地址监听，改监听地址需要重启程序。")
+		if a.managedDNS {
+			settingsInput(c, &a.managedDNSListen, "监听地址", "例如 127.0.0.1:5359", 0, settingsIssueFor(issues, "managedDNSListen"))
+			a.settingsManagedDNSStatus(c)
+		}
 		ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
 		if a.companyDNSManual {
 			settingsInput(c, &a.companyDNS, "回退 DNS", "例如 192.168.1.1", 0, settingsIssueFor(issues, "companyDNS"))
@@ -680,12 +698,251 @@ func (a *App) settingsNetworkCard(c *ui.Context) {
 			detected := a.detectCompanyDNS()
 			ui.Text(c, "回退 DNS  "+fallbackText(detected, "检测中")+" · 跟随当前线路").FontSize(12).TextColor(muted)
 		}
-		ui.Button(c, "高级").Tooltip("TUN 排除网段与路由表").OnClick(func() { a.showAdvanced = !a.showAdvanced })
+		ui.Text(c, "额外直连排除").FontSize(11).TextColor(muted)
+		ui.TextArea(c, &a.additionalDirectExclusions).Height(80).FillWidth().
+			Tooltip("一行一个 IP、CIDR 或域名；与当前网络的网关和虚拟网卡本机网段合并。留空仅使用自动推导；域名在应用时解析，失败只告警。保存后应用。")
+		if message := settingsIssueFor(issues, "additionalDirectExclusions"); message != "" {
+			ui.Text(c, message).FontSize(10).TextColor(danger)
+		}
+		ui.Button(c, "高级").Tooltip("TUN 排除网段、路由表与代理程序发现").OnClick(func() { a.showAdvanced = !a.showAdvanced })
 		if a.showAdvanced {
+			ui.Text(c, "代理隧道与程序").FontSize(11).TextColor(muted)
+			settingsInput(c, &a.proxyTunnelInterface, "隧道接口", "留空自动识别（GUID / LUID / 连接名）", 0, "")
+			settingsInput(c, &a.proxyExecutablePath, "程序路径", "留空按运行进程与系统应用路径查找", 0, "")
+			settingsInput(c, &a.proxyExecutableName, "程序文件名", "例如 Proxy.exe；留空用内置默认", 0, "")
+			settingsInput(c, &a.proxyDataDirectory, "程序数据目录", "订阅内 proxy-providers 的相对路径优先在这里找", 0, "")
+			ui.Text(c, "诊断目标").FontSize(11).TextColor(muted)
+			settingsInput(c, &a.diagnosticsDNSHost, "解析诊断域名", "留空用内置默认", 0, settingsIssueFor(issues, "diagnosticsTargets"))
+			settingsInput(c, &a.diagnosticsDelayURL, "延迟测试地址", "留空用内置默认", 0, "")
+			if message := settingsIssueFor(issues, "proxyDiscovery"); message != "" {
+				ui.Text(c, message).FontSize(10).TextColor(danger)
+			}
 			ui.Text(c, "TUN 排除网段").FontSize(11).TextColor(muted)
 			ui.TextArea(c, &a.exclusions).Height(120).FillWidth()
 		}
 	})
+}
+
+// managedDNSStatus is the runtime picture the settings page can show without
+// touching the app loop: whether the listener is up, where, how many addresses
+// the publication ledger holds, and why the most recent answer failed.
+type managedDNSStatus struct {
+	Enabled        bool
+	Listening      bool
+	ActiveAddress  string
+	DesiredAddress string
+	Published      int
+	Limit          int
+	Failure        string
+}
+
+func (a *App) managedDNSStatus() managedDNSStatus {
+	status := managedDNSStatus{Enabled: a.managedDNS, DesiredAddress: strings.TrimSpace(a.managedDNSListen)}
+	if !status.Enabled {
+		return status
+	}
+	if active, _, _, ok := activeManagedDNSPolicy(a.engine.Store.Root); ok {
+		status.Listening = true
+		status.ActiveAddress = active.ManagedDNS.ListenAddress
+		status.Limit = active.ManagedDNS.MaxPublishedAddresses
+	}
+	if status.Limit <= 0 {
+		status.Limit = a.settingsDraft().ManagedDNS.MaxPublishedAddresses
+	}
+	status.Published, status.Failure = managedDNSRuntimeMetrics(a.engine.Store.Root)
+	return status
+}
+
+func (a *App) settingsManagedDNSStatus(c *ui.Context) {
+	status := a.managedDNSStatus()
+	color, summary := warning, "未在监听"
+	if status.Listening {
+		color = teal
+		summary = "监听中 " + fallbackText(status.ActiveAddress, status.DesiredAddress)
+	}
+	detail := summary
+	if status.Listening && status.DesiredAddress != "" && !strings.EqualFold(status.DesiredAddress, status.ActiveAddress) {
+		detail += "\n保存并应用后切换到 " + status.DesiredAddress
+	}
+	if status.Limit > 0 {
+		detail += fmt.Sprintf("\n已发布地址 %d 条，上限 %d 条", status.Published, status.Limit)
+	} else {
+		detail += fmt.Sprintf("\n已发布地址 %d 条", status.Published)
+	}
+	if status.Failure != "" {
+		detail += "\n最近失败：" + status.Failure
+	}
+	ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
+		statusLed(c, color, 6)
+		ui.Text(c, summary).FontSize(11).TextColor(color).SingleLine().Tooltip(detail)
+		if status.Limit > 0 {
+			ui.Text(c, fmt.Sprintf("已发布 %d/%d", status.Published, status.Limit)).FontSize(10).TextColor(muted).
+				SingleLine().Tooltip(fmt.Sprintf("已发布地址 %d 条，上限 %d 条", status.Published, status.Limit))
+		}
+	})
+	ui.Text(c, "仅 IPv4 回环 · 失败返回 SERVFAIL · 改地址或关闭需重启").FontSize(10).TextColor(muted)
+	if status.Failure != "" {
+		ui.Text(c, "最近失败："+status.Failure).FontSize(10).TextColor(warning).SingleLine().
+			Tooltip("最近一次本地 DNS 应答失败：\n" + status.Failure)
+	}
+	if !status.Listening || status.Failure != "" {
+		a.managedDNSWarning(c, status)
+	}
+}
+
+// managedDNSWarning keeps the danger state visible but calm: one warning row,
+// one sentence, and a direct way out of the feature.
+func (a *App) managedDNSWarning(c *ui.Context, status managedDNSStatus) {
+	message := "本地 DNS 未在监听，规则域名可能暂时无法解析"
+	if status.Listening {
+		message = "本地 DNS 最近有解析失败，相关域名可能暂时无法解析"
+	}
+	ui.Column(c).FillWidth().Padding(8, 10).Gap(6).Radius(8).
+		Background(warning.Alpha(0.08)).Border(1, warning.Alpha(0.30)).Children(func() {
+		ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, iconWarning).Size(14, 14).TextColor(warning)
+			ui.Text(c, message).FontSize(11).TextColor(warning).Grow(1).MinWidth(0).SingleLine().Tooltip(message)
+		})
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "可先关闭此功能恢复系统解析").FontSize(10).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
+			ui.Button(c, "关闭此功能").Tooltip("取消勾选并保存应用，停止本地 DNS 监听").Disabled(a.busy).OnClick(func() {
+				a.managedDNS = false
+				a.saveAppSettings()
+			})
+		})
+	})
+}
+
+const (
+	managedDNSMetricsTTL = 2 * time.Second
+	managedDNSLogTail    = 64 << 10
+)
+
+// appProcessStart scopes the failure summary to this run so a fixed incident
+// from yesterday does not keep the page in a warning state.
+var appProcessStart = time.Now()
+
+type managedDNSMetrics struct {
+	at        time.Time
+	published int
+	failure   string
+}
+
+var managedDNSMetricsCache = struct {
+	sync.Mutex
+	items map[string]managedDNSMetrics
+}{items: map[string]managedDNSMetrics{}}
+
+func managedDNSRuntimeMetrics(root string) (int, string) {
+	if strings.TrimSpace(root) == "" {
+		return 0, ""
+	}
+	managedDNSMetricsCache.Lock()
+	cached, ok := managedDNSMetricsCache.items[root]
+	managedDNSMetricsCache.Unlock()
+	if ok && time.Since(cached.at) < managedDNSMetricsTTL {
+		return cached.published, cached.failure
+	}
+	published := 0
+	if state, err := loadManagedDNSPublications(root); err == nil {
+		published = len(state.Entries)
+	}
+	failure := managedDNSLastFailure(root)
+	managedDNSMetricsCache.Lock()
+	managedDNSMetricsCache.items[root] = managedDNSMetrics{at: time.Now(), published: published, failure: failure}
+	managedDNSMetricsCache.Unlock()
+	return published, failure
+}
+
+func resetManagedDNSViewCaches() {
+	resetManagedDNSPortProbeCache()
+	managedDNSMetricsCache.Lock()
+	managedDNSMetricsCache.items = map[string]managedDNSMetrics{}
+	managedDNSMetricsCache.Unlock()
+}
+
+var managedDNSFailureLine = regexp.MustCompile(`managed DNS failure domain=(\S*) phase=(\S*) error=(.+)$`)
+
+// managedDNSLastFailure tails net-router.log for the newest failure written by
+// this process. Failure lines are rate-limited by the runtime, so the tail is
+// enough and avoids holding the log in memory.
+func managedDNSLastFailure(root string) string {
+	file, err := os.Open(filepath.Join(root, "net-router.log"))
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return ""
+	}
+	start := info.Size() - managedDNSLogTail
+	if start < 0 {
+		start = 0
+	}
+	if _, err := file.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimRight(lines[i], "\r")
+		match := managedDNSFailureLine.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		if !managedDNSFailureRecent(line) {
+			return ""
+		}
+		return summarizeManagedDNSFailure(match)
+	}
+	return ""
+}
+
+func managedDNSFailureRecent(line string) bool {
+	field, _, _ := strings.Cut(line, " ")
+	stamp, err := time.Parse(time.RFC3339, field)
+	if err != nil {
+		return true
+	}
+	return !stamp.Before(appProcessStart.Add(-2 * time.Second))
+}
+
+func summarizeManagedDNSFailure(match []string) string {
+	domain, phase, detail := match[1], managedDNSPhaseLabel(match[2]), strings.TrimSpace(match[3])
+	summary := phase + "：" + detail
+	if domain != "" && !strings.HasPrefix(domain, "<") {
+		summary = domain + " " + summary
+	}
+	return truncateRunes(summary, 160)
+}
+
+func managedDNSPhaseLabel(phase string) string {
+	switch phase {
+	case "exchange":
+		return "上游应答失败"
+	case "prepare", "prepare-root":
+		return "预装路由失败"
+	case "admission", "limit":
+		return "并发已满"
+	case "shutdown":
+		return "服务已停止"
+	case "request", "question", "rrtype", "config":
+		return "请求无效"
+	default:
+		return phase
+	}
+}
+
+func truncateRunes(value string, limit int) string {
+	runes := []rune(strings.TrimSpace(value))
+	if len(runes) <= limit {
+		return string(runes)
+	}
+	return string(runes[:limit]) + "…"
 }
 
 func (a *App) settingsBackupCard(c *ui.Context) {
@@ -880,7 +1137,7 @@ func (a *App) advancedSettings(c *ui.Context) {
 					return
 				}
 				route := *a.routePlan
-				a.operation("添加临时路由", func() error { return a.engine.AddRoute(route) })
+				a.operation(operationSettings, "添加临时路由", func() error { return a.engine.AddRoute(route) })
 			})
 		})
 	})
@@ -922,7 +1179,7 @@ func (a *App) advancedSettings(c *ui.Context) {
 			ui.Checkbox(c, &a.agreed, "确认执行以上恢复操作")
 			primaryButton(c, "确认恢复").Disabled(a.busy || !a.snapshot.Elevated || !a.agreed).OnClick(func() {
 				id := strings.Split(a.backupChoice, " · ")[0]
-				a.operation("恢复备份", func() error { return a.engine.Restore(id) })
+				a.operation(operationSettings, "恢复备份", func() error { return a.engine.Restore(id) })
 			})
 		}
 	})
@@ -1045,12 +1302,7 @@ func (a *App) usageSummary() string {
 }
 
 func (a *App) proxyTunnelUp() bool {
-	for _, adapter := range a.snapshot.Adapters {
-		if strings.Contains(strings.ToLower(adapter.Name+" "+adapter.Description), "flclash") {
-			return adapter.Up
-		}
-	}
-	return false
+	return ResolveProxyTunnel(a.snapshot, a.appSettings).Online()
 }
 
 func statusColor(up bool) ui.Color {
@@ -1082,6 +1334,31 @@ func enabledText(enabled bool) string {
 		return "已启用"
 	}
 	return "已停用"
+}
+
+// redactedSubscriptionURL keeps a subscription source recognizable in a
+// tooltip without ever printing its credentials: userinfo and query string are
+// dropped and long path segments (typical subscription tokens) are masked.
+func redactedSubscriptionURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		return "已配置订阅地址"
+	}
+	path := ""
+	for _, segment := range strings.Split(parsed.Path, "/") {
+		if segment == "" {
+			continue
+		}
+		if utf8.RuneCountInString(segment) > 10 {
+			segment = "…"
+		}
+		path += "/" + segment
+	}
+	detail := parsed.Host + path
+	if parsed.Scheme != "" {
+		detail = parsed.Scheme + "://" + detail
+	}
+	return detail
 }
 
 func fallbackText(value, fallback string) string {

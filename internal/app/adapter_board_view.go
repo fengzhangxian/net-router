@@ -81,7 +81,7 @@ func (a *App) boardScopedGroups() []adapterBoardGroup {
 	}
 	kept := groups[:0]
 	for _, group := range groups {
-		if adapterBoardRelevant(group) || b.Hidden[group.Key] {
+		if b.isRelevant(group) || b.Hidden[group.Key] {
 			kept = append(kept, group)
 		}
 	}
@@ -233,7 +233,7 @@ func (a *App) adapterBoardCard(c *ui.Context, group adapterBoardGroup) {
 	b := &a.adapterBoard
 	c.Key("adapter-board-" + group.Key)
 	box := ui.Column(c).Label("网卡分组 "+group.Key).FillWidth().MinWidth(0).Padding(12).Gap(8).Radius(12).Background(panel).Border(1, line)
-	targetable := isAdapterBoardTarget(group.Adapter)
+	targetable := b.isTarget(group.Adapter)
 	_, adapterPresent := a.adapterBoardCardAdapter(group)
 	canAdd := targetable && adapterPresent
 	if !a.busy && canAdd {
@@ -310,7 +310,7 @@ func (a *App) adapterBoardCard(c *ui.Context, group adapterBoardGroup) {
 			ui.Text(c, "保留绑定；连接恢复后按已应用规则处理").FontSize(11).TextColor(warning).SingleLine().Tooltip("离线网卡仍可编辑草稿；应用前请检查预览提示")
 		}
 		if !targetable {
-			ui.Text(c, "不可作为出口（虚拟 / 隧道网卡）").FontSize(11).TextColor(muted).SingleLine().Tooltip("代理 TUN、Loopback 和未知虚拟网卡不能接收目标绑定；系统路由仅作展示")
+			ui.Text(c, "不可作为出口（受管隧道或非出口接口）").FontSize(11).TextColor(muted).SingleLine().Tooltip("受管代理隧道、回环和未知虚拟接口不能接收目标绑定；系统路由仅作展示")
 		} else if !adapterPresent {
 			ui.Text(c, "网卡已不在系统中，无法新增目标").FontSize(11).TextColor(muted).SingleLine()
 		}

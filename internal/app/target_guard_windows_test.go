@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -17,6 +18,130 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestTargetGuardDNSRotationAndFailure(t *testing.T) {
+	snapshot := network.Snapshot{Adapters: []network.Adapter{{ID: "target", Name: "Ethernet", LUID: 11, Up: true}}}
+	rules := []RouteRule{{ID: "dns", Enabled: true, Kind: "domain", Match: "example.test", TargetID: "target", TargetName: "Ethernet"}}
+	op := &fakeTargetGuardOperator{}
+	for _, addresses := range [][]string{{"192.0.2.1", "192.0.2.2"}, {"192.0.2.3"}, {"192.0.2.4", "192.0.2.5"}} {
+		resolved, warnings := ResolveRouteRules(snapshot, rules, func(context.Context, string, string) ([]netip.Addr, error) {
+			var result []netip.Addr
+			for _, address := range addresses {
+				result = append(result, netip.MustParseAddr(address))
+			}
+			return result, nil
+		})
+		if len(warnings) != 0 {
+			t.Fatal(warnings)
+		}
+		planned, err := targetGuardRulesFromSnapshot(snapshot, rules, resolved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = reconcileTargetGuards(planned, op); err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, f := range op.filters {
+			got = append(got, f.Prefix.String())
+		}
+		var want []string
+		for _, address := range addresses {
+			want = append(want, address+"/32")
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("rotation: got=%v want=%v", got, want)
+		}
+	}
+	before := append([]targetGuardFilter(nil), op.filters...)
+	resolved, _ := ResolveRouteRules(snapshot, rules, func(context.Context, string, string) ([]netip.Addr, error) { return nil, errors.New("DNS unavailable") })
+	planned, err := targetGuardRulesFromSnapshot(snapshot, rules, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reconcileTargetGuards(planned, op); err != nil || !reflect.DeepEqual(op.filters, before) {
+		t.Fatalf("failed lookup: filters=%v err=%v", op.filters, err)
+	}
+	snapshot.Adapters[0].Up = false
+	planned, err = targetGuardRulesFromSnapshot(snapshot, rules, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reconcileTargetGuards(planned, op); err != nil {
+		t.Fatal(err)
+	}
+	if len(op.filters) != len(before) {
+		t.Fatalf("offline filters=%v", op.filters)
+	}
+	for i, f := range op.filters {
+		if f.AllowedLUID != 0 || f.Prefix != before[i].Prefix {
+			t.Fatalf("offline filter=%v", f)
+		}
+	}
+}
+
+func TestTargetGuardRebindingDropsHistoricalPrefixes(t *testing.T) {
+	for _, fresh := range []bool{false, true} {
+		t.Run(fmt.Sprint(fresh), func(t *testing.T) {
+			op := &fakeTargetGuardOperator{filters: []targetGuardFilter{{"dns", netip.MustParsePrefix("192.0.2.1/32"), 11}}}
+			rule := targetGuardRule{ID: "dns", Enabled: true, Target: targetGuardAdapter{22, true}}
+			if fresh {
+				rule.Prefixes = []netip.Prefix{netip.MustParsePrefix("192.0.2.2/32")}
+			}
+			if _, err := reconcileTargetGuards([]targetGuardRule{rule}, op); err != nil {
+				t.Fatal(err)
+			}
+			if len(op.filters) != len(rule.Prefixes) {
+				t.Fatalf("historical prefixes retained: %v", op.filters)
+			}
+			if fresh && (op.filters[0].Prefix != rule.Prefixes[0] || op.filters[0].AllowedLUID != 22) {
+				t.Fatal(op.filters)
+			}
+		})
+	}
+}
+
+func TestTargetGuardRebuiltPhysicalAdapterRequiresReassociation(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, id string
+		up, missing      bool
+		luid             uint64
+		duplicate        bool
+	}{
+		{"rebuilt online", "Ethernet", "old", true, true, 0, false},
+		{"rebuilt offline", "Ethernet", "old", false, true, 0, false},
+		{"duplicate name", "Ethernet", "old", true, true, 0, true},
+		{"ID wins", "Other", "current", true, false, 11, false},
+		{"absent", "Absent", "old", true, true, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := network.Snapshot{Adapters: []network.Adapter{{ID: "new", Name: "Ethernet", LUID: 22, Up: tc.up}, {ID: "current", Name: "Other", LUID: 11, Up: true}}}
+			if tc.duplicate {
+				snapshot.Adapters = append(snapshot.Adapters, network.Adapter{ID: "new2", Name: "Ethernet", LUID: 23, Up: true})
+			}
+			planned, err := targetGuardRulesFromSnapshot(snapshot, []RouteRule{{ID: "ip", Enabled: true, Kind: "ip", Match: "192.0.2.0/24", TargetID: tc.id, TargetName: tc.target}}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if planned[0].TargetMissing != tc.missing {
+				t.Fatalf("planned=%v", planned)
+			}
+			filters, err := planTargetGuards(planned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.missing {
+				if len(filters) != 0 {
+					t.Fatal(filters)
+				}
+				return
+			}
+			if len(filters) != 1 || filters[0].AllowedLUID != tc.luid {
+				t.Fatal(filters)
+			}
+		})
+	}
+}
+
 func TestTargetGuardMissingIdentitySkipsAndWarns(t *testing.T) {
 	var warnings bytes.Buffer
 	oldWriter := log.Writer()
@@ -25,7 +150,7 @@ func TestTargetGuardMissingIdentitySkipsAndWarns(t *testing.T) {
 	for _, policy := range []string{OfflineBlock, OfflineDefault, OfflineBackup} {
 		rules, err := targetGuardRulesFromSnapshot(network.Snapshot{Adapters: []network.Adapter{
 			{ID: "replacement", Name: "Target", LUID: 22, Up: true},
-		}}, []RouteRule{{ID: "missing", Enabled: true, Kind: "ip", Match: "192.0.2.0/24", TargetID: "deleted", TargetName: "Target", OfflinePolicy: policy, FallbackID: "replacement"}}, nil)
+		}}, []RouteRule{{ID: "missing", Enabled: true, Kind: "ip", Match: "192.0.2.0/24", TargetID: "deleted", TargetName: "Absent", OfflinePolicy: policy, FallbackID: "replacement"}}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -72,7 +197,7 @@ func TestTargetGuardReconcileHealsStaleLUIDAndRollback(t *testing.T) {
 			if present {
 				snapshot.Adapters = []network.Adapter{{ID: "target", LUID: 22, Up: true}}
 			}
-			rules, err := targetGuardRulesFromSnapshot(snapshot, []RouteRule{{ID: "dns", Enabled: true, Kind: "domain", TargetID: "target"}}, nil)
+			rules, err := targetGuardRulesFromSnapshot(snapshot, []RouteRule{{ID: "dns", Enabled: true, Kind: "domain", TargetID: "target", LastAddress: []string{"198.51.100.1/32"}}}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -104,7 +229,7 @@ func TestTargetGuardNestedCarvingOrderAndReconcileStable(t *testing.T) {
 		{ID: "broad", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, Target: targetGuardAdapter{1, true}},
 		{ID: "host", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}, Target: targetGuardAdapter{3, true}},
 		{ID: "narrow", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, Target: targetGuardAdapter{2, true}},
-		{ID: "duplicate", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, Target: targetGuardAdapter{4, true}},
+		{ID: "duplicate", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, Target: targetGuardAdapter{2, true}},
 	}
 	var expected []targetGuardFilter
 	var visit func([]targetGuardRule, []targetGuardRule)
@@ -139,7 +264,7 @@ func TestTargetGuardNestedCarvingOrderAndReconcileStable(t *testing.T) {
 				addr := netip.AddrFrom4([4]byte{192, 0, 2, byte(i)})
 				want := uint64(1)
 				if i < 128 {
-					want = 4
+					want = 2
 				}
 				if i == 1 {
 					want = 3
@@ -397,7 +522,7 @@ func TestTargetGuardDNSRestartRollbackAndDisable(t *testing.T) {
 	op := &fakeTargetGuardOperator{filters: []targetGuardFilter{old}}
 	rules := []targetGuardRule{{ID: "dns", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.2/32")}, Target: targetGuardAdapter{55, true}}}
 	undo, err := reconcileTargetGuards(rules, op)
-	if err != nil || len(op.filters) != 2 {
+	if err != nil || len(op.filters) != 1 || op.filters[0].Prefix != rules[0].Prefixes[0] {
 		t.Fatalf("filters=%+v err=%v", op.filters, err)
 	}
 	if len(rules[0].Prefixes) != 1 {
@@ -408,7 +533,7 @@ func TestTargetGuardDNSRestartRollbackAndDisable(t *testing.T) {
 	}
 	// A new operator/process recovers ownership directly from persistent WFP data.
 	restarted := &fakeTargetGuardOperator{filters: append([]targetGuardFilter(nil), op.filters...)}
-	rules[0].Prefixes = nil // DNS failure must not remove known protection.
+	rules[0].Prefixes = []netip.Prefix{old.Prefix} // DNS failure supplies the persisted rule cache.
 	rules[0].Target.Online = false
 	if _, err = reconcileTargetGuards(rules, restarted); err != nil || len(restarted.filters) != 1 || restarted.filters[0].AllowedLUID != 0 {
 		t.Fatalf("restart=%+v %v", restarted.filters, err)
@@ -453,7 +578,7 @@ func TestTargetGuardRuleOwnership(t *testing.T) {
 		t.Fatal("rule IDs share resources")
 	}
 	op := &fakeTargetGuardOperator{filters: []targetGuardFilter{a, b}}
-	if _, err := reconcileTargetGuards([]targetGuardRule{{ID: "b", Enabled: true, Target: targetGuardAdapter{1, true}}}, op); err != nil || !reflect.DeepEqual(op.filters, []targetGuardFilter{b}) {
+	if _, err := reconcileTargetGuards([]targetGuardRule{{ID: "b", Enabled: true, Prefixes: []netip.Prefix{p}, Target: targetGuardAdapter{1, true}}}, op); err != nil || !reflect.DeepEqual(op.filters, []targetGuardFilter{b}) {
 		t.Fatalf("owned deletion: %+v %v", op.filters, err)
 	}
 }
@@ -681,10 +806,11 @@ func TestTargetGuardRulesFromSnapshot(t *testing.T) {
 		{ID: "vpn", Name: "VPN", LUID: 10, Up: true},
 		{ID: "backup", Name: "Backup", LUID: 20, Up: true},
 		{ID: "no-luid", Name: "Odd", LUID: 0, Up: true},
+		{ID: "offline-primary", Name: "Offline target", LUID: 30, Up: false},
 	}}
 	rules := []RouteRule{
 		{ID: "online", Kind: "domain", Match: "db.example.com", Enabled: true, TargetID: "vpn", TargetName: "VPN", OfflinePolicy: OfflineBlock, LastAddress: []string{"198.51.100.7/32"}},
-		{ID: "offline", Kind: "domain", Match: "api.example.com", Enabled: true, TargetID: "missing", TargetName: "VPN", OfflinePolicy: OfflineBackup, FallbackID: "backup", FallbackName: "Backup", LastAddress: []string{"10.1.2.3/32"}},
+		{ID: "offline", Kind: "domain", Match: "api.example.com", Enabled: true, TargetID: "offline-primary", TargetName: "Offline target", OfflinePolicy: OfflineBackup, FallbackID: "backup", FallbackName: "Backup", LastAddress: []string{"10.1.2.3/32"}},
 		{ID: "default", Kind: "domain", Match: "any.example.com", Enabled: true, TargetID: "vpn", TargetName: "VPN", OfflinePolicy: OfflineDefault, LastAddress: []string{"203.0.113.128/32"}},
 		{ID: "ip", Kind: "ip", Match: "203.0.113.9/24", Enabled: true, TargetID: "vpn", TargetName: "VPN", OfflinePolicy: OfflineBlock},
 		{ID: "disabled", Kind: "domain", Match: "off.example.com", Enabled: false, TargetID: "vpn", TargetName: "VPN", OfflinePolicy: OfflineBlock, LastAddress: []string{"192.0.2.1/32"}},
@@ -695,7 +821,7 @@ func TestTargetGuardRulesFromSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(planned[0].Prefixes) != 2 || planned[0].Target.LUID != 10 {
+	if len(planned[0].Prefixes) != 1 || planned[0].Prefixes[0].String() != "192.0.2.5/32" || planned[0].Target.LUID != 10 {
 		t.Fatalf("online=%+v", planned[0])
 	}
 	if planned[1].Fallback != targetGuardBackup || planned[1].Backup.LUID != 20 || len(planned[1].Prefixes) != 1 {
@@ -800,6 +926,102 @@ func TestTargetGuardCarvesNarrowTargetFromBroaderLine(t *testing.T) {
 	}
 	if !restOfWired {
 		t.Fatal("wired guard no longer covers the rest of 10.0.0.0/8")
+	}
+}
+
+func TestTargetGuardSamePrefixDifferentLUIDFailsPlanning(t *testing.T) {
+	rules := []targetGuardRule{
+		{ID: "a", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.80.11.73/32")}, Target: targetGuardAdapter{2, true}},
+		{ID: "b", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.80.11.73/32")}, Target: targetGuardAdapter{3, true}},
+	}
+	if _, err := planTargetGuards(rules); err == nil || !strings.Contains(err.Error(), "10.80.11.73/32") {
+		t.Fatalf("conflicting same-prefix targets were not rejected: %v", err)
+	}
+	// The conflict must also be rejected when one rule comes from DNS resolution.
+	snapshot := network.Snapshot{Adapters: []network.Adapter{
+		{ID: "a", Name: "A", LUID: 2, Up: true},
+		{ID: "b", Name: "B", LUID: 3, Up: true},
+	}}
+	domainRules := []RouteRule{
+		{ID: "a", Kind: "domain", Match: "a.example.com", TargetID: "a", Enabled: true},
+		{ID: "b", Kind: "domain", Match: "b.example.com", TargetID: "b", Enabled: true},
+	}
+	resolved := []ResolvedRouteRule{
+		{Rule: domainRules[0], Prefixes: []string{"10.80.11.73/32"}},
+		{Rule: domainRules[1], Prefixes: []string{"10.80.11.73/32"}},
+	}
+	planned, err := targetGuardRulesFromSnapshot(snapshot, domainRules, resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = planTargetGuards(planned); err == nil {
+		t.Fatal("two domains resolving to the same IP on different adapters were accepted")
+	}
+}
+
+func TestTargetGuardSamePrefixConflictPreservesPreviousFilters(t *testing.T) {
+	previous := []targetGuardFilter{
+		{"a", netip.MustParsePrefix("198.51.100.1/32"), 2},
+		{"b", netip.MustParsePrefix("203.0.113.9/32"), 3},
+	}
+	op := &fakeTargetGuardOperator{filters: append([]targetGuardFilter(nil), previous...)}
+	rules := []targetGuardRule{
+		{ID: "a", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.80.11.73/32")}, Target: targetGuardAdapter{2, true}},
+		{ID: "b", Enabled: true, Prefixes: []netip.Prefix{netip.MustParsePrefix("10.80.11.73/32")}, Target: targetGuardAdapter{3, true}},
+	}
+	undo, err := reconcileTargetGuards(rules, op)
+	if err == nil || undo != nil {
+		t.Fatalf("conflict installed a partial plan: undo=%v err=%v", undo != nil, err)
+	}
+	if op.writes != 0 || !reflect.DeepEqual(op.filters, previous) {
+		t.Fatalf("previous filters changed: writes=%d filters=%+v", op.writes, op.filters)
+	}
+}
+
+func TestTargetGuardSamePrefixConflictFailsApplyBeforeRoutes(t *testing.T) {
+	tx, err := beginApplyTransaction(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := []targetGuardFilter{{"a", netip.MustParsePrefix("198.51.100.1/32"), 2}}
+	op := &fakeTargetGuardOperator{filters: append([]targetGuardFilter(nil), previous...)}
+	snapshot := network.Snapshot{Adapters: []network.Adapter{
+		{ID: "a", Name: "A", LUID: 2, Up: true},
+		{ID: "b", Name: "B", LUID: 3, Up: true},
+	}}
+	rules := []RouteRule{
+		{ID: "a", Kind: "domain", Match: "a.example.com", TargetID: "a", Enabled: true},
+		{ID: "b", Kind: "domain", Match: "b.example.com", TargetID: "b", Enabled: true},
+	}
+	resolved := []ResolvedRouteRule{
+		{Rule: rules[0], Prefixes: []string{"203.0.113.7/32"}},
+		{Rule: rules[1], Prefixes: []string{"203.0.113.7/32"}},
+	}
+	routesApplied := false
+	err = applyConfigurationWithTargetGuard(tx, true, targetGuardActions{
+		Reconcile: func() (func() error, error) {
+			planned, planErr := targetGuardRulesFromSnapshot(snapshot, rules, resolved)
+			if planErr != nil {
+				return nil, planErr
+			}
+			return reconcileTargetGuards(planned, op, snapshot)
+		},
+	}, func() error {
+		routesApplied = true
+		return nil
+	})
+	if err == nil || routesApplied {
+		t.Fatalf("conflicting guard continued to routes: err=%v applied=%t", err, routesApplied)
+	}
+	if !reflect.DeepEqual(op.filters, previous) {
+		t.Fatalf("previous guards not preserved: %+v", op.filters)
+	}
+	if err = tx.Rollback(err); err == nil {
+		t.Fatal("rollback reported success for a rejected apply")
+	}
+	journal, loadErr := loadApplyJournal(tx.root)
+	if loadErr != nil || journal.Result != "rolled-back" || journal.Steps[0].Status != "failed" {
+		t.Fatalf("journal=%+v err=%v", journal, loadErr)
 	}
 }
 

@@ -13,21 +13,43 @@ import (
 )
 
 type CleanupReport struct {
-	IPv6GuardRestored  bool
-	ForwardingRestored bool
-	RoutesRemoved      int
-	StartupRemoved     bool
-	MetricRestored     bool
+	IPv6GuardRestored   bool
+	ForwardingRestored  bool
+	RoutesRemoved       int
+	StartupRemoved      bool
+	MetricRestored      bool
 	TargetGuardsRemoved bool
-	Errors             []string
+	Errors              []string
 }
 
 func CleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot) (CleanupReport, error) {
+	return cleanupNetworkState(dataRoot, executable, snapshot, windowsTargetGuardOperator{})
+}
+
+func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot, guardOp targetGuardOperator) (CleanupReport, error) {
 	report := CleanupReport{}
 	var errs []error
+	// Cleanup removes machine-wide WFP filters and routes, so it may only run
+	// while this process owns the shared network resources. Refuse before any
+	// change instead of deleting filters another instance just installed.
+	release, lockErr := holdSharedNetworkResources("清理")
+	if lockErr != nil {
+		report.Errors = append(report.Errors, lockErr.Error())
+		return report, lockErr
+	}
+	defer release()
 	// Target guards are persistent firewall filters; removing the application
-	// must release them or the protected targets stay unreachable.
-	if err := CleanupTargetGuards(); err != nil {
+	// must release them or the protected targets stay unreachable. Explicit
+	// cleanup releases every filter, including the ones retained for published
+	// managed DNS answers, because their dedicated routes are removed below.
+	if err := func() error {
+		unlock, ok := TryLockManagedDNSPublication()
+		if !ok {
+			return errors.New("受管 DNS 正在准备地址，稍后重试")
+		}
+		defer unlock()
+		return releaseTargetGuards(dataRoot, guardOp)
+	}(); err != nil && !errors.Is(err, os.ErrNotExist) {
 		report.Errors = append(report.Errors, "移除目标断线保护失败："+err.Error())
 		errs = append(errs, err)
 	} else {
@@ -86,6 +108,28 @@ func CleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot)
 	return report, errors.Join(errs...)
 }
 
+// holdSharedNetworkResources makes a scoped operation a shared-resource
+// writer. The GUI and the CLI already own the lock through
+// acquireInstanceGuard; direct callers (tests, recovery helpers) get it here.
+// The lock is never re-acquired inside individual filter writes.
+func holdSharedNetworkResources(action string) (func(), error) {
+	if networkResourceHeldByProcess() {
+		return func() {}, nil
+	}
+	resource, acquired, err := acquireNetworkResourceGuard()
+	if err != nil {
+		return nil, fmt.Errorf("无法获取共用网络资源锁，已拒绝%s：%w", action, err)
+	}
+	if !acquired {
+		return nil, fmt.Errorf("%w，已拒绝%s；请先关闭该实例后重试", errSharedNetworkResourcesBusy, action)
+	}
+	restore := installNetworkResourceState(resource, "")
+	return func() {
+		restore()
+		resource.Close()
+	}, nil
+}
+
 // restoreOriginalMetric puts the wired adapter back to the metric it had
 // before Net Router first changed it. Metric backups are saved before every
 // change, so the oldest one per adapter holds the user's original value.
@@ -131,6 +175,16 @@ func restoreOriginalMetric(dataRoot string, snapshot network.Snapshot) (bool, er
 		restored = true
 	}
 	return restored, errors.Join(errs...)
+}
+
+// releaseTargetGuards drops every persistent filter and then the publication
+// ledger that justified them. Callers must hold the managed DNS publication
+// gate so no answer can republish a guard while the routes disappear.
+func releaseTargetGuards(dataRoot string, op targetGuardOperator) error {
+	if err := cleanupTargetGuards(op); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(dataRoot, managedDNSPublicationFileName))
 }
 
 func recoverOrphanedNetworkState(dataRoot string) {

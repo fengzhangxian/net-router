@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net-router/internal/logging"
 	"net-router/internal/storage"
 	"net/url"
 	"os"
@@ -43,9 +44,34 @@ type AppSettings struct {
 	SubscriptionIntervalMinutes int
 	ConfigurationHistoryLimit   int
 	ProfileOverrides            string
+	AdditionalDirectExclusions  string
+	// ProxyTunnelInterface 固定受管代理隧道使用的网卡（GUID、十进制 LUID 或连接名）。
+	// 留空时按网卡类型与 fake-IP 网段自动识别，识别不到时保持当前模式而不切默认出口。
+	ProxyTunnelInterface string
+	// ProxyExecutablePath 是代理程序可执行文件的绝对路径；留空时按运行进程与
+	// 系统应用路径发现，找不到时给出提示。
+	ProxyExecutablePath string
+	// ProxyExecutableName 是发现代理程序时使用的可执行文件名（只写文件名），
+	// 留空使用内置默认值，用于在系统应用路径中查找。
+	ProxyExecutableName string
+	// ProxyDataDirectory 是代理程序自身的数据目录；订阅里的 proxy-providers
+	// 写相对路径时先在这里查文件。留空时只查本程序数据目录与内置兼容目录。
+	ProxyDataDirectory string
+	// DiagnosticsDNSHost 是网络诊断里解析测试使用的域名，留空用内置默认。
+	DiagnosticsDNSHost string
+	// DiagnosticsDelayURL 是代理延迟测试的目标地址，留空用内置默认。
+	DiagnosticsDelayURL string
+	// DiagnosticsMTUHost 是路径 MTU 诊断的默认目标主机，留空用内置默认。
+	DiagnosticsMTUHost string
+	// DiagnosticsSpeedURL 是下载测速地址，留空用内置默认。
+	DiagnosticsSpeedURL string
 	DNS                         *DNSSettings
-	TunMTU                      int
-	TunStack                    string
+	ManagedDNS                  ManagedDNSSettings
+	// FakeIPRanges 是额外需要拒绝的 fake-IP 网段；内置 198.18.0.0/15 始终生效。
+	// 留空只使用内置范围，避免把特殊环境配置固化进代码。
+	FakeIPRanges []string
+	TunMTU       int
+	TunStack     string
 	// UIOverlayOpacity 是内容区覆盖层的不透明度，1 为完全不透明；
 	// 越低，窗口的毛玻璃材质透出越多。
 	UIOverlayOpacity float64
@@ -146,6 +172,23 @@ func (s AppSettingsStore) Save(settings AppSettings) error {
 }
 
 func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
+	managedDNS, err := normalizeManagedDNSSettings(settings.ManagedDNS)
+	if err != nil {
+		return AppSettings{}, err
+	}
+	settings.ManagedDNS = managedDNS
+	settings.AdditionalDirectExclusions, err = normalizeAdditionalDirectExclusions(settings.AdditionalDirectExclusions)
+	if err != nil {
+		return AppSettings{}, err
+	}
+	settings, err = normalizeProxyTunnelSettings(settings)
+	if err != nil {
+		return AppSettings{}, err
+	}
+	settings, err = normalizeDiagnosticsSettings(settings)
+	if err != nil {
+		return AppSettings{}, err
+	}
 	if err := migrateDNSSettings(&settings); err != nil {
 		return AppSettings{}, err
 	}
@@ -153,6 +196,9 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	settings.WifiDisplayName = strings.TrimSpace(settings.WifiDisplayName)
 	settings.ControllerURL = strings.TrimSpace(settings.ControllerURL)
 	settings.ControllerSecret = strings.TrimSpace(settings.ControllerSecret)
+	// Register the value before anything can log it: error strings and journal
+	// details are redacted by value, not only by Authorization/URL shape.
+	logging.RememberSecret(settings.ControllerSecret)
 	settings.DefaultProxyGroup = strings.TrimSpace(settings.DefaultProxyGroup)
 	settings.ProfileOverrides = strings.TrimSpace(settings.ProfileOverrides)
 	settings.FlClashExePath = strings.TrimSpace(settings.FlClashExePath)
@@ -198,6 +244,13 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 			return AppSettings{}, err
 		}
 		settings.ControllerURL = normalized
+	}
+	if configured, err := normalizeFakeIPRanges(settings.FakeIPRanges); err != nil {
+		return AppSettings{}, errors.New("fake-IP 地址范围无效：" + err.Error())
+	} else if len(configured) > 0 {
+		settings.FakeIPRanges = fakeIPRangeStrings(configured)
+	} else {
+		settings.FakeIPRanges = nil
 	}
 	if settings.SubscriptionIntervalMinutes < 5 {
 		settings.SubscriptionIntervalMinutes = 30

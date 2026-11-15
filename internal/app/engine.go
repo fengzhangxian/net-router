@@ -26,7 +26,7 @@ func (e Engine) ApplyAdapterMetric(adapterID string, desired uint32) error {
 	if !adapter.Up {
 		return errors.New("主有线网卡尚未连接")
 	}
-	if adapter.Kind == "Virtual" {
+	if network.IsTunnel(adapter) || adapter.Loopback || adapter.Kind == "Virtual" {
 		return errors.New("不能把 VPN 或代理虚拟网卡设为默认线路")
 	}
 	if !adapter.Automatic && adapter.Metric == desired {

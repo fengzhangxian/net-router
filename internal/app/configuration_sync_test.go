@@ -69,6 +69,41 @@ func TestTargetGuardPrecedesRuntimeRoutesAndResolvedAddresses(t *testing.T) {
 	}
 }
 
+func TestPublishConfigurationStateFlushesAfterRoutesAndVerifiesLast(t *testing.T) {
+	for _, failVerify := range []bool{false, true} {
+		tx, err := beginApplyTransaction(t.TempDir(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var order []string
+		verifyErr := errors.New("system still fake")
+		steps := configurationPublishSteps{
+			RefreshGuard:  func() error { order = append(order, "guard"); return nil },
+			RebuildRoutes: func() error { order = append(order, "routes"); return nil },
+			FlushDNS:      func() error { order = append(order, "flush"); return nil },
+			VerifySystemDNS: func() error {
+				order = append(order, "verify-system")
+				if failVerify {
+					return verifyErr
+				}
+				return nil
+			},
+		}
+		err = publishConfigurationState(tx, steps)
+		want := []string{"guard", "routes", "flush", "verify-system"}
+		if failVerify {
+			if !errors.Is(err, verifyErr) {
+				t.Fatalf("error=%v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(order, want) {
+			t.Fatalf("order=%v want=%v", order, want)
+		}
+	}
+}
+
 func TestTargetGuardRollbackRestoresRoutesBeforeFilters(t *testing.T) {
 	for _, failRestore := range []bool{false, true} {
 		tx, err := beginApplyTransaction(t.TempDir(), nil)

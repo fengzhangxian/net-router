@@ -23,6 +23,10 @@ type RouteDecision struct {
 type RouteQueryPolicy struct {
 	DomainRules []DomainRule
 	DirectDNS   string
+	// ManagedTunnel reports whether an adapter is the proxy tunnel this program
+	// manages. It replaces name matching, so a renamed or rebuild adapter is
+	// still recognised, and an unrelated adapter with a similar name is not.
+	ManagedTunnel func(network.Adapter) bool
 }
 
 func DecideRoute(snapshot network.Snapshot, target string, rules []RouteRule, proxyEndpoints []string, lookup DomainLookup) ([]RouteDecision, error) {
@@ -70,12 +74,13 @@ func DecideRouteWithPolicy(snapshot network.Snapshot, target string, rules []Rou
 	}
 	decisions := make([]RouteDecision, 0, len(addresses))
 	for _, address := range addresses {
-		decisions = append(decisions, decideAddress(snapshot, target, address, rules, policy.DomainRules, proxyEndpoints))
+		decisions = append(decisions, decideAddress(snapshot, target, address, rules, policy, proxyEndpoints))
 	}
 	return decisions, nil
 }
 
-func decideAddress(snapshot network.Snapshot, target string, address netip.Addr, rules []RouteRule, domainRules []DomainRule, proxyEndpoints []string) RouteDecision {
+func decideAddress(snapshot network.Snapshot, target string, address netip.Addr, rules []RouteRule, policy RouteQueryPolicy, proxyEndpoints []string) RouteDecision {
+	domainRules := policy.DomainRules
 	decision := RouteDecision{Target: target, Addresses: []string{address.String()}}
 	domainMatched := matchingDomainRule(target, address, domainRules)
 	var matched *RouteRule
@@ -116,6 +121,7 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 		}
 		decision.Reason = "匹配代理节点地址，绕过 TUN"
 	}
+	ruleTargetMismatch := false
 	route, adapter, found := bestRouteForAddress(snapshot, address)
 	if found {
 		ruleAdapter := decision.Adapter
@@ -125,12 +131,11 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 		if domainMatched == nil {
 			decision.Adapter = adapter.Name
 			decision.Line = lineName(adapter)
-			if strings.Contains(strings.ToLower(adapter.Name+" "+adapter.Description), "flclash") {
-				for _, physical := range snapshot.Adapters {
-					if physical.Kind == "Wi-Fi" && physical.Up {
-						decision.Line = "FlClash 物理出口 → " + physical.Name
-						break
-					}
+			if policy.ManagedTunnel != nil && policy.ManagedTunnel(adapter) {
+				// Name the physical interface that actually carries the traffic
+				// instead of assuming a vendor-specific Wi-Fi adapter.
+				if physical, ok := defaultEgressAdapter(snapshot); ok {
+					decision.Line = "代理物理出口 → " + physical.Name
 				}
 			}
 		} else if decision.Adapter == "" {
@@ -138,6 +143,7 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 			decision.Line = lineName(adapter)
 		}
 		if matched != nil && ruleAdapter != "" && ruleAdapter != adapter.Name {
+			ruleTargetMismatch = true
 			decision.Reason = fmt.Sprintf("规则目标为 %s，但当前最长前缀路由实际经过 %s", ruleAdapter, adapter.Name)
 		} else if decision.Reason == "" {
 			decision.Reason = fmt.Sprintf("Windows 最长前缀匹配 %s", route.Prefix)
@@ -145,7 +151,7 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 			decision.Reason += fmt.Sprintf("；实际路由 %s 经 %s", route.Prefix, adapter.Name)
 		}
 	}
-	if matched != nil && !strings.Contains(decision.Reason, "实际经过") {
+	if matched != nil && !ruleTargetMismatch {
 		decision.Reason = "访问规则 " + matched.Match
 	}
 	if decision.Adapter == "" {
@@ -275,11 +281,40 @@ func lineName(adapter network.Adapter) string {
 	case "Ethernet":
 		return "主有线"
 	default:
-		if network.IsVPN(adapter.Name + " " + adapter.Description) {
+		if network.IsTunnel(adapter) {
 			return "VPN / 代理虚拟线路"
 		}
 		return adapter.Kind
 	}
+}
+
+// defaultEgressAdapter returns the physical interface that carries the IPv4
+// default route with the lowest metric. The proxy tunnel is skipped so the
+// description names the real uplink rather than the tunnel itself.
+func defaultEgressAdapter(snapshot network.Snapshot) (network.Adapter, bool) {
+	interfaces := map[string]network.Adapter{}
+	for _, adapter := range snapshot.Adapters {
+		if adapter.ID != "" {
+			interfaces[adapter.ID] = adapter
+		}
+	}
+	bestMetric := uint32(0)
+	var best network.Adapter
+	found := false
+	for _, route := range snapshot.Routes {
+		prefix, err := netip.ParsePrefix(route.Prefix)
+		if err != nil || prefix.Bits() != 0 {
+			continue
+		}
+		adapter, ok := interfaces[route.InterfaceID]
+		if !ok || !adapter.Up || network.IsTunnel(adapter) || adapter.Kind == "Loopback" {
+			continue
+		}
+		if !found || route.Metric < bestMetric {
+			best, bestMetric, found = adapter, route.Metric, true
+		}
+	}
+	return best, found
 }
 
 func uniqueIPv4(values []netip.Addr) []netip.Addr {

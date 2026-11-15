@@ -38,7 +38,9 @@ type configurationBundleManifest struct {
 	Version    int                        `json:"version"`
 	CreatedAt  string                     `json:"createdAt"`
 	AppVersion string                     `json:"appVersion"`
-	Files      []configurationBundleEntry `json:"files"`
+	// Notice tells whoever opens the archive that credentials were stripped.
+	Notice string                     `json:"notice,omitempty"`
+	Files  []configurationBundleEntry `json:"files"`
 }
 
 type configurationBundleEntry struct {
@@ -58,6 +60,7 @@ func createConfigurationBundleForFiles(root string, names []string) ([]byte, err
 		Version:    configurationBundleVersion,
 		CreatedAt:  time.Now().Format(time.RFC3339),
 		AppVersion: Version,
+		Notice:     configurationBundleRedactionNotice,
 	}
 	for _, name := range names {
 		raw, err := os.ReadFile(filepath.Join(root, name))
@@ -67,6 +70,9 @@ func createConfigurationBundleForFiles(root string, names []string) ([]byte, err
 		if err != nil {
 			return nil, fmt.Errorf("读取配置 %s 失败：%w", name, err)
 		}
+		// Strip credentials before hashing so the manifest, the archive and a
+		// restored installation all agree on the redacted content.
+		raw = sanitizeConfigurationFile(name, raw)
 		if len(raw) > maxConfigurationFileSize {
 			return nil, fmt.Errorf("配置文件 %s 超过大小限制", name)
 		}

@@ -386,10 +386,7 @@ func (a *App) saveRuleForm(kind RuleKind) {
 			}
 			a.addAccessRule()
 		}
-		// 核心操作失败会保留输入，同时在状态栏展示具体原因。
-		if strings.Contains(a.status, "失败") {
-			a.ruleFormError = a.status
-		}
+		// Core operations set ruleFormError directly; status is display-only.
 		return
 	}
 	id := a.ruleEditingID

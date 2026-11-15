@@ -165,7 +165,7 @@ func (a *App) rollbackSubscription() {
 		a.status = err.Error()
 		return
 	}
-	a.operation("回滚订阅并重新应用", func() error {
+	a.operation(operationSubscription, "回滚订阅并重新应用", func() error {
 		return a.networkRunner.Do("回滚订阅", func() (returnErr error) {
 			root := a.engine.Store.Root
 			before, readErr := os.ReadFile(filepath.Join(root, subscriptionCacheFileName))

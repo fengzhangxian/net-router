@@ -11,6 +11,7 @@ func TestTransformProfileAddsCustomDomainAndIPRules(t *testing.T) {
 	options := profileOptions()
 	options.RouteRules = []RouteRule{
 		{Match: "internal.example.com", Kind: "domain", DNS: "10.0.0.53", Enabled: true},
+		{Match: "hao123.example", Kind: "domain", DNS: "223.5.5.5", Enabled: true},
 		{Match: "10.90.0.0/16", Kind: "ip", Enabled: true},
 	}
 	options.RulePrefixes = []string{"203.0.113.8/32"}
@@ -30,9 +31,18 @@ func TestTransformProfileAddsCustomDomainAndIPRules(t *testing.T) {
 	if !strings.Contains(exclusions, "203.0.113.8/32") || !strings.Contains(exclusions, "10.90.0.0/16") {
 		t.Fatalf("custom endpoints missing from TUN exclusions: %s", exclusions)
 	}
+	if !strings.Contains(exclusions, "223.5.5.5/32") || !strings.Contains(exclusions, "10.0.0.53/32") {
+		t.Fatalf("rule resolvers must stay outside the tunnel: %s", exclusions)
+	}
 	policy := document["dns"].(map[string]any)["nameserver-policy"].(map[string]any)
-	if stringSlice(policy["+.internal.example.com"])[0] != "10.0.0.53#DIRECT" {
+	if got := stringSlice(policy["+.internal.example.com"])[0]; got != "10.0.0.53#DIRECT" {
 		t.Fatalf("custom DNS policy=%v", policy)
+	}
+	if got := stringSlice(policy["+.hao123.example"]); len(got) != 2 || got[0] != "https://dns.alidns.com/dns-query#DIRECT" || got[1] != "223.5.5.5#DIRECT" {
+		t.Fatalf("public DNS policy=%v", policy)
+	}
+	if got := stringSlice(policy["+.lan"])[0]; got != options.CompanyDNS+"#DIRECT" {
+		t.Fatalf("company DNS policy=%v", policy)
 	}
 }
 

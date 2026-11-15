@@ -77,7 +77,7 @@ func TestProviderServerCacheRespectsTTL(t *testing.T) {
 	root := t.TempDir()
 	raw := []byte("proxy-providers:\n  provider-a:\n    type: http\n    url: " + server.URL + "\n")
 	for i := 0; i < 2; i++ {
-		if servers := providerServerCandidates(raw, root); len(servers) != 1 {
+		if servers := providerServerCandidates(raw, root, ""); len(servers) != 1 {
 			t.Fatalf("servers = %v", servers)
 		}
 	}
@@ -88,7 +88,7 @@ func TestProviderServerCacheRespectsTTL(t *testing.T) {
 	if err := os.Chtimes(providerCachePath(root, server.URL), old, old); err != nil {
 		t.Fatal(err)
 	}
-	if servers := providerServerCandidates(raw, root); len(servers) != 1 || calls.Load() != 2 {
+	if servers := providerServerCandidates(raw, root, ""); len(servers) != 1 || calls.Load() != 2 {
 		t.Fatalf("expired cache not refreshed: calls=%d", calls.Load())
 	}
 }
@@ -106,7 +106,7 @@ proxy-providers:
 rules:
   - MATCH,DIRECT
 `)
-	servers := providerServerCandidates(raw, t.TempDir())
+	servers := providerServerCandidates(raw, t.TempDir(), "")
 	if len(servers) != 1 || servers[0] != "203.0.113.10" {
 		t.Fatalf("provider servers = %v", servers)
 	}
@@ -126,7 +126,7 @@ proxy-providers:
 rules:
   - MATCH,DIRECT
 `)
-	servers := providerServerCandidates(raw, root)
+	servers := providerServerCandidates(raw, root, "")
 	if len(servers) != 1 || !strings.EqualFold(servers[0], "node.example.com") {
 		t.Fatalf("provider servers = %v", servers)
 	}
@@ -144,11 +144,11 @@ func TestProviderServerCandidatesFallsBackToCacheWhenFetchFails(t *testing.T) {
 	defer server.Close()
 	root := t.TempDir()
 	raw := []byte("proxy-providers:\n  provider-a:\n    type: http\n    url: " + server.URL + "\nrules:\n  - MATCH,DIRECT\n")
-	if servers := providerServerCandidates(raw, root); len(servers) != 1 || servers[0] != "203.0.113.20" {
+	if servers := providerServerCandidates(raw, root, ""); len(servers) != 1 || servers[0] != "203.0.113.20" {
 		t.Fatalf("initial servers = %v", servers)
 	}
 	healthy = false
-	if servers := providerServerCandidates(raw, root); len(servers) != 1 || servers[0] != "203.0.113.20" {
+	if servers := providerServerCandidates(raw, root, ""); len(servers) != 1 || servers[0] != "203.0.113.20" {
 		t.Fatalf("cache fallback servers = %v", servers)
 	}
 }
@@ -159,7 +159,7 @@ func TestProviderServerCandidatesFallsBackToProviderPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := []byte("proxy-providers:\n  provider-a:\n    type: http\n    url: http://127.0.0.1:1/unreachable\n    path: ./provider-a.yaml\n")
-	if servers := providerServerCandidates(raw, root); len(servers) != 1 || servers[0] != "198.51.100.7" {
+	if servers := providerServerCandidates(raw, root, ""); len(servers) != 1 || servers[0] != "198.51.100.7" {
 		t.Fatalf("path fallback servers = %v", servers)
 	}
 }
@@ -174,7 +174,7 @@ func TestMixedProxiesAndProvidersKeepsBothServerSets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	servers := mergeServerLists(inline, providerServerCandidates(raw, t.TempDir()))
+	servers := mergeServerLists(inline, providerServerCandidates(raw, t.TempDir(), ""))
 	if len(servers) != 2 || servers[0] != "192.0.2.1" || servers[1] != "203.0.113.30" {
 		t.Fatalf("merged servers = %v", servers)
 	}
