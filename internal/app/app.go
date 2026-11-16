@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -194,6 +195,10 @@ type App struct {
 	syncWarnings                []string
 	lastSync                    string
 	networkRunner               *serialRunner
+	managedDNSPrewarmed         atomic.Bool
+	// prewarmPrepare is a test seam for the managed-DNS warm-up; nil means use
+	// prepareManagedDNSRuntime.
+	prewarmPrepare func(string, AppSettings, network.Snapshot, []RouteRule, string) error
 	startupMu                   sync.Mutex
 	routeWatchMu                sync.Mutex
 	topologyWatchMu             sync.Mutex
@@ -362,12 +367,13 @@ func (a *App) refresh() {
 			a.lastRefresh = time.Now().Format("15:04:05")
 			a.applyRuleEditorUI(effectiveRules, s, scheme)
 			a.refreshCompanyDNSDisplay()
-			if s.Elevated && a.appSettings.ManagedDNS.Enabled {
+			if s.Elevated && a.appSettings.ManagedDNS.Enabled && !a.managedDNSPrewarmed.Load() {
 				// The proxy core keeps pointing at our listener across restarts,
 				// so it starts querying before the first apply has prepared any
-				// answer. Publish the known rule roots right away instead of
-				// letting each cold query pay for a full snapshot.
-				go a.prewarmManagedDNS(effectiveRules.RouteRules, s)
+				// answer. Warm the persisted rule roots once, so a cold query
+				// does not pay for a full snapshot. An unsaved editor draft is
+				// never published here: only stored rules may install routes.
+				go a.prewarmManagedDNS()
 			}
 			if s.Elevated {
 				// Persistent guards survive this process, so a start must always
@@ -754,6 +760,8 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.proxyDataDirectory = settings.ProxyDataDirectory
 	a.diagnosticsDNSHost = strings.TrimSpace(settings.DiagnosticsDNSHost)
 	a.diagnosticsDelayURL = strings.TrimSpace(settings.DiagnosticsDelayURL)
+	a.mtuHost = strings.TrimSpace(settings.DiagnosticsMTUHost)
+	a.speedURL = strings.TrimSpace(settings.DiagnosticsSpeedURL)
 	a.configurationHistoryLimit = strconv.Itoa(settings.ConfigurationHistoryLimit)
 	a.uiOpacity = settings.UIOverlayOpacity
 	a.uiTheme = skinByID(settings.UITheme).ID
@@ -1159,13 +1167,59 @@ func (a *App) retryAutoApply() error {
 
 // Reload inside the network queue: an earlier refresh must never reinstall
 // filters from settings or adapter identities captured before a later save.
-func (a *App) prewarmManagedDNS(rules []RouteRule, snapshot network.Snapshot) {
-	if len(rules) == 0 {
+func (a *App) prewarmManagedDNS() {
+	// Claim the single warm-up slot before doing any work: refresh() and the
+	// start-up apply can both reach this point, and a second run would rebuild
+	// the runtime from whatever the store holds by then.
+	if !a.managedDNSPrewarmed.CompareAndSwap(false, true) {
 		return
 	}
-	if err := prepareManagedDNSRuntime(a.engine.Store.Root, a.appSettings, snapshot, rules, a.companyDNS); err != nil {
+	started := time.Now()
+	// Run inside the network queue so a later apply always wins: without it a
+	// warm-up that started earlier could finish last and reinstall stale rules,
+	// or even re-enable a listener the user just turned off.
+	prepared := 0
+	err := a.networkRunner.Do("准备受管 DNS 地址", func() error {
+		settings, err := a.appSettingsStore.Load()
+		if err != nil {
+			return err
+		}
+		if !settings.ManagedDNS.Enabled {
+			return nil
+		}
+		rules, err := a.ruleStore.Load()
+		if err != nil {
+			return err
+		}
+		if len(rules) == 0 {
+			return nil
+		}
+		prepared = len(rules)
+		snapshot, err := a.engine.Net.Snapshot()
+		if err != nil {
+			return err
+		}
+		if !snapshot.Elevated {
+			// Publishing installs persistent WFP filters and routes; without
+			// elevation there is nothing to prepare.
+			return nil
+		}
+		companyDNS := ""
+		if scheme, schemeErr := a.schemeStore.Load(); schemeErr == nil && scheme != nil {
+			companyDNS = strings.TrimSpace(scheme.CompanyDNS)
+		}
+		if a.prewarmPrepare != nil {
+			return a.prewarmPrepare(a.engine.Store.Root, settings, snapshot, rules, companyDNS)
+		}
+		return prepareManagedDNSRuntime(a.engine.Store.Root, settings, snapshot, rules, companyDNS)
+	})
+	if err != nil {
+		// Release the slot so a later refresh retries once the cause clears.
+		a.managedDNSPrewarmed.Store(false)
 		logging.AppendRuntimeLog(a.engine.Store.Root, "受管 DNS 启动预热未完成："+err.Error())
+		return
 	}
+	logging.AppendRuntimeLog(a.engine.Store.Root, fmt.Sprintf("受管 DNS 启动预热完成，用时 %s，规则=%d", time.Since(started).Round(time.Millisecond), prepared))
 }
 
 func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRule, []ResolvedRouteRule) (func() error, error), cleanup func() error) error {
@@ -1883,6 +1937,10 @@ func (a *App) waitAndApplyScheme() {
 				modeNote = modeName(effective.Mode) + "（自动回退）"
 			}
 			if err == nil {
+				// Publish managed DNS answers before the apply takes the queue:
+				// the kernel already points at our listener on restart, so the
+				// first cold query must not wait out a full apply (or fail).
+				a.prewarmManagedDNS()
 				// Metrics and sync run as one serial command so a network-event
 				// inspection cannot interleave its own metric changes.
 				var result ConfigurationSyncResult

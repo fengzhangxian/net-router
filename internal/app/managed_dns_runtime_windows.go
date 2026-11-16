@@ -383,6 +383,10 @@ func prepareManagedDNSRuntime(root string, settings AppSettings, snapshot networ
 		return err
 	}
 	settings.ManagedDNS = normalized
+	// DoH upstreams must never be dialed at a fake-IP answer: under TUN
+	// capture that connection goes back into the tunnel instead of the
+	// resolver, which surfaces as TLS/certificate or reset errors.
+	setManagedDNSFakeIPRanges(settings.FakeIPRanges)
 	if !normalized.Enabled {
 		_, err = ensureManagedDNSRuntime(root, settings, rules, companyDNS)
 		return err

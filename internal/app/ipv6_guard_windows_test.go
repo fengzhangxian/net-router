@@ -623,3 +623,71 @@ func TestIPv6RollbackRestoresFlagsRecordedByFailedSync(t *testing.T) {
 		t.Fatal("回滚后默认路由未恢复")
 	}
 }
+
+// TestIPv6GuardStatusDistinguishesMissingLedger ensures the status view never
+// claims "no IPv6 default route" just because the guard ledger is absent or
+// unreadable.
+func TestIPv6GuardStatusDistinguishesMissingLedger(t *testing.T) {
+	root := t.TempDir()
+	a := &App{engine: Engine{Store: Store{Root: root}}, blockIPv6Egress: true}
+	path := filepath.Join(root, ipv6EgressGuardFileName)
+	defaultRoute := network.Route{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::1"}
+
+	// 台账缺失，快照仍有 IPv6 默认路由：警示未受保护。
+	a.snapshot = network.Snapshot{IPv6Routes: []network.Route{defaultRoute}}
+	a.refreshIPv6GuardStatus()
+	if a.ipv6GuardStatus != "已启用 · 仍有 IPv6 默认路由未受保护" {
+		t.Fatalf("missing ledger with default route: %q", a.ipv6GuardStatus)
+	}
+	if got := a.ipv6GuardDetail(); got != "保护未应用：仍有 IPv6 默认路由未受保护，请重新应用配置" {
+		t.Fatalf("missing ledger detail: %q", got)
+	}
+
+	// 台账缺失，快照没有默认路由：只显示状态未知，不断言没有默认路由。
+	a.snapshot = network.Snapshot{IPv6Routes: []network.Route{{InterfaceID: "wifi", Prefix: "2001:db8::/64", NextHop: "::"}}}
+	a.refreshIPv6GuardStatus()
+	if a.ipv6GuardStatus != "已启用 · 保护未应用，状态未知" {
+		t.Fatalf("missing ledger without default route: %q", a.ipv6GuardStatus)
+	}
+	if got := a.ipv6GuardDetail(); got != "保护未应用：未找到有效的保护记录，当前状态未知" {
+		t.Fatalf("missing ledger unknown detail: %q", got)
+	}
+
+	// 台账读取失败与缺失同等处理，不能声称没有默认路由。
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.snapshot = network.Snapshot{IPv6Routes: []network.Route{defaultRoute}}
+	a.refreshIPv6GuardStatus()
+	if a.ipv6GuardStatus != "已启用 · 仍有 IPv6 默认路由未受保护" {
+		t.Fatalf("unreadable ledger with default route: %q", a.ipv6GuardStatus)
+	}
+
+	// 台账有效：按台账显示已移除路由。
+	state := ipv6EgressGuardState{
+		Version:    ipv6EgressGuardStateVersion,
+		AdapterIDs: []string{"wifi"},
+		Routes:     []ipv6GuardRoute{{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::1"}},
+	}
+	if err := saveIPv6EgressGuardState(path, state); err != nil {
+		t.Fatal(err)
+	}
+	a.snapshot = network.Snapshot{IPv6Routes: []network.Route{{InterfaceID: "wifi", Prefix: "::/0", NextHop: "fe80::9"}}}
+	a.refreshIPv6GuardStatus()
+	if a.ipv6GuardStatus != "已启用 · 已移除 IPv6 默认路由" {
+		t.Fatalf("valid ledger with routes: %q", a.ipv6GuardStatus)
+	}
+	if got := a.ipv6GuardDetail(); got != "已移除默认路由并关闭 IPv6 路由发现" {
+		t.Fatalf("valid ledger detail: %q", got)
+	}
+
+	// 台账有效且没有备份路由：显示已关闭路由发现。
+	state.Routes = nil
+	if err := saveIPv6EgressGuardState(path, state); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshIPv6GuardStatus()
+	if a.ipv6GuardStatus != "已启用 · 已关闭 IPv6 路由发现" {
+		t.Fatalf("valid ledger without routes: %q", a.ipv6GuardStatus)
+	}
+}

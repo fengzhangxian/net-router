@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -176,3 +177,33 @@ func TestManagedDNSCancelledExchange(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedDNSFakeAddressRanges(t *testing.T) {
+	resetManagedDNSFakeIPRanges()
+	if !managedDNSIsFakeAddress(netip.MustParseAddr("198.18.7.9")) {
+		t.Fatal("built-in fake range must always apply")
+	}
+	if managedDNSIsFakeAddress(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("public address reported as fake")
+	}
+	setManagedDNSFakeIPRanges([]string{"10.99.0.0/16", "not-a-prefix", "fd00::/8"})
+	if !managedDNSIsFakeAddress(netip.MustParseAddr("10.99.5.5")) {
+		t.Fatal("configured fake range not honoured")
+	}
+	if !managedDNSIsFakeAddress(netip.MustParseAddr("198.18.0.4")) {
+		t.Fatal("built-in range dropped when custom ranges are set")
+	}
+	resetManagedDNSFakeIPRanges()
+}
+
+func TestManagedDoHPublicIPMapsKnownResolvers(t *testing.T) {
+	ip, ok := managedDoHPublicIP("dns.alidns.com")
+	if !ok || (ip.String() != "223.5.5.5" && ip.String() != "223.6.6.6") {
+		t.Fatalf("dns.alidns.com -> %v %v", ip, ok)
+	}
+	if _, ok = managedDoHPublicIP("unknown.example.test"); ok {
+		t.Fatal("unknown host mapped to a public resolver")
+	}
+}
+
+func resetManagedDNSFakeIPRanges() { managedDNSFakeIPRanges.Store(nil) }

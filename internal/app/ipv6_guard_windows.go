@@ -608,23 +608,45 @@ type ipv6GuardAction uint8
 
 const (
 	ipv6GuardDisabled ipv6GuardAction = iota
-	ipv6GuardNoRoutes
 	ipv6GuardRoutesRemoved
 	ipv6GuardDiscoveryDisabled
+	// ipv6GuardUnapplied：台账缺失或读取失败，保护可能未生效。不能据此断言
+	// 系统没有 IPv6 默认路由。
+	ipv6GuardUnapplied
+	// ipv6GuardUnprotected：台账缺失或读取失败，且当前快照仍能看到 IPv6
+	// 默认路由。
+	ipv6GuardUnprotected
 )
 
 func (a *App) currentIPv6GuardAction() ipv6GuardAction {
 	if !a.blockIPv6Egress {
 		return ipv6GuardDisabled
 	}
-	state, exists, _ := peekIPv6EgressGuardState(filepath.Join(a.engine.Store.Root, ipv6EgressGuardFileName))
-	if exists && state.active() {
+	state, exists, err := peekIPv6EgressGuardState(filepath.Join(a.engine.Store.Root, ipv6EgressGuardFileName))
+	if err == nil && exists && state.active() {
 		if len(state.Routes) > 0 {
 			return ipv6GuardRoutesRemoved
 		}
 		return ipv6GuardDiscoveryDisabled
 	}
-	return ipv6GuardNoRoutes
+	// 台账不可用：按当前网络快照区分“确实未应用”和“仍有未受保护的默认路由”。
+	if hasAnyIPv6DefaultRoute(a.snapshot.IPv6Routes) {
+		return ipv6GuardUnprotected
+	}
+	return ipv6GuardUnapplied
+}
+
+// hasAnyIPv6DefaultRoute reports whether the snapshot still contains an IPv6
+// default route on any adapter.
+func hasAnyIPv6DefaultRoute(routes []network.Route) bool {
+	for _, route := range routes {
+		prefix, err := netip.ParsePrefix(route.Prefix)
+		if err != nil || !prefix.Addr().Is6() || prefix.Bits() != 0 {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (a *App) ipv6GuardDetail() string {
@@ -635,8 +657,10 @@ func (a *App) ipv6GuardDetail() string {
 		return "已移除默认路由并关闭 IPv6 路由发现"
 	case ipv6GuardDiscoveryDisabled:
 		return "已关闭 IPv6 路由发现，系统不会再安装默认路由"
+	case ipv6GuardUnprotected:
+		return "保护未应用：仍有 IPv6 默认路由未受保护，请重新应用配置"
 	default:
-		return "当前无 IPv6 默认路由"
+		return "保护未应用：未找到有效的保护记录，当前状态未知"
 	}
 }
 
@@ -648,7 +672,9 @@ func (a *App) refreshIPv6GuardStatus() {
 		a.ipv6GuardStatus = "已启用 · 已移除 IPv6 默认路由"
 	case ipv6GuardDiscoveryDisabled:
 		a.ipv6GuardStatus = "已启用 · 已关闭 IPv6 路由发现"
+	case ipv6GuardUnprotected:
+		a.ipv6GuardStatus = "已启用 · 仍有 IPv6 默认路由未受保护"
 	default:
-		a.ipv6GuardStatus = "已启用 · 当前无 IPv6 默认路由"
+		a.ipv6GuardStatus = "已启用 · 保护未应用，状态未知"
 	}
 }

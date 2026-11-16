@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -158,12 +160,102 @@ func exchangeManagedDNSHTTPS(ctx context.Context, wire []byte, server string) ([
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Fragment != "" {
 		return nil, errors.New("invalid DNS-over-HTTPS URL")
 	}
-	transport := &http.Transport{Proxy: nil}
+	transport := &http.Transport{Proxy: nil, DialContext: managedDoHDialContext}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return errors.New("DNS-over-HTTPS redirects are not allowed")
 	}}
 	return exchangeManagedDNSHTTPClient(ctx, wire, server, client)
+}
+
+// managedDNSFakeIPRanges holds the ranges a DNS answer must never be dialed
+// from. Under TUN capture the system resolver answers from the kernel's
+// fake-IP pool, and connecting to such an address goes back through the tunnel
+// (where TLS can be answered by an unrelated origin) instead of the resolver.
+var managedDNSFakeIPRanges atomic.Pointer[[]netip.Prefix]
+
+// setManagedDNSFakeIPRanges records the fake-IP ranges of the active settings.
+// Invalid entries are skipped: the built-in 198.18.0.0/15 stays in force
+// regardless, so a bad setting cannot make the guard permissive.
+func setManagedDNSFakeIPRanges(ranges []string) {
+	prefixes := []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}
+	for _, raw := range ranges {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is4() {
+			prefixes = append(prefixes, p.Masked())
+		}
+	}
+	sort.Slice(prefixes, func(i, j int) bool { return prefixes[i].String() < prefixes[j].String() })
+	managedDNSFakeIPRanges.Store(&prefixes)
+}
+
+func managedDNSIsFakeAddress(addr netip.Addr) bool {
+	ranges := managedDNSFakeIPRanges.Load()
+	if ranges == nil {
+		return addr.Is4() && netip.MustParsePrefix("198.18.0.0/15").Contains(addr)
+	}
+	for _, p := range *ranges {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// managedDoHPublicIP maps a well-known DoH host back to its public resolver
+// address, used only when the system resolver returns nothing but fake-IPs.
+func managedDoHPublicIP(host string) (netip.Addr, bool) {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for address, doh := range publicDoH {
+		endpoint, err := url.Parse(doh)
+		if err != nil || endpoint.Hostname() != host {
+			continue
+		}
+		if ip, parseErr := netip.ParseAddr(address); parseErr == nil {
+			return ip, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// managedDoHDialContext resolves a DoH host without trusting fake-IP answers:
+// real addresses are tried in order, and when every answer is fake the known
+// public resolver address is used instead. SNI still comes from the URL host.
+func managedDoHDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{}
+	if _, parseErr := netip.ParseAddr(host); parseErr == nil {
+		return dialer.DialContext(ctx, network, address)
+	}
+	answers, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	real := make([]netip.Addr, 0, len(answers))
+	for _, answer := range answers {
+		if !managedDNSIsFakeAddress(answer) {
+			real = append(real, answer)
+		}
+	}
+	if len(real) == 0 {
+		if ip, ok := managedDoHPublicIP(host); ok && !managedDNSIsFakeAddress(ip) {
+			real = append(real, ip)
+		}
+	}
+	if len(real) == 0 {
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		return nil, fmt.Errorf("DNS-over-HTTPS host %s resolves only to fake addresses", host)
+	}
+	var lastErr error
+	for _, ip := range real {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
 }
 
 func exchangeManagedDNSHTTPClient(ctx context.Context, wire []byte, server string, client *http.Client) ([]byte, error) {

@@ -48,7 +48,16 @@ func managedTestConfig() ManagedDNSConfig {
 
 func managedTestStart(t *testing.T, config ManagedDNSConfig) *ManagedDNSServer {
 	t.Helper()
-	server, err := StartManagedDNSServer(config)
+	// ":0" makes the TCP bind pick an ephemeral port that the UDP bind then
+	// asks for again; that port can already serve UDP elsewhere (SSDP owns
+	// 1900 in this range), so retry the pair a few times before failing.
+	var server *ManagedDNSServer
+	var err error
+	for attempt := 0; attempt < 10; attempt++ {
+		if server, err = StartManagedDNSServer(config); err == nil {
+			break
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

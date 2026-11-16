@@ -147,8 +147,24 @@ func MakePriorityPlan(s Snapshot, wiredID, wifiID string) (PriorityPlan, error) 
 	}, nil
 }
 
+// Windows interface types reported in IP_ADAPTER_ADDRESSES.IfType. Tunnels
+// appear as IF_TYPE_PROP_VIRTUAL (53) on some stacks and as the standard
+// IF_TYPE_TUNNEL (131) on current Windows, so both must be recognized.
+const (
+	ifTypeUnknown     = 0
+	ifTypeTunnel      = 131
+	ifTypePropVirtual = 53
+	ifTypeLoopback    = 24
+	ifTypeEthernet    = 6
+	ifTypeWiFi        = 71
+)
+
 // IsTunnel uses interface metadata only; display names never define roles.
-func IsTunnel(a Adapter) bool { return a.Tunnel || a.IfType == 53 }
+func IsTunnel(a Adapter) bool { return a.Tunnel || isTunnelIfType(a.IfType) }
+
+func isTunnelIfType(ifType uint32) bool {
+	return ifType == ifTypePropVirtual || ifType == ifTypeTunnel
+}
 
 // classifyAdapter maps the reported interface type to the product's kind.
 // Interface type alone decides tunnels and loopback; the hardware flag keeps
@@ -156,15 +172,15 @@ func IsTunnel(a Adapter) bool { return a.Tunnel || a.IfType == 53 }
 // Direct stubs) out of the physical kinds.
 func classifyAdapter(ifType uint32, hardware bool) (kind string, tunnel, loopback bool) {
 	switch ifType {
-	case 53:
+	case ifTypePropVirtual, ifTypeTunnel:
 		return "Virtual", true, false
-	case 24:
+	case ifTypeLoopback:
 		return "Virtual", false, true
-	case 6:
+	case ifTypeEthernet:
 		if hardware {
 			return "Ethernet", false, false
 		}
-	case 71:
+	case ifTypeWiFi:
 		if hardware {
 			return "Wi-Fi", false, false
 		}
