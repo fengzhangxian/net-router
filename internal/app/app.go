@@ -1036,6 +1036,14 @@ func autoApplyRetryDelay(attempt int) time.Duration {
 	return autoApplyRetryDelays[attempt-1]
 }
 
+// transientStartupError marks startup apply failures that the next pass of the
+// startup loop resolves by itself: a line that is still coming up, or a
+// snapshot that moved after the plan was built. Retrying inside the startup
+// window avoids handing a self-clearing race to the backed-off retry queue.
+func transientStartupError(err error) bool {
+	return errors.Is(err, network.ErrPriorityLineUnavailable) || errors.Is(err, ErrPreviewStale)
+}
+
 type autoApplyRetryState struct {
 	mu       sync.Mutex
 	timer    *time.Timer
@@ -1832,11 +1840,14 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 		if err != nil {
 			return err
 		}
+		// Build the plan before the rollback wrapper: a plan that cannot be
+		// built leaves the network untouched, so the retry loop must not write
+		// the original metric back on every attempt.
+		plan, err := network.MakePriorityPlan(snapshot, scheme.WiredID, scheme.WifiID)
+		if err != nil {
+			return err
+		}
 		return applyWithMetricRollback(original, a.engine.Net.SetMetric, func() error {
-			plan, planErr := network.MakePriorityPlan(snapshot, scheme.WiredID, scheme.WifiID)
-			if planErr != nil {
-				return planErr
-			}
 			if metricErr := a.engine.ApplyPriority(plan); metricErr != nil {
 				return metricErr
 			}
@@ -1983,6 +1994,11 @@ func (a *App) waitAndApplyScheme() {
 					return
 				}
 				logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用同步失败："+err.Error())
+				if transientStartupError(err) {
+					a.setAutoStatus("启动自动应用等待网络就绪："+err.Error(), false)
+					time.Sleep(2 * time.Second)
+					continue
+				}
 			}
 		}
 		if !errors.Is(err, ErrElevationRequired) && s.Elevated {
@@ -2903,6 +2919,7 @@ func (a *App) profileOptionsForScheme(scheme DesktopScheme, snapshot network.Sna
 		Programs:         policy.Programs,
 		DomainRules:      policy.DomainRules,
 		ProfileOverrides: overrides,
+		HostOverrides:    pinnedHostOverrides(settings),
 		ProviderDataDirectory: strings.TrimSpace(settings.ProxyDataDirectory),
 	}, nil
 }

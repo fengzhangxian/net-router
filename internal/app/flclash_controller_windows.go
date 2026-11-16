@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/dns/dnsmessage"
 	"gopkg.in/yaml.v3"
 	"net-router/internal/logging"
 	"net-router/internal/storage"
@@ -56,6 +57,7 @@ type flClashFlutterConfig struct {
 }
 
 type flClashExpectedRuntime struct {
+	managedDNSRoot  string
 	FindProcessMode string   `yaml:"find-process-mode"`
 	DomainRules     []string `yaml:"x-net-router-domain-rules"`
 	Proxies         []struct {
@@ -64,11 +66,15 @@ type flClashExpectedRuntime struct {
 	ProxyGroups []struct {
 		Name string `yaml:"name"`
 	} `yaml:"proxy-groups"`
-	Rules []string `yaml:"rules"`
+	Rules []string  `yaml:"rules"`
+	Hosts yaml.Node `yaml:"hosts"`
 	DNS   struct {
-		EnhancedMode string   `yaml:"enhanced-mode"`
-		FakeIPRange  string   `yaml:"fake-ip-range"`
-		FakeIPFilter []string `yaml:"fake-ip-filter"`
+		EnhancedMode     string    `yaml:"enhanced-mode"`
+		FakeIPRange      string    `yaml:"fake-ip-range"`
+		FakeIPFilter     []string  `yaml:"fake-ip-filter"`
+		FakeIPFilterMode string    `yaml:"fake-ip-filter-mode"`
+		UseSystemHosts   *bool     `yaml:"use-system-hosts"`
+		NameserverPolicy yaml.Node `yaml:"nameserver-policy"`
 	} `yaml:"dns"`
 	Tun struct {
 		Enable              *bool    `yaml:"enable"`
@@ -375,6 +381,7 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 	if statePath != "" {
 		if settings, settingsErr := (AppSettingsStore{Root: filepath.Dir(statePath)}).Load(); settingsErr == nil {
 			fakeRanges = settings.FakeIPRanges
+			expected.managedDNSRoot = filepath.Dir(statePath)
 		}
 	}
 	matched, matchErr := controllerRuntimeMatches(client, controller, expected)
@@ -831,6 +838,7 @@ func checkFlClashDomainDNS(client *http.Client, controller flClashController, ex
 		warnings         []string
 		err              error
 		controllerFailed bool
+		degraded         bool
 	}
 	domains := uniqueStrings(expected.DomainRules)
 	results := make([]probeResult, len(domains))
@@ -848,6 +856,7 @@ func checkFlClashDomainDNS(client *http.Client, controller flClashController, ex
 				// successful system probe cannot mask a broken core.
 				results[index].warnings = append(results[index].warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", domain, verification.controllerServerErr))
 				results[index].controllerFailed = true
+				results[index].degraded = managedDNSDomainFailure(client, controller, expected, domain, verification.controllerServerErr)
 			}
 		}()
 	}
@@ -855,8 +864,13 @@ func checkFlClashDomainDNS(client *http.Client, controller flClashController, ex
 	check := flClashDNSCheck{}
 	warnings := []string{}
 	serverFailures := 0
+	degraded := 0
 	for _, result := range results {
 		warnings = append(warnings, result.warnings...)
+		if result.degraded && result.err == nil {
+			degraded++
+			continue
+		}
 		if result.controllerFailed {
 			serverFailures++
 			check.suspicious = true
@@ -874,12 +888,166 @@ func checkFlClashDomainDNS(client *http.Client, controller flClashController, ex
 		}
 	}
 	check.warnings = uniqueStrings(warnings)
-	if len(domains) > 0 && serverFailures == len(domains) {
+	if len(domains) > 0 && serverFailures > 0 && serverFailures == len(domains)-degraded {
 		// A single upstream timeout only breaks one name; a core whose DNS server
 		// is down fails every probe. Only the latter must block the apply.
 		check.err = fmt.Errorf("%w：所有规则域名的 DNS 查询重试后仍失败", errFlClashDNSVerification)
 	}
 	return check
+}
+
+// Controller DNS errors are textual in mihomo. These known availability
+// errors only select candidates; live listener and upstream evidence below
+// remain mandatory, so a generic HTTP 500 is never exempted by itself.
+func flClashTemporaryDNSError(detail string) bool {
+	return strings.Contains(detail, "server failure: SERVFAIL") ||
+		strings.Contains(detail, "context deadline exceeded") ||
+		(strings.Contains(detail, "read udp ") && strings.Contains(detail, "i/o timeout"))
+}
+
+// managedDNSDomainFailure requires independent evidence of a domain SERVFAIL:
+// a live publication-barrier runtime, its exact generated policy and filter,
+// a healthy authenticated controller, and a matching wire SERVFAIL from that
+// listener. Generic HTTP failures and an enabled setting alone prove nothing.
+// managedDNSVerifyBudget bounds the two confirmation probes of one domain so a
+// single slow name cannot stall the whole verification pass.
+var managedDNSVerifyBudget = 10 * time.Second
+
+func managedDNSDomainFailure(client *http.Client, controller flClashController, expected flClashExpectedRuntime, domain string, queryErr error) bool {
+	var status *flClashControllerStatusError
+	if !errors.As(queryErr, &status) || status.StatusCode != http.StatusInternalServerError || !flClashTemporaryDNSError(status.Detail) || expected.managedDNSRoot == "" {
+		return false
+	}
+	managedDNSRuntimes.Lock()
+	runtime := managedDNSRuntimes.items[expected.managedDNSRoot]
+	if runtime == nil {
+		managedDNSRuntimes.Unlock()
+		return false
+	}
+	runtime.mu.RLock()
+	retired := runtime.retired
+	runtime.mu.RUnlock()
+	rules, _, settings := runtime.policy()
+	listenerMatches := runtime.server != nil && runtime.server.Addr() == settings.ManagedDNS.ListenAddress
+	managedDNSRuntimes.Unlock()
+	if retired || !listenerMatches || !settings.ManagedDNS.Enabled {
+		return false
+	}
+	if _, err := managedDNSRule(rules, domain); err != nil {
+		return false
+	}
+	pattern := "+." + domain
+	policy := expected.DNS.NameserverPolicy
+	if policy.Kind != yaml.MappingNode {
+		return false
+	}
+	covered := false
+	for i := 0; i+1 < len(policy.Content); i += 2 {
+		key := policy.Content[i].Value
+		if key == pattern {
+			var servers []string
+			if err := policy.Content[i+1].Decode(&servers); err != nil || len(servers) != 1 || servers[0] != settings.ManagedDNS.ListenAddress+"#DIRECT" {
+				return false
+			}
+			covered = true
+			continue
+		}
+		if strings.HasPrefix(key, "geosite:") || strings.HasPrefix(key, "rule-set:") {
+			if !covered {
+				return false
+			}
+			continue
+		}
+		base, suffix, wildcard, err := managedDNSPattern(key)
+		if err != nil || base == domain || (wildcard && managedDNSWithin(domain, base)) || (!suffix && managedDNSWithin(domain, base)) {
+			return false
+		}
+	}
+	if !covered {
+		return false
+	}
+	// Hosts bypass nameserver-policy entirely.
+	hosts := expected.Hosts
+	if hosts.Kind != 0 && hosts.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(hosts.Content); i += 2 {
+		base, suffix, _, err := managedDNSPattern(hosts.Content[i].Value)
+		if err != nil || base == domain || (suffix && managedDNSWithin(domain, base)) {
+			return false
+		}
+	}
+	if expected.DNS.FakeIPFilterMode != "blacklist" || expected.DNS.UseSystemHosts == nil || *expected.DNS.UseSystemHosts {
+		return false
+	}
+	filtered := false
+	for _, value := range expected.DNS.FakeIPFilter {
+		if value == pattern {
+			filtered = true
+		}
+	}
+	if !filtered {
+		return false
+	}
+	var version struct {
+		Version string `json:"version"`
+	}
+	if err := getFlClashControllerJSON(client, controller, "/version", &version); err != nil || version.Version == "" {
+		return false
+	}
+	name, err := dnsmessage.NewName(strings.TrimSuffix(domain, ".") + ".")
+	if err != nil {
+		return false
+	}
+	query := dnsmessage.Message{Header: dnsmessage.Header{ID: 1, RecursionDesired: true}, Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
+	wire, err := query.Pack()
+	if err != nil {
+		return false
+	}
+	// Let the listener finish its configured upstream wait and encode SERVFAIL.
+	// Both additional probes share a hard budget; a longer configured timeout
+	// retains strict behavior when this verification budget is exhausted.
+	budget, cancel := context.WithTimeout(context.Background(), managedDNSVerifyBudget)
+	defer cancel()
+	timeout := time.Duration(settings.ManagedDNS.QueryTimeoutMilliseconds) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	listenerContext, listenerCancel := context.WithTimeout(budget, timeout+500*time.Millisecond)
+	defer listenerCancel()
+	response, err := exchangeManagedDNS(listenerContext, wire, settings.ManagedDNS.ListenAddress)
+	if err != nil {
+		return false
+	}
+	var answer dnsmessage.Message
+	if err = answer.Unpack(response); err != nil {
+		return false
+	}
+	if !answer.Response || answer.ID != query.ID || answer.RCode != dnsmessage.RCodeServerFailure || len(answer.Questions) != 1 || answer.Questions[0] != query.Questions[0] || len(answer.Answers) != 0 {
+		return false
+	}
+	// A barrier SERVFAIL can also mean unsafe upstream addresses or failed
+	// route publication. Independently confirm an upstream availability failure;
+	// never downgrade a safety rejection just because it uses the same RCODE.
+	upstreamContext, upstreamCancel := context.WithTimeout(budget, timeout)
+	defer upstreamCancel()
+	upstream, upstreamErr := runtime.exchange(upstreamContext, wire)
+	if upstreamErr != nil {
+		// A deadline from this verification's own budget means the probe never
+		// completed: that is missing evidence, not an upstream availability
+		// failure. Only the probe's own timeout, with the budget still alive,
+		// supports a downgrade.
+		if budget.Err() != nil {
+			return false
+		}
+		var networkErr net.Error
+		return errors.As(upstreamErr, &networkErr) && networkErr.Timeout()
+	}
+	var upstreamAnswer dnsmessage.Message
+	if err := upstreamAnswer.Unpack(upstream); err != nil {
+		return false
+	}
+	return upstreamAnswer.Response && upstreamAnswer.ID == query.ID && upstreamAnswer.RCode == dnsmessage.RCodeServerFailure && len(upstreamAnswer.Questions) == 1 && upstreamAnswer.Questions[0] == query.Questions[0] && len(upstreamAnswer.Answers) == 0
 }
 
 // flClashFakeIPRangeValues merges settings ranges with the generated config's
@@ -965,6 +1133,8 @@ func verifyFlClashDomain(client *http.Client, controller flClashController, doma
 	}
 	if isFlClashControllerServerError(controllerErr) {
 		result.controllerServerErr = controllerErr
+	} else if controllerErr != nil {
+		result.err = fmt.Errorf("%w：%s：%v", errFlClashDNSVerification, domain, controllerErr)
 	} else if !reached {
 		detail := ""
 		if controllerErr != nil {

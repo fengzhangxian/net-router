@@ -168,3 +168,183 @@ func TestDNSManualValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDNSServersAcceptsSupportedEndpoints(t *testing.T) {
+	cases := []struct {
+		input string
+		want  []string
+	}{
+		{"1.1.1.1", []string{"1.1.1.1"}},
+		{"1.1.1.1, 8.8.8.8;9.9.9.9", []string{"1.1.1.1", "8.8.8.8", "9.9.9.9"}},
+		{"1.1.1.1\n1.1.1.1\r\n", []string{"1.1.1.1"}},
+		{"https://dns.google/dns-query", []string{"https://dns.google/dns-query"}},
+		{"https://dns.google/dns-query?ct=application/dns-message", []string{"https://dns.google/dns-query?ct=application/dns-message"}},
+		{"HTTPS://DNS.Google/dns-query", []string{"https://dns.google/dns-query"}},
+		{"tls://1.1.1.1", []string{"tls://1.1.1.1"}},
+		{"tls://dns.example.com:853", []string{"tls://dns.example.com:853"}},
+		{"tls://resolver tcp://dns_local:53", []string{"tls://resolver", "tcp://dns_local:53"}},
+		{"https://dns.example./dns-query?a=b,c;d=e\ttls://resolver", []string{"https://dns.example./dns-query?a=b,c;d=e", "tls://resolver"}},
+		{"tls://[2001:db8::1]:853", []string{"tls://[2001:db8::1]:853"}},
+		{"tcp://dns.example.com:5353", []string{"tcp://dns.example.com:5353"}},
+		{"1.1.1.1\nhttps://doh.example/dns-query?name=a,b", []string{"1.1.1.1", "https://doh.example/dns-query?name=a,b"}},
+	}
+	for _, c := range cases {
+		got, err := parseDNSServers(c.input)
+		if err != nil {
+			t.Fatalf("parse %q: %v", c.input, err)
+		}
+		if strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Fatalf("parse %q = %v, want %v", c.input, got, c.want)
+		}
+	}
+}
+
+func TestParseDNSServersRejectsInvalidEndpoints(t *testing.T) {
+	invalid := []string{
+		"https://user@dns.example/dns-query",
+		"https://dns.example/dns-query#DIRECT",
+		"tls://dns.example#WLAN",
+		"udp://8.8.8.8",
+		"https://",
+		"https://:443/dns-query",
+		"https://dns.example:abc/dns-query",
+		"https://dns.example:",
+		"https://dns.example:/dns-query",
+		"tls://dns.example:853:853",
+		"tcp://2001:db8::1",
+		"tls://[dns.example]:853",
+		"https://dns..example/dns-query",
+		"https://.example/dns-query",
+		"https://-dns.example/dns-query",
+		"https://dns!example/dns-query",
+		"tls://[::ffff:127.0.0.1]:853",
+		"127.0.0.1",
+		"0.0.0.0",
+		"224.0.0.1",
+		"tls://dns.example:0",
+		"tls://dns.example:65536",
+		"tls://dns.example:853/path",
+		"tls://dns.example:853?x=1",
+		"tcp://dns.example?x=1",
+		"https://127.0.0.1/dns-query",
+		"tcp://0.0.0.0:53",
+		"tls://224.0.0.1",
+	}
+	for _, value := range invalid {
+		if got, err := parseDNSServers(value); err == nil {
+			t.Fatalf("invalid endpoint accepted: %q -> %v", value, got)
+		}
+	}
+}
+
+func TestDNSOverridesBindEndpointServersToLine(t *testing.T) {
+	snap := fixture()
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
+	d := defaultDNSSettings()
+	d.Enabled = true
+	d.DirectAuto = false
+	d.NodeAuto = false
+	d.DirectServers = "https://doh.example/dns-query?ct=application/dns-message\ntls://dot.example:853"
+	d.NodeServers = "tcp://1.1.1.1:53"
+	raw, err := settingsProfileOverrides(AppSettings{DNS: &d}, scheme, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err = yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatal(err)
+	}
+	dns := doc["dns"].(map[string]any)
+	direct := stringSlice(dns["direct-nameserver"])
+	wantDirect := []string{
+		"https://doh.example/dns-query?ct=application/dns-message#DIRECT",
+		"tls://dot.example:853#DIRECT",
+	}
+	if strings.Join(direct, "|") != strings.Join(wantDirect, "|") {
+		t.Fatalf("direct-nameserver = %v", direct)
+	}
+	node := stringSlice(dns["proxy-server-nameserver"])
+	if len(node) != 1 || node[0] != "tcp://1.1.1.1:53#WLAN" {
+		t.Fatalf("proxy-server-nameserver = %v", node)
+	}
+}
+
+func TestDNSHostOverridesWriteHosts(t *testing.T) {
+	snap := fixture()
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
+	d := defaultDNSSettings()
+	d.Enabled = true
+	d.DirectAuto = false
+	d.DirectServers = "https://doh.example/dns-query"
+	d.NodeAuto = false
+	d.NodeServers = "1.1.1.1"
+	d.HostOverrides = "app.example.com 203.0.113.10\n*.corp.example 10.20.0.5\n# 注释\napp.example.com=203.0.113.11"
+	s := AppSettings{DNS: &d, ProfileOverrides: "hosts:\n  keep.example: 192.0.2.9\ndns:\n  geoip: false\n"}
+	raw, err := settingsProfileOverrides(s, scheme, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err = yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatal(err)
+	}
+	hosts, ok := doc["hosts"].(map[string]any)
+	if !ok {
+		t.Fatalf("hosts missing: %s", raw)
+	}
+	want := map[string]string{
+		"keep.example":    "192.0.2.9",
+		"app.example.com": "203.0.113.11",
+		"*.corp.example":  "10.20.0.5",
+	}
+	if len(hosts) != len(want) {
+		t.Fatalf("hosts = %v", hosts)
+	}
+	for name, address := range want {
+		if hosts[name] != address {
+			t.Fatalf("hosts[%s] = %v, want %s", name, hosts[name], address)
+		}
+	}
+	if doc["dns"].(map[string]any)["geoip"] != false {
+		t.Fatalf("other overrides lost: %s", raw)
+	}
+}
+
+func TestDNSHostOverridesRejectInvalidLines(t *testing.T) {
+	for _, value := range []string{
+		"app.example.com",
+		"app.example.com 203.0.113.10 extra",
+		"app.example.com not-an-address",
+		"app.example.com 127.0.0.1",
+		"app.example.com 224.0.0.1",
+		"bad..example.com 203.0.113.10",
+	} {
+		d := defaultDNSSettings()
+		d.Enabled = true
+		d.HostOverrides = value
+		if err := validateDNSSettings(d); err == nil {
+			t.Fatalf("accepted %q", value)
+		}
+	}
+}
+
+func TestDNSMigrationIgnoresEndpointOverrides(t *testing.T) {
+	for _, server := range []string{
+		"https://doh.example/dns-query", "tls://dot.example:853", "tcp://dns.example:53",
+		"127.0.0.1", "0.0.0.0", "224.0.0.1",
+	} {
+		t.Run(server, func(t *testing.T) {
+			overrides := "dns:\n  direct-nameserver: [" + server + "#DIRECT]\n  proxy-server-nameserver: [1.1.1.1#WLAN]\n"
+			s := AppSettings{ProfileOverrides: overrides}
+			if err := migrateDNSSettings(&s); err != nil {
+				t.Fatal(err)
+			}
+			if s.DNS != nil {
+				t.Fatalf("custom or invalid overrides migrated into settings: %+v", s.DNS)
+			}
+			if s.ProfileOverrides != overrides {
+				t.Fatalf("overrides rewritten:\n%s", s.ProfileOverrides)
+			}
+		})
+	}
+}

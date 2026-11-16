@@ -32,7 +32,8 @@ type managedDNSRuntime struct {
 	exchangeUpstream func(context.Context, []byte, string) ([]byte, error)
 	snapshot         func() (network.Snapshot, error)
 	// publishBatch 由测试注入；生产路径直接调用批量发布。
-	publishBatch func(context.Context, []RouteRule, []managedDNSAnswer, AppSettings) error
+	// 返回跳过的域名集合，调用方据此决定是否更新最近地址缓存。
+	publishBatch func(context.Context, []RouteRule, []managedDNSAnswer, AppSettings) (managedDNSBatchResult, error)
 	publish      func(context.Context, string, network.Snapshot, []RouteRule, string, []netip.Addr, AppSettings) error
 }
 
@@ -156,11 +157,17 @@ var managedDNSFailureLogs = struct {
 var managedDNSLogURL = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s<>"']+`)
 
 func (r *managedDNSRuntime) logFailure(domain, phase string, err error) {
-	if err == nil || r.root == "" {
+	logManagedDNSFailure(r.root, domain, phase, err)
+}
+
+// logManagedDNSFailure 与运行时共用同一份限流表，批量发布的逐域跳过也按
+// root/phase 去重，避免冷查询风暴放大日志。
+func logManagedDNSFailure(root, domain, phase string, err error) {
+	if err == nil || root == "" {
 		return
 	}
 	now := time.Now()
-	key := r.root + "|" + phase
+	key := root + "|" + phase
 	managedDNSFailureLogs.Lock()
 	if now.Sub(managedDNSFailureLogs.last[key]) < 10*time.Second {
 		managedDNSFailureLogs.Unlock()
@@ -195,7 +202,7 @@ func (r *managedDNSRuntime) logFailure(domain, phase string, err error) {
 		}
 		return text
 	}
-	logging.AppendRuntimeLog(r.root, fmt.Sprintf("managed DNS failure domain=%s phase=%s error=%s", clean(domain, 253), phase, clean(detail, 768)))
+	logging.AppendRuntimeLog(root, fmt.Sprintf("managed DNS failure domain=%s phase=%s error=%s", clean(domain, 253), phase, clean(detail, 768)))
 }
 
 func (r *managedDNSRuntime) exchange(ctx context.Context, wire []byte) (answer []byte, resultErr error) {
@@ -496,19 +503,22 @@ collect:
 	publishCtx, publishCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer publishCancel()
 	publishCtx, rules, settings := r.publicationPolicy(publishCtx)
+	var batchResult managedDNSBatchResult
 	var err error
 	// 快照由发布器在发布锁内统一读取一次；这里不再预先枚举，避免一次提交两次全量扫描。
 	if r.publishBatch != nil {
-		err = r.publishBatch(publishCtx, rules, answers, settings)
+		batchResult, err = r.publishBatch(publishCtx, rules, answers, settings)
 	} else {
-		err = publishManagedDNSBatchWithOperators(publishCtx, r.root, network.Snapshot{}, rules, answers, settings, windowsManagedRouteOperator{}, windowsTargetGuardOperator{}, r.snapshotOrDefault())
+		batchResult, err = publishManagedDNSBatchWithOperators(publishCtx, r.root, network.Snapshot{}, rules, answers, settings, windowsManagedRouteOperator{}, windowsTargetGuardOperator{}, r.snapshotOrDefault())
 	}
 	if err != nil {
 		r.logFailure("<roots>", "prepare-root", err)
 		return fmt.Errorf("prepare managed DNS batch: %w", err)
 	}
 	for i, item := range resolved {
-		if len(item.ips) == 0 {
+		// 目标网卡离线而跳过发布的域名没有新地址，保留原有最近地址缓存供
+		// 离线回退与保护推导使用，不写入本次解析结果。
+		if len(item.ips) == 0 || batchResult.skipped(r.rules[i].Match) {
 			continue
 		}
 		r.rules[i].LastAddress = nil

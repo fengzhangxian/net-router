@@ -19,6 +19,11 @@ const managedDNSPublicationFileName = "managed-dns-publications.json"
 
 const managedDNSPublicationRetryInterval = 20 * time.Millisecond
 
+// errManagedDNSTargetUnavailable 标记“该域名的目标网卡（含回退网卡）当前
+// 不可用”。批量发布只降级这一类可恢复的逐域原因；地址安全、fake-IP、
+// 策略代次、快照读取、保护替换与路由冲突等错误仍然阻断整批。
+var errManagedDNSTargetUnavailable = errors.New("managed DNS target is unavailable")
+
 // The apply transaction and DNS preparation share this gate. A listener answer
 // waits for the gate only within its own query deadline and then falls back to
 // the read-only prepared check, so a busy gate cannot be extended by a DNS
@@ -104,11 +109,16 @@ func loadManagedDNSPublications(root string) (managedDNSPublicationState, error)
 	return state, nil
 }
 
+// 域名统一按小写、去掉末尾点的形式比较；跳过集合也用它作为键。
+func normalizeManagedDNSDomain(domain string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+}
+
 func matchingManagedDNSRule(rules []RouteRule, domain string) (RouteRule, error) {
-	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	domain = normalizeManagedDNSDomain(domain)
 	var chosen RouteRule
 	for _, r := range rules {
-		match := strings.ToLower(strings.TrimSuffix(r.Match, "."))
+		match := normalizeManagedDNSDomain(r.Match)
 		if !r.Enabled || r.Kind != "domain" || match == "" || (domain != match && !strings.HasSuffix(domain, "."+match)) {
 			continue
 		}
@@ -126,6 +136,7 @@ func matchingManagedDNSRule(rules []RouteRule, domain string) (RouteRule, error)
 }
 
 func planManagedDNSPublications(snapshot network.Snapshot, rules []RouteRule, domain string, addresses []netip.Addr, settings AppSettings) ([]managedDNSPublication, error) {
+	domain = normalizeManagedDNSDomain(domain)
 	rule, err := matchingManagedDNSRule(rules, domain)
 	if err != nil {
 		return nil, err
@@ -145,7 +156,7 @@ func planManagedDNSPublications(snapshot network.Snapshot, rules []RouteRule, do
 		}
 	}
 	if !target.Up || target.LUID == 0 {
-		return nil, errors.New("managed DNS target is unavailable")
+		return nil, fmt.Errorf("%w: %s", errManagedDNSTargetUnavailable, domain)
 	}
 	if len(addresses) == 0 {
 		return nil, errors.New("managed DNS answer has no IPv4 addresses")
@@ -163,7 +174,7 @@ func planManagedDNSPublications(snapshot network.Snapshot, rules []RouteRule, do
 	}
 	entries := make([]managedDNSPublication, 0, len(routes))
 	for _, route := range routes {
-		entries = append(entries, managedDNSPublication{Domain: strings.ToLower(strings.TrimSuffix(domain, ".")), RuleID: rule.ID, Match: rule.Match, TargetID: target.ID, TargetLUID: target.LUID, Route: route})
+		entries = append(entries, managedDNSPublication{Domain: domain, RuleID: rule.ID, Match: rule.Match, TargetID: target.ID, TargetLUID: target.LUID, Route: route})
 	}
 	return entries, nil
 }
@@ -278,8 +289,18 @@ func PublishManagedDNSAddresses(ctx context.Context, dataRoot string, snapshot n
 	return publishManagedDNSAddressesWithOperators(ctx, dataRoot, snapshot, rules, domain, addresses, settings, windowsManagedRouteOperator{}, windowsTargetGuardOperator{}, (network.WindowsNetwork{}).Snapshot)
 }
 
+// 单答案发布被跳过时没有可保护的内容：返回错误让监听器按 fail-closed 应答
+// SERVFAIL，而不是把未安装保护地址返回给客户端。批量发布（启动预热）则把
+// 全部跳过视为无可发布内容正常返回。
 func publishManagedDNSAddressesWithOperators(ctx context.Context, root string, snapshot network.Snapshot, rules []RouteRule, domain string, addresses []netip.Addr, settings AppSettings, routeOp managedRouteOperator, guardOp targetGuardOperator, snapshotProviders ...func() (network.Snapshot, error)) error {
-	return publishManagedDNSBatchWithOperators(ctx, root, snapshot, rules, []managedDNSAnswer{{domain, addresses}}, settings, routeOp, guardOp, snapshotProviders...)
+	result, err := publishManagedDNSBatchWithOperators(ctx, root, snapshot, rules, []managedDNSAnswer{{domain, addresses}}, settings, routeOp, guardOp, snapshotProviders...)
+	if err != nil {
+		return err
+	}
+	if result.skipped(domain) {
+		return fmt.Errorf("%w: %s", errManagedDNSTargetUnavailable, normalizeManagedDNSDomain(domain))
+	}
+	return nil
 }
 
 // managedDNSAdapterIdentity 点查台账记录的出口是否仍是同一接口实例：
@@ -371,13 +392,39 @@ type managedDNSAnswer struct {
 	addresses []netip.Addr
 }
 
-// 一批根域名共用一次发布锁、保护替换和路由对账。
-func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snapshot network.Snapshot, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings, routeOp managedRouteOperator, guardOp targetGuardOperator, snapshotProviders ...func() (network.Snapshot, error)) error {
+// managedDNSBatchResult 报告批量计划中因目标网卡暂时离线而跳过的域名。
+// 被跳过的域名没有写入台账、路由或 WFP 保护，调用方不得为其更新最近地址。
+type managedDNSBatchResult struct {
+	skippedDomains map[string]bool
+}
+
+func (r managedDNSBatchResult) skipped(domain string) bool {
+	return r.skippedDomains[normalizeManagedDNSDomain(domain)]
+}
+
+func (r *managedDNSBatchResult) skip(domain string) {
+	if r.skippedDomains == nil {
+		r.skippedDomains = make(map[string]bool)
+	}
+	r.skippedDomains[normalizeManagedDNSDomain(domain)] = true
+}
+
+// 一批根域名共用一次发布锁、保护替换和路由对账。目标（含回退）网卡当前
+// 离线的域名逐域跳过并记录日志，其余答案照常发布；其他计划错误仍整批失败。
+func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snapshot network.Snapshot, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings, routeOp managedRouteOperator, guardOp targetGuardOperator, snapshotProviders ...func() (network.Snapshot, error)) (managedDNSBatchResult, error) {
+	var result managedDNSBatchResult
 	plan := func(snapshot network.Snapshot) ([]managedDNSPublication, error) {
 		var entries []managedDNSPublication
 		for _, answer := range answers {
 			part, err := planManagedDNSPublications(snapshot, rules, answer.domain, answer.addresses, settings)
 			if err != nil {
+				// 只降级“目标网卡不可用”这一逐域可恢复原因；地址安全、fake-IP、
+				// 策略代次、快照读取、保护与路由冲突等错误继续阻断整批并回滚。
+				if errors.Is(err, errManagedDNSTargetUnavailable) {
+					result.skip(answer.domain)
+					logManagedDNSFailure(root, answer.domain, "publish-skip", err)
+					continue
+				}
 				return nil, err
 			}
 			entries = append(entries, part...)
@@ -385,7 +432,7 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 		return entries, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return result, err
 	}
 	// 稳态答案不读全量快照、也不排队等发布锁：实测单次 Snapshot 0.84–2.22s，
 	// 冷查询预算无法承担两次，因此已发布的地址只查台账、WFP 保护与本地路由状态。
@@ -397,7 +444,7 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 		}
 	}
 	if published {
-		return ctx.Err()
+		return result, ctx.Err()
 	}
 	// Something has to be installed, so take the gate for the mutation. Waiting
 	// is capped by the query deadline; a query that runs out of time fails
@@ -414,9 +461,9 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	}
 	if !locked {
 		if err := ctx.Err(); err != nil {
-			return err
+			return result, err
 		}
-		return errors.New("managed DNS publication is busy")
+		return result, errors.New("managed DNS publication is busy")
 	}
 	defer unlock()
 	mark("wait")
@@ -433,41 +480,46 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 		return nil
 	}
 	if err := recheck(); err != nil {
-		return err
+		return result, err
 	}
 	// 冷路径只取一次全量快照，计划与提交共用这一份视图：调用方传入的旧视图
 	// 可能携带已经变化的接口身份，因此一律重新读取。
 	if len(snapshotProviders) > 0 {
 		fresh, err := snapshotProviders[0]()
 		if err != nil {
-			return err
+			return result, err
 		}
 		snapshot = fresh
 	}
 	mark("snapshot")
 	if err := ctx.Err(); err != nil {
-		return err
+		return result, err
 	}
 	if !snapshot.Elevated {
-		return ErrElevationRequired
+		return result, ErrElevationRequired
 	}
 	candidates, err := plan(snapshot)
 	if err != nil {
-		return err
+		return result, err
 	}
 	mark("plan")
+	// 所有答案都因目标网卡不可用被跳过：视为无可发布内容正常返回，不写台账、
+	// 不发布路由或保护；这些域名冷查询时由监听器返回 SERVFAIL（fail-closed）。
+	if len(answers) > 0 && len(candidates) == 0 && len(result.skippedDomains) == len(answers) {
+		return result, ctx.Err()
+	}
 	state, err := loadManagedDNSPublications(root)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if len(state.Entries) > 0 && managedDNSPrepared(snapshot, state, candidates, guardOp) == nil {
-		return ctx.Err()
+		return result, ctx.Err()
 	}
 	for _, c := range candidates {
 		found := false
 		for _, e := range state.Entries {
 			if e.Route.Prefix == c.Route.Prefix && (e.TargetID != c.TargetID || e.TargetLUID != c.TargetLUID || managedPhysicalKey(e.Route) != managedPhysicalKey(c.Route)) {
-				return errors.New("managed DNS address already belongs to another egress")
+				return result, errors.New("managed DNS address already belongs to another egress")
 			}
 			if sameManagedDNSPublication(e, c) {
 				found = true
@@ -488,15 +540,15 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 		used[c.Route.Prefix] = true
 	}
 	if settings.ManagedDNS.MaxPublishedAddresses <= 0 || len(used) > settings.ManagedDNS.MaxPublishedAddresses {
-		return errors.New("managed DNS publication limit reached")
+		return result, errors.New("managed DNS publication limit reached")
 	}
 	previousGuards, err := guardOp.Snapshot()
 	if err != nil {
-		return err
+		return result, err
 	}
 	guards, err := mergeManagedDNSGuardEntries(state, snapshot, previousGuards)
 	if err != nil {
-		return err
+		return result, err
 	}
 	mark("guards")
 	routePath := filepath.Join(root, proxyRoutesFileName)
@@ -504,45 +556,45 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	for _, entry := range state.Entries {
 		for _, r := range previous.Routes {
 			if r.Prefix == entry.Route.Prefix && managedPhysicalKey(r) != managedPhysicalKey(entry.Route) {
-				return errors.New("managed DNS route conflicts with existing egress")
+				return result, errors.New("managed DNS route conflicts with existing egress")
 			}
 		}
 	}
 	// 持久化后若取消或策略过期，保留 Prepared=false 意图供修复流程回收，
 	// 它们尚未安装网络对象，后续发布不把这类意图计入已发布地址额度。
 	if err = recheck(); err != nil {
-		return err
+		return result, err
 	}
 	if err = saveVersionedState(filepath.Join(root, managedDNSPublicationFileName), state); err != nil {
-		return err
+		return result, err
 	}
 	if err = recheck(); err != nil {
-		return err
+		return result, err
 	}
 	if err = guardOp.Replace(guards); err != nil {
-		return err
+		return result, err
 	}
 	if err = recheck(); err != nil {
-		return err
+		return result, err
 	}
 	desired, err := mergeManagedDNSRoutes(root, previous.Routes)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if err = recheck(); err != nil {
-		return err
+		return result, err
 	}
 	// 失败后保留意图，修复完成前禁止应答。
 	if _, err = reconcileDesiredRoutesWithOperator(routePath, snapshot, desired, previous, nil, false, routeOp); err != nil {
-		return err
+		return result, err
 	}
 	mark("routes")
 	if err = ctx.Err(); err != nil {
-		return err
+		return result, err
 	}
 	// 未通过最终校验时不标记已准备：已安装的 guard/route 继续阻断该地址。
 	if err = recheck(); err != nil {
-		return err
+		return result, err
 	}
 	for i := range state.Entries {
 		for _, c := range candidates {
@@ -552,9 +604,9 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 		}
 	}
 	if err = recheck(); err != nil {
-		return err
+		return result, err
 	}
-	return saveVersionedState(filepath.Join(root, managedDNSPublicationFileName), state)
+	return result, saveVersionedState(filepath.Join(root, managedDNSPublicationFileName), state)
 }
 
 // Wrap both forward reconciliation and its undo, so neither can forget cached

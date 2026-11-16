@@ -151,7 +151,7 @@ func applyPlanModeLabel(mode string) string {
 
 func splitDNSList(value string) []string {
 	out := []string{}
-	for _, item := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == ' ' }) {
+	for _, item := range splitDNSServerFields(value) {
 		if item = strings.TrimSpace(item); item != "" {
 			out = append(out, item)
 		}

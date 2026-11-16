@@ -43,7 +43,16 @@ func refreshRuleResolutionAfterReload(dataRoot string, snapshot network.Snapshot
 	if flushErr := flushFlClashDNSCache(client, controller); flushErr != nil {
 		warnings = append(warnings, "FlClash DNS 缓存刷新未确认："+flushErr.Error())
 	}
-	ruleWarnings, fakeDomains, ruleErr := syncRulesFromFlClash(client, controller, snapshot, rules, ranges)
+	// Older callers may not have a runtime file. Without that evidence the
+	// existing strict verification still runs, with no managed exemption.
+	var expected flClashExpectedRuntime
+	if raw, readErr := os.ReadFile(filepath.Join(dataRoot, runtimeName)); readErr == nil {
+		if parsed, parseErr := parseFlClashExpectedRuntime(raw); parseErr == nil {
+			expected = parsed
+			expected.managedDNSRoot = dataRoot
+		}
+	}
+	ruleWarnings, fakeDomains, ruleErr := syncRulesFromFlClash(client, controller, snapshot, rules, ranges, expected)
 	warnings = append(warnings, ruleWarnings...)
 	if ruleErr != nil {
 		return nil, uniqueStrings(warnings), ruleErr
@@ -78,11 +87,12 @@ func refreshRuleResolutionAfterReload(dataRoot string, snapshot network.Snapshot
 // syncRulesFromFlClash queries every enabled domain rule through the live core
 // and replaces LastAddress with the observed addresses. Fake answers clear the
 // cache instead of being persisted, including for domains with no prior cache.
-func syncRulesFromFlClash(client *http.Client, controller flClashController, snapshot network.Snapshot, rules []RouteRule, ranges []netip.Prefix) ([]string, []string, error) {
+func syncRulesFromFlClash(client *http.Client, controller flClashController, snapshot network.Snapshot, rules []RouteRule, ranges []netip.Prefix, runtimes ...flClashExpectedRuntime) ([]string, []string, error) {
 	warnings := []string{}
 	fakeDomains := []string{}
 	probed := 0
 	serverFailures := 0
+	degraded := 0
 	for index := range rules {
 		rule := rules[index]
 		if !rule.Enabled || rule.Kind != "domain" || strings.TrimSpace(rule.Match) == "" {
@@ -95,6 +105,11 @@ func syncRulesFromFlClash(client *http.Client, controller flClashController, sna
 		probed++
 		addresses, queryErr := flClashQueryDomainWithRetry(client, controller, rule.Match)
 		if queryErr != nil {
+			if len(runtimes) == 1 && managedDNSDomainFailure(client, controller, runtimes[0], rule.Match, queryErr) {
+				degraded++
+				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, queryErr))
+				continue
+			}
 			if isFlClashControllerServerError(queryErr) {
 				// One upstream timeout only affects one name. Count it; only a
 				// failure of every probe means the core's DNS server is broken.
@@ -102,8 +117,7 @@ func syncRulesFromFlClash(client *http.Client, controller flClashController, sna
 				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, queryErr))
 				continue
 			}
-			warnings = append(warnings, fmt.Sprintf("%s：应用后 DNS 核验失败：%s", rule.Match, queryErr.Error()))
-			continue
+			return warnings, fakeDomains, fmt.Errorf("%w：%s：%v", errFlClashDNSVerification, rule.Match, queryErr)
 		}
 		prefixes := []string{}
 		fakeAnswers := []string{}
@@ -150,7 +164,7 @@ func syncRulesFromFlClash(client *http.Client, controller flClashController, sna
 		kept, _ := sanitizeCachedPrefixes(rules[index].LastAddress, ranges)
 		rules[index].LastAddress = kept
 	}
-	if probed > 0 && serverFailures == probed {
+	if probed > 0 && serverFailures > 0 && serverFailures == probed-degraded {
 		return warnings, fakeDomains, fmt.Errorf("%w：所有规则域名的 DNS 查询重试后仍失败", errFlClashDNSVerification)
 	}
 	return warnings, fakeDomains, nil
@@ -240,21 +254,22 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 	}
 	ctx.Policy = policy
 	ctx.Options = ProfileOptions{
-		Mode:             effectiveMode,
-		Wifi:             scheme.WifiName,
-		Wired:            scheme.WiredName,
-		CompanyDNS:       companyDNS,
+		Mode:       effectiveMode,
+		Wifi:       scheme.WifiName,
+		Wired:      scheme.WiredName,
+		CompanyDNS: companyDNS,
 		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
 			return IsManagedProxyTunnelAdapter(snapshot, settings, adapter)
 		}),
-		RouteRules:       enabledRouteRules(rules),
-		DirectDomains:    policy.DirectDomains,
-		Programs:         policy.Programs,
-		DomainRules:      policy.DomainRules,
-		ProfileOverrides: settings.ProfileOverrides,
+		RouteRules:            enabledRouteRules(rules),
+		DirectDomains:         policy.DirectDomains,
+		Programs:              policy.Programs,
+		DomainRules:           policy.DomainRules,
+		ProfileOverrides:      settings.ProfileOverrides,
+		HostOverrides:         pinnedHostOverrides(settings),
 		ProviderDataDirectory: strings.TrimSpace(settings.ProxyDataDirectory),
-		TunMTU:           settings.TunMTU,
-		TunStack:         settings.TunStack,
+		TunMTU:                settings.TunMTU,
+		TunStack:              settings.TunStack,
 	}
 	for _, resolved := range ctx.Resolved {
 		ctx.Options.RulePrefixes = append(ctx.Options.RulePrefixes, resolved.Prefixes...)
@@ -729,6 +744,7 @@ func completeDeferredFlClashDNS(dataRoot, runtimeName string, rules []RouteRule,
 	}
 	// The OS gate above uses the same merged values; the controller helper also
 	// merges defensively so a caller that passes only settings stays protected.
+	expected.managedDNSRoot = dataRoot
 	controllerWarnings, controllerErr := verifyFlClashDomainDNS(client, controller, expected, values, false)
 	warnings = uniqueStrings(append(warnings, controllerWarnings...))
 	if controllerErr != nil {

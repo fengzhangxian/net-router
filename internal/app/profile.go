@@ -70,6 +70,10 @@ type ProfileOptions struct {
 	Programs         []ProgramRule
 	DomainRules      []DomainRule
 	ProfileOverrides string
+	// HostOverrides carries the pinned addresses from the DNS page. It is
+	// re-applied after the managed DNS filter so an explicit entry cannot be
+	// dropped silently when it lands inside a published domain.
+	HostOverrides string
 	// ProviderDataDirectory locates the proxy program's own data directory so
 	// relative proxy-provider paths resolve there before our own data root.
 	ProviderDataDirectory string
@@ -170,6 +174,30 @@ func put(n *yaml.Node, key string, value any) {
 	}
 	n.Content = append(n.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, &next)
 }
+
+// orderCategoryPoliciesLast moves category entries (geosite:, rule-set:) behind
+// explicit names, keeping the relative order inside each group.
+func orderCategoryPoliciesLast(policy *yaml.Node) {
+	if policy == nil || policy.Kind != yaml.MappingNode {
+		return
+	}
+	explicit := make([]*yaml.Node, 0, len(policy.Content))
+	category := make([]*yaml.Node, 0, len(policy.Content))
+	for i := 0; i+1 < len(policy.Content); i += 2 {
+		key, value := policy.Content[i], policy.Content[i+1]
+		name := key.Value
+		if strings.HasPrefix(name, "geosite:") || strings.HasPrefix(name, "rule-set:") {
+			category = append(category, key, value)
+			continue
+		}
+		explicit = append(explicit, key, value)
+	}
+	if len(category) == 0 {
+		return
+	}
+	policy.Content = append(explicit, category...)
+}
+
 func mapping(n *yaml.Node, key string) (*yaml.Node, error) {
 	found := field(n, key)
 	if found == nil {
@@ -678,8 +706,34 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			return nil, summary, err
 		}
 	}
+	if pinned, pinErr := parseHostOverrides(options.HostOverrides); pinErr != nil {
+		return nil, summary, pinErr
+	} else if len(pinned) > 0 {
+		hostsNode, mapErr := mapping(root, "hosts")
+		if mapErr != nil {
+			return nil, summary, mapErr
+		}
+		names := make([]string, 0, len(pinned))
+		for name := range pinned {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			put(hostsNode, name, pinned[name])
+		}
+		// Mihomo only consults hosts when use-hosts is on. A subscription that
+		// disabled it would otherwise turn every pinned address into a silent
+		// no-op while the settings page still reports success.
+		put(dns, "use-hosts", true)
+	}
 	put(root, "allow-lan", false)
 	put(root, "bind-address", "127.0.0.1")
+	// Mihomo matches nameserver-policy in configuration order, so a category
+	// entry (geosite:, rule-set:) placed before an explicit domain decides for
+	// every domain inside that category. Explicit names carry the site's own
+	// resolver and must win; categories stay the catch-all behind them. Managed
+	// DNS may replace the whole policy mapping, so re-read the live node.
+	orderCategoryPoliciesLast(field(dns, "nameserver-policy"))
 	groups := field(root, "proxy-groups")
 	if groups != nil {
 		summary.Groups = len(groups.Content)

@@ -106,6 +106,39 @@ func TestProfileManagedDNSPinsDirectWhenSourceRespectsRules(t *testing.T) {
 	}
 }
 
+func TestProfileManagedDNSKeepsPinnedAddresses(t *testing.T) {
+	options := profileOptions()
+	options.ManagedDNS = ManagedDNSSettings{Enabled: true, ListenAddress: "127.0.0.1:5359"}
+	options.RouteRules = []RouteRule{{Enabled: true, Kind: "domain", Match: "corp.example"}}
+	options.ProfileOverrides = "hosts:\n  stale.corp.example: 10.0.0.9\n  keep.example: 192.0.2.9\n"
+	options.HostOverrides = "app.corp.example 203.0.113.10"
+	out, _, err := TransformProfile([]byte(sampleProfile), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := yaml.Unmarshal(out, &document); err != nil {
+		t.Fatal(err)
+	}
+	hosts, ok := document["hosts"].(map[string]any)
+	if !ok {
+		t.Fatalf("hosts missing: %s", out)
+	}
+	if hosts["app.corp.example"] != "203.0.113.10" {
+		t.Fatalf("pinned address was dropped: %v", hosts)
+	}
+	if _, present := hosts["stale.corp.example"]; present {
+		t.Fatalf("inherited hosts for a managed domain must be dropped: %v", hosts)
+	}
+	if hosts["keep.example"] != "192.0.2.9" {
+		t.Fatalf("unrelated hosts entry changed: %v", hosts)
+	}
+	dns := document["dns"].(map[string]any)
+	if dns["use-hosts"] != true {
+		t.Fatalf("managed profile must keep hosts enabled: %v", dns)
+	}
+}
+
 func TestProfileManagedDNSPrecedesMatchersAndPreservesSourceOrder(t *testing.T) {
 	options := profileOptions()
 	options.ManagedDNS = ManagedDNSSettings{Enabled: true, ListenAddress: "127.0.0.1:15353"}
@@ -133,13 +166,15 @@ func TestProfileManagedDNSPrecedesMatchersAndPreservesSourceOrder(t *testing.T) 
 	}
 	// sampleProfile already owns +.example.org, so only the relative order of the
 	// source entries matters; generation may add unrelated keys around them.
+	// Explicit names keep their source order and every category entry follows
+	// them, because mihomo matches the policy list top-down.
 	positions := map[string]int{}
 	for i := 0; i+1 < len(policy.Content); i += 2 {
 		if _, seen := positions[policy.Content[i].Value]; !seen {
 			positions[policy.Content[i].Value] = i
 		}
 	}
-	ordered := []string{"+.example.org", "geosite:cn", "ordinary.example.com", "rule-set:private,corp", "+.example.com", "geosite:geolocation-!cn"}
+	ordered := []string{"+.example.org", "ordinary.example.com", "+.example.com", "geosite:cn", "rule-set:private,corp", "geosite:geolocation-!cn"}
 	for i, key := range ordered {
 		position, ok := positions[key]
 		if !ok {

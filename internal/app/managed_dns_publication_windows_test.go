@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -561,5 +562,130 @@ func TestManagedDNSPublicationBusyGateDeadlineFailsClosed(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(root, managedDNSPublicationFileName)); !os.IsNotExist(statErr) {
 		t.Fatalf("published ledger written while gate stayed busy: %v", statErr)
+	}
+}
+
+// offlinePublicationRules 给夹具补一条目标网卡离线的域名规则，用于验证逐域跳过。
+func offlinePublicationRules(t *testing.T, s *network.Snapshot, rules []RouteRule) []RouteRule {
+	t.Helper()
+	s.Adapters = append(s.Adapters, network.Adapter{ID: "offline", Name: "Offline", Index: 4, LUID: 12})
+	offline := rules[0]
+	offline.ID = "offline"
+	offline.Match = "offline.test"
+	offline.TargetID = "offline"
+	offline.TargetName = "Offline"
+	return append(rules, offline)
+}
+
+// 目标网卡离线只跳过该域名：其余域名照常发布，跳过项不写台账、路由或保护。
+func TestManagedDNSPublicationSkipsOfflineTargetPerDomain(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	rules = offlinePublicationRules(t, &s, rules)
+	answers := []managedDNSAnswer{
+		{domain: "example.test", addresses: publicationAddresses("203.0.113.7")},
+		{domain: "offline.test", addresses: publicationAddresses("203.0.113.8")},
+	}
+	result, err := publishManagedDNSBatchWithOperators(context.Background(), root, s, rules, answers, settings, routes, guards)
+	if err != nil {
+		t.Fatalf("offline target aborted the batch: %v", err)
+	}
+	if !result.skipped("offline.test") || result.skipped("example.test") {
+		t.Fatalf("skipped domains=%v", result.skippedDomains)
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 1 || state.Entries[0].Domain != "example.test" || !state.Entries[0].Prepared {
+		t.Fatalf("ledger=%+v err=%v", state, err)
+	}
+	if len(routes.routes) != 1 || len(guards.filters) != 1 {
+		t.Fatalf("routes=%v guards=%+v", routes.routes, guards.filters)
+	}
+	for _, route := range routes.routes {
+		if route.Prefix != "203.0.113.7/32" {
+			t.Fatalf("unexpected route for skipped domain: %+v", route)
+		}
+	}
+	if guards.filters[0].Prefix.String() != "203.0.113.7/32" || guards.filters[0].AllowedLUID != 11 {
+		t.Fatalf("unexpected guard for skipped domain: %+v", guards.filters)
+	}
+}
+
+// 单答案发布被跳过时没有可保护的内容，监听器必须据此返回 SERVFAIL。
+func TestManagedDNSPublicationSingleAnswerOfflineTargetFailsClosed(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	s.Adapters[0].Up = false
+	err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards)
+	if !errors.Is(err, errManagedDNSTargetUnavailable) {
+		t.Fatalf("err=%v", err)
+	}
+	if routes.addCalls != 0 || guards.writes != 0 {
+		t.Fatalf("installed network objects for skipped answer: adds=%d guards=%d", routes.addCalls, guards.writes)
+	}
+}
+
+// 全部答案都因目标离线被跳过：按无可发布内容正常返回，不安装任何网络对象。
+func TestManagedDNSPublicationAllTargetsOfflinePublishesNothing(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	s.Adapters[0].Up = false
+	s.Adapters = append(s.Adapters, network.Adapter{ID: "backup", Name: "Backup", Index: 4, LUID: 12, Up: false})
+	rules[0].OfflinePolicy = OfflineBackup
+	rules[0].FallbackID = "backup"
+	rules[0].FallbackName = "Backup"
+	result, err := publishManagedDNSBatchWithOperators(context.Background(), root, s, rules, []managedDNSAnswer{{domain: "example.test", addresses: publicationAddresses("203.0.113.7")}}, settings, routes, guards)
+	if err != nil {
+		t.Fatalf("all-offline batch failed: %v", err)
+	}
+	if !result.skipped("example.test") {
+		t.Fatalf("offline answer not reported as skipped: %v", result.skippedDomains)
+	}
+	if routes.addCalls != 0 || routes.deleteCalls != 0 || routes.forceDeleteCalls != 0 || guards.writes != 0 {
+		t.Fatalf("installed network objects for skipped answers: adds=%d deletes=%d force=%d guards=%d", routes.addCalls, routes.deleteCalls, routes.forceDeleteCalls, guards.writes)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, managedDNSPublicationFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("ledger written without publishable content: %v", statErr)
+	}
+}
+
+// 地址安全错误不属于逐域可恢复原因：即使同批另有离线域名，也必须整批失败。
+func TestManagedDNSPublicationSafetyErrorStillAbortsBatch(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	rules = offlinePublicationRules(t, &s, rules)
+	answers := []managedDNSAnswer{
+		{domain: "offline.test", addresses: publicationAddresses("203.0.113.8")},
+		{domain: "example.test", addresses: publicationAddresses("198.18.0.3")},
+	}
+	if _, err := publishManagedDNSBatchWithOperators(context.Background(), root, s, rules, answers, settings, routes, guards); err == nil {
+		t.Fatal("unsafe answer accepted")
+	}
+	if routes.addCalls != 0 || guards.writes != 0 {
+		t.Fatalf("mutated after unsafe answer: adds=%d guards=%d", routes.addCalls, guards.writes)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, managedDNSPublicationFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("ledger written after unsafe answer: %v", statErr)
+	}
+}
+
+// 路由冲突不被逐域跳过掩盖：已发布地址换了出口仍然失败且不新增网络对象。
+func TestManagedDNSPublicationRouteConflictStillAbortsBatch(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	writes, adds := guards.writes, routes.addCalls
+	// 接口重连后身份变化，旧地址的计划结果不再与台账一致。
+	previousIdentity := managedDNSAdapterIdentity
+	managedDNSAdapterIdentity = func(string, uint64) (bool, error) { return false, nil }
+	t.Cleanup(func() { managedDNSAdapterIdentity = previousIdentity })
+	s.Adapters[0].LUID = 13
+	rules = offlinePublicationRules(t, &s, rules)
+	answers := []managedDNSAnswer{
+		{domain: "offline.test", addresses: publicationAddresses("203.0.113.8")},
+		{domain: "example.test", addresses: publicationAddresses("203.0.113.7")},
+	}
+	_, err := publishManagedDNSBatchWithOperators(context.Background(), root, s, rules, answers, settings, routes, guards)
+	if err == nil || !strings.Contains(err.Error(), "another egress") {
+		t.Fatalf("route conflict accepted: %v", err)
+	}
+	if guards.writes != writes || routes.addCalls != adds {
+		t.Fatalf("mutated on conflict: guards=%d adds=%d", guards.writes, routes.addCalls)
 	}
 }

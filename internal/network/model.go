@@ -85,6 +85,10 @@ func defaultCost(s Snapshot, id string) (uint32, error) {
 	return best, nil
 }
 
+// ErrPriorityLineUnavailable reports a selected line that is not connected. A
+// startup apply treats it as transient: the line may still be coming up.
+var ErrPriorityLineUnavailable = errors.New("请先连接主有线和备用无线，再生成变更预览")
+
 func MakePriorityPlan(s Snapshot, wiredID, wifiID string) (PriorityPlan, error) {
 	wired, err := s.Adapter(wiredID)
 	if err != nil {
@@ -101,7 +105,7 @@ func MakePriorityPlan(s Snapshot, wiredID, wifiID string) (PriorityPlan, error) 
 		return PriorityPlan{}, errors.New("请选择物理有线网卡和 Wi-Fi 网卡")
 	}
 	if !wired.Up || !wifi.Up {
-		return PriorityPlan{}, errors.New("请先连接主有线和备用无线，再生成变更预览")
+		return PriorityPlan{}, ErrPriorityLineUnavailable
 	}
 	wc, err := defaultCost(s, wired.ID)
 	if err != nil {

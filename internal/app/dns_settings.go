@@ -3,11 +3,19 @@ package app
 import (
 	"fmt"
 	"net/netip"
+	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 	"net-router/internal/network"
+)
+
+const (
+	dnsSchemeHTTPS = "https"
+	dnsSchemeTLS   = "tls"
+	dnsSchemeTCP   = "tcp"
 )
 
 type DNSSettings struct {
@@ -20,26 +28,216 @@ type DNSSettings struct {
 	NodeServers    string
 	DomesticDirect bool
 	FollowPolicy   bool
+	// HostOverrides pins chosen names to fixed addresses. It exists because a
+	// resolver can return an address that is unreachable on this line, and
+	// rewriting the answer is the only option left on the client side.
+	HostOverrides string
 }
 
 func defaultDNSSettings() DNSSettings {
 	return DNSSettings{DirectAuto: true, NodeAuto: true, DomesticDirect: true}
 }
 
+// parseDNSServers parses the compact server list shown in the DNS form. Plain
+// IPv4 literals remain the default form; https:// selects DoH, tls:// selects
+// DoT and tcp:// selects plain DNS over TCP.
 func parseDNSServers(value string) ([]string, error) {
 	var servers []string
 	seen := map[string]bool{}
-	for _, s := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == '\r' || r == ' ' }) {
-		ip, err := netip.ParseAddr(s)
-		if err != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() {
-			return nil, fmt.Errorf("请输入有效的 DNS IPv4 地址：%s", s)
+	for _, field := range splitDNSServerFields(value) {
+		server, err := parseDNSServer(field)
+		if err != nil {
+			return nil, err
 		}
-		if !seen[ip.String()] {
-			servers = append(servers, ip.String())
-			seen[ip.String()] = true
+		if !seen[server] {
+			servers = append(servers, server)
+			seen[server] = true
 		}
 	}
 	return servers, nil
+}
+
+// splitDNSServerFields keeps a scheme-prefixed endpoint in one piece because a
+// DoH URL query can contain the characters that separate plain addresses. Such
+// an endpoint runs to the next whitespace, while plain addresses still accept
+// commas, semicolons and whitespace as separators.
+func splitDNSServerFields(value string) []string {
+	var fields []string
+	for i := 0; i < len(value); {
+		for i < len(value) && dnsListSeparator(value[i]) {
+			i++
+		}
+		if i >= len(value) {
+			break
+		}
+		start := i
+		if _, ok := dnsServerScheme(value[i:]); ok {
+			for i < len(value) && !dnsSpace(value[i]) {
+				i++
+			}
+		} else {
+			for i < len(value) && !dnsListSeparator(value[i]) {
+				i++
+			}
+		}
+		fields = append(fields, value[start:i])
+	}
+	return fields
+}
+
+func dnsListSeparator(b byte) bool {
+	return b == ',' || b == ';' || dnsSpace(b)
+}
+
+func dnsSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func dnsServerScheme(value string) (string, bool) {
+	lower := strings.ToLower(value)
+	for _, scheme := range []string{dnsSchemeHTTPS, dnsSchemeTLS, dnsSchemeTCP} {
+		if strings.HasPrefix(lower, scheme+"://") {
+			return scheme, true
+		}
+	}
+	return "", false
+}
+
+func parseDNSServer(value string) (string, error) {
+	if scheme, ok := dnsServerScheme(value); ok {
+		return normalizeDNSEndpoint(value, scheme)
+	}
+	if strings.Contains(value, "://") {
+		return "", fmt.Errorf("不支持的 DNS 协议：%s（支持 IPv4、https://、tls:// 或 tcp://）", value)
+	}
+	ip, err := netip.ParseAddr(value)
+	if err != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() {
+		return "", fmt.Errorf("请输入有效的 DNS IPv4 地址：%s", value)
+	}
+	return ip.String(), nil
+}
+
+// normalizeDNSEndpoint validates a DoH/DoT/TCP endpoint. The generated profile
+// binds a server to a line with a '#' suffix, so fragments and user info would
+// collide with that syntax and are rejected. DoT and TCP carry no path or
+// query; only DoH keeps them.
+func normalizeDNSEndpoint(value, scheme string) (string, error) {
+	formatError := fmt.Errorf("请输入有效的 DNS 服务器（IPv4、https:// DoH、tls:// DoT 或 tcp:// DNS）：%s", value)
+	if strings.Contains(value, "#") {
+		return "", fmt.Errorf("DNS 服务器地址不能包含 # 片段，线路由程序自动追加：%s", value)
+	}
+	endpoint, err := url.Parse(value)
+	if err != nil || !strings.EqualFold(endpoint.Scheme, scheme) || endpoint.Opaque != "" {
+		return "", formatError
+	}
+	if endpoint.User != nil {
+		return "", fmt.Errorf("DNS 服务器地址不能包含用户名或密码：%s", value)
+	}
+	host := endpoint.Hostname()
+	if host == "" {
+		return "", fmt.Errorf("DNS 服务器地址缺少主机名：%s", value)
+	}
+	address, addressErr := netip.ParseAddr(host)
+	if strings.HasPrefix(endpoint.Host, "[") {
+		if addressErr != nil || !address.Is6() {
+			return "", formatError
+		}
+	} else if strings.Contains(host, ":") || !validDNSEndpointHostname(host) {
+		return "", formatError
+	}
+	if addressErr == nil {
+		address = address.Unmap()
+		if address.IsUnspecified() || address.IsMulticast() || address.IsLoopback() {
+			return "", fmt.Errorf("DNS 服务器不能使用回环、未指定或组播地址：%s", value)
+		}
+	}
+	if strings.HasSuffix(endpoint.Host, ":") {
+		return "", fmt.Errorf("DNS 服务器端口无效：%s", value)
+	}
+	if port := endpoint.Port(); port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return "", fmt.Errorf("DNS 服务器端口无效：%s", value)
+		}
+	}
+	if scheme != dnsSchemeHTTPS && (endpoint.Path != "" || endpoint.RawQuery != "" || endpoint.ForceQuery) {
+		return "", fmt.Errorf("tls:// 和 tcp:// 地址不支持路径或查询参数：%s", value)
+	}
+	normalized := scheme + "://" + strings.ToLower(endpoint.Host)
+	if scheme == dnsSchemeHTTPS {
+		normalized += endpoint.EscapedPath()
+		if endpoint.ForceQuery || endpoint.RawQuery != "" {
+			normalized += "?" + endpoint.RawQuery
+		}
+	}
+	return normalized, nil
+}
+
+// validDNSEndpointHostname accepts single-label and underscore-containing local
+// names as well as fully qualified DNS names, without resolving them here.
+func validDNSEndpointHostname(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// parseHostOverrides reads "name address" lines. Spaces, tabs, '=' and ',' all
+// separate the two columns, blank lines and '#' comments are ignored, and a
+// leading "*." keeps a wildcard name. Later lines win when a name repeats.
+func parseHostOverrides(value string) (map[string]string, error) {
+	hosts := map[string]string{}
+	for _, line := range strings.Split(value, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.FieldsFunc(line, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == '=' || r == ','
+		})
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("域名地址每行填写“域名 地址”：%s", line)
+		}
+		name := strings.ToLower(strings.TrimSuffix(fields[0], "."))
+		if trimmed := strings.TrimPrefix(name, "*."); trimmed != name {
+			name = "*." + trimmed
+		}
+		if !validDNSEndpointHostname(strings.TrimPrefix(name, "*.")) {
+			return nil, fmt.Errorf("域名地址中的域名无效：%s", fields[0])
+		}
+		address, err := netip.ParseAddr(fields[1])
+		if err != nil || address.IsUnspecified() || address.IsMulticast() || address.IsLoopback() {
+			return nil, fmt.Errorf("域名地址中的地址无效：%s", fields[1])
+		}
+		hosts[name] = address.String()
+	}
+	return hosts, nil
+}
+
+func applyHostOverrides(root map[string]any, hosts map[string]string) map[string]any {
+	if len(hosts) == 0 {
+		return root
+	}
+	existing := map[string]any{}
+	if current, ok := root["hosts"].(map[string]any); ok {
+		existing = current
+	}
+	for name, address := range hosts {
+		existing[name] = address
+	}
+	root["hosts"] = existing
+	return root
 }
 
 // Recognize only the simple legacy DNS block generated by the prior repair.
@@ -75,11 +273,13 @@ func migrateDNSSettings(s *AppSettings) error {
 			if !found {
 				return "", false, false
 			}
-			if _, err := parseDNSServers(ip); err != nil {
+			// Only the plain IPv4 block written by the prior repair is migrated.
+			// DoH/DoT/TCP endpoints are user overrides and stay verbatim.
+			if !validIPv4Literal(ip) {
 				return "", false, false
 			}
 			wifi = line != "DIRECT"
-			servers = append(servers, ip)
+			servers = append(servers, strings.TrimSpace(ip))
 		}
 		return strings.Join(servers, "\n"), wifi, true
 	}
@@ -134,6 +334,11 @@ func migrateDNSSettings(s *AppSettings) error {
 }
 
 func validateDNSSettings(d DNSSettings) error {
+	// Host overrides are written only while Net Router manages DNS, but an
+	// invalid line is still reported when the form is saved.
+	if _, err := parseHostOverrides(d.HostOverrides); err != nil {
+		return err
+	}
 	if !d.Enabled {
 		return nil
 	}
@@ -153,6 +358,16 @@ func validateDNSSettings(d DNSSettings) error {
 		}
 	}
 	return nil
+}
+
+// pinnedHostOverrides returns the fixed addresses from the DNS page. They are
+// applied after the managed DNS filter so an explicit entry is never dropped
+// silently, and they follow the DNS feature switch.
+func pinnedHostOverrides(s AppSettings) string {
+	if s.DNS == nil || !s.DNS.Enabled {
+		return ""
+	}
+	return s.DNS.HostOverrides
 }
 
 func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot network.Snapshot) (string, error) {
@@ -235,6 +450,11 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 		}
 		policy["geosite:cn"] = direct
 	}
+	hosts, err := parseHostOverrides(d.HostOverrides)
+	if err != nil {
+		return "", err
+	}
+	root = applyHostOverrides(root, hosts)
 	raw, err := yaml.Marshal(root)
 	return string(raw), err
 }
@@ -264,6 +484,7 @@ func profileOptionsForMode(settings AppSettings, scheme DesktopScheme, snapshot 
 		return ProfileOptions{}, err
 	}
 	base.ProfileOverrides = overrides
+	base.HostOverrides = pinnedHostOverrides(effective)
 	return base, nil
 }
 

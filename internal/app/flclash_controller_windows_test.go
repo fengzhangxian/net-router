@@ -1,11 +1,15 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"golang.org/x/net/dns/dnsmessage"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -592,5 +596,188 @@ func TestFlClashControllerErrorSanitizesResponseDetail(t *testing.T) {
 	}
 	if len(statusErr.Detail) > flClashControllerDetailLimit {
 		t.Fatalf("detail was not length limited: %d", len(statusErr.Detail))
+	}
+}
+
+// managedDNSVerificationFixture uses a real loopback listener: classification
+// must distinguish a DNS rejection from a missing or unreachable listener.
+func managedDNSVerificationFixture(t *testing.T, delays ...time.Duration) (flClashExpectedRuntime, *ManagedDNSServer) {
+	t.Helper()
+	server, err := StartManagedDNSServer(ManagedDNSConfig{
+		Address: "127.0.0.1:0", Timeout: 3 * time.Second, MaxConcurrent: 8,
+		Exchange: func(ctx context.Context, _ []byte) ([]byte, error) {
+			if len(delays) > 0 {
+				select {
+				case <-time.After(delays[0]):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return nil, errors.New("upstream unavailable")
+		},
+		Prepare: func(context.Context, string, []netip.Addr, time.Duration) error {
+			t.Error("failed lookup must not publish")
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	settings := AppSettings{ManagedDNS: ManagedDNSSettings{Enabled: true, ListenAddress: server.Addr(), QueryTimeoutMilliseconds: 3000}}
+	runtime := &managedDNSRuntime{server: server, appSettings: settings, settings: settings.ManagedDNS, rules: []RouteRule{
+		{ID: "a", Kind: "domain", Match: "a.example.com", Enabled: true, TargetID: "vpn", DNS: "10.0.0.53"},
+		{ID: "b", Kind: "domain", Match: "b.example.com", Enabled: true, TargetID: "vpn", DNS: "10.0.0.53"},
+	}}
+	runtime.exchangeUpstream = func(_ context.Context, wire []byte, _ string) ([]byte, error) {
+		var reply dnsmessage.Message
+		if err := reply.Unpack(wire); err != nil {
+			return nil, err
+		}
+		reply.Response = true
+		reply.RCode = dnsmessage.RCodeServerFailure
+		return reply.Pack()
+	}
+	managedDNSRuntimes.Lock()
+	managedDNSRuntimes.items[root] = runtime
+	managedDNSRuntimes.Unlock()
+	t.Cleanup(func() {
+		managedDNSRuntimes.Lock()
+		delete(managedDNSRuntimes.items, root)
+		managedDNSRuntimes.Unlock()
+		server.Close()
+	})
+	raw := fmt.Sprintf(`x-net-router-domain-rules: [a.example.com, b.example.com]
+dns:
+  fake-ip-filter-mode: blacklist
+  use-system-hosts: false
+  fake-ip-filter: ['+.a.example.com', '+.b.example.com']
+  nameserver-policy:
+    '+.a.example.com': ['%s#DIRECT']
+    '+.b.example.com': ['%s#DIRECT']
+    'geosite:private': [10.0.0.53]
+`, server.Addr(), server.Addr())
+	expected, err := parseFlClashExpectedRuntime([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected.managedDNSRoot = root
+	return expected, server
+}
+
+func TestManagedDNSVerificationDegradesOnlyProvenSERVFAIL(t *testing.T) {
+	for _, scenario := range []string{"covered", "unmanaged", "mixed", "filter", "listener", "auth", "health", "generic500", "fake", "invalid", "unsafeUpstream", "deadline", "udpTimeout", "delayedListener", "budget", "policyAddress", "policyOrder", "hosts", "disabled"} {
+		t.Run(scenario, func(t *testing.T) {
+			var delay time.Duration
+			if scenario == "delayedListener" {
+				delay = 2200 * time.Millisecond
+			}
+			expected, listener := managedDNSVerificationFixture(t, delay)
+			if scenario == "budget" {
+				// The listener reports SERVFAIL at once; the independent upstream
+				// probe then runs past this verification's own budget. Missing
+				// evidence must stay strict even though the probe times out.
+				previous := managedDNSVerifyBudget
+				managedDNSVerifyBudget = 300 * time.Millisecond
+				t.Cleanup(func() { managedDNSVerifyBudget = previous })
+				managedDNSRuntimes.Lock()
+				runtime := managedDNSRuntimes.items[expected.managedDNSRoot]
+				managedDNSRuntimes.Unlock()
+				runtime.exchangeUpstream = func(ctx context.Context, _ []byte, _ string) ([]byte, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			}
+			switch scenario {
+			case "budget":
+				// handled above
+			case "unmanaged":
+				expected.managedDNSRoot = ""
+			case "mixed":
+				expected.DomainRules = append(expected.DomainRules, "other.example.com")
+			case "filter":
+				expected.DNS.FakeIPFilter = nil
+			case "policyAddress":
+				expected.DNS.NameserverPolicy.Content[1].Content[0].Value = "127.0.0.1:1#DIRECT"
+			case "policyOrder":
+				nodes := expected.DNS.NameserverPolicy.Content
+				expected.DNS.NameserverPolicy.Content = append(append(nodes[4:6:6], nodes[0:4]...), nodes[6:]...)
+			case "hosts":
+				if err := expected.Hosts.Encode(map[string]string{"a.example.com": "10.0.0.1"}); err != nil {
+					t.Fatal(err)
+				}
+			case "disabled":
+				managedDNSRuntimes.Lock()
+				runtime := managedDNSRuntimes.items[expected.managedDNSRoot]
+				managedDNSRuntimes.Unlock()
+				runtime.appSettings.ManagedDNS.Enabled = false
+			case "listener":
+				listener.Close()
+			case "unsafeUpstream":
+				managedDNSRuntimes.Lock()
+				runtime := managedDNSRuntimes.items[expected.managedDNSRoot]
+				managedDNSRuntimes.Unlock()
+				runtime.exchangeUpstream = func(_ context.Context, wire []byte, _ string) ([]byte, error) {
+					var reply dnsmessage.Message
+					if err := reply.Unpack(wire); err != nil {
+						return nil, err
+					}
+					reply.Response = true
+					reply.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: reply.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{198, 18, 0, 1}}}}
+					return reply.Pack()
+				}
+			}
+			flushes := 0
+			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/version" {
+					if scenario == "health" {
+						w.WriteHeader(503)
+						return
+					}
+					fmt.Fprint(w, `{"version":"test"}`)
+					return
+				}
+				if strings.HasPrefix(r.URL.Path, "/cache/") {
+					flushes++
+					w.WriteHeader(204)
+					return
+				}
+				if scenario == "fake" {
+					fmt.Fprint(w, `{"Answer":[{"data":"198.18.0.1"}]}`)
+					return
+				}
+				if scenario == "invalid" {
+					fmt.Fprint(w, `{"Answer":[{"data":"127.0.0.1"}]}`)
+					return
+				}
+				if scenario == "auth" {
+					w.WriteHeader(401)
+					return
+				}
+				w.WriteHeader(500)
+				if scenario == "generic500" {
+					fmt.Fprint(w, "resolver not running")
+					return
+				}
+				if scenario == "deadline" || scenario == "delayedListener" {
+					fmt.Fprint(w, "all DNS requests failed, first error: context deadline exceeded")
+					return
+				}
+				if scenario == "udpTimeout" {
+					fmt.Fprint(w, "read udp 127.0.0.1:1->127.0.0.1:2: i/o timeout")
+					return
+				}
+				fmt.Fprint(w, "all DNS requests failed, first error: server failure: SERVFAIL")
+			}))
+			defer core.Close()
+			check := verifyFlClashDNSWithCacheFallback(core.Client(), flClashController{baseURL: core.URL}, expected, nil, false)
+			if scenario == "covered" || scenario == "deadline" || scenario == "udpTimeout" || scenario == "delayedListener" {
+				if check.err != nil || check.suspicious || flushes != 0 || len(check.warnings) != 2 {
+					t.Fatalf("degraded check=%+v flushes=%d", check, flushes)
+				}
+			} else if check.err == nil {
+				t.Fatalf("%s accepted without required evidence: %+v", scenario, check)
+			}
+		})
 	}
 }

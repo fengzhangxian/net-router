@@ -88,9 +88,9 @@ func TestManagedDNSRuntimeRootRequiresSafeHostAddresses(t *testing.T) {
 		r := runtimeTestPolicy()
 		r.rules[0].LastAddress = cached
 		r.exchangeUpstream = func(context.Context, []byte, string) ([]byte, error) { return nil, errors.New("unavailable") }
-		r.publishBatch = func(context.Context, []RouteRule, []managedDNSAnswer, AppSettings) error {
+		r.publishBatch = func(context.Context, []RouteRule, []managedDNSAnswer, AppSettings) (managedDNSBatchResult, error) {
 			t.Error("unsafe cache reached publisher")
-			return nil
+			return managedDNSBatchResult{}, nil
 		}
 		// 单条域名解析失败只跳过该域名：缓存地址从不作为应答发布。
 		if err := r.prepareRoots(network.Snapshot{}); err != nil {
@@ -108,11 +108,11 @@ func TestManagedDNSRuntimeRootIncludesAdditionalAndPreservesOnConflict(t *testin
 	r.exchangeUpstream = func(_ context.Context, wire []byte, _ string) ([]byte, error) {
 		return managedTestResponse(wire, []dnsmessage.Resource{managedTestA("other.example.", [4]byte{192, 0, 2, 11}, 60)})
 	}
-	r.publishBatch = func(_ context.Context, _ []RouteRule, answers []managedDNSAnswer, _ AppSettings) error {
+	r.publishBatch = func(_ context.Context, _ []RouteRule, answers []managedDNSAnswer, _ AppSettings) (managedDNSBatchResult, error) {
 		if len(answers) != 1 || len(answers[0].addresses) != 2 {
 			t.Fatalf("additional was not prepared: %v", answers)
 		}
-		return errors.New("route conflict")
+		return managedDNSBatchResult{}, errors.New("route conflict")
 	}
 	if err := r.prepareRoots(network.Snapshot{}); err == nil {
 		t.Fatal("conflict accepted")
@@ -171,7 +171,7 @@ func TestManagedDNSRuntimeRootsPublishOnceWithSingleSnapshot(t *testing.T) {
 		response.Answers = []dnsmessage.Resource{managedTestA(name, ip, 30)}
 		return response.Pack()
 	}
-	r.publishBatch = func(ctx context.Context, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings) error {
+	r.publishBatch = func(ctx context.Context, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings) (managedDNSBatchResult, error) {
 		return publishManagedDNSBatchWithOperators(ctx, root, network.Snapshot{}, rules, answers, settings, runtimeNoDuplicateRoutes{routeOp}, guardOp, r.snapshot)
 	}
 	if err := r.prepareRoots(initial); err != nil {
@@ -209,7 +209,7 @@ func TestManagedDNSRuntimeRootsPublishDespitePartialFailure(t *testing.T) {
 		request.Answers = []dnsmessage.Resource{managedTestA(request.Questions[0].Name.String(), [4]byte{203, 0, 113, 9}, 30)}
 		return request.Pack()
 	}
-	r.publishBatch = func(ctx context.Context, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings) error {
+	r.publishBatch = func(ctx context.Context, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings) (managedDNSBatchResult, error) {
 		return publishManagedDNSBatchWithOperators(ctx, root, network.Snapshot{}, rules, answers, settings, runtimeNoDuplicateRoutes{routeOp}, guardOp, r.snapshot)
 	}
 	if err := r.prepareRoots(initial); err != nil {
@@ -223,11 +223,61 @@ func TestManagedDNSRuntimeRootsPublishDespitePartialFailure(t *testing.T) {
 	}
 }
 
+// 目标网卡离线而跳过发布的域名不写入本次解析结果，最近地址缓存保持原值，
+// 供离线回退与保护推导继续使用；其余域名照常更新并发布。
+func TestManagedDNSRuntimeRootsKeepCacheForSkippedOfflineTarget(t *testing.T) {
+	root, initial, rules, settings, routeOp, guardOp := publicationFixture(t)
+	r := runtimeTestPolicy()
+	r.root = root
+	settings.ManagedDNS = r.settings
+	r.appSettings = settings
+	rules[0].DNS = "192.0.2.53"
+	offline := rules[0]
+	offline.ID = "offline"
+	offline.Match = "offline.test"
+	offline.TargetID = "offline"
+	offline.TargetName = "Offline"
+	offline.LastAddress = []string{"192.0.2.99/32"}
+	cached := append([]string(nil), offline.LastAddress...)
+	r.rules = append(rules, offline)
+	initial.Adapters = append(initial.Adapters, network.Adapter{ID: "offline", Name: "Offline", Index: 4, LUID: 12})
+	r.snapshot = func() (network.Snapshot, error) { return initial, nil }
+	r.exchangeUpstream = func(_ context.Context, wire []byte, _ string) ([]byte, error) {
+		var response dnsmessage.Message
+		if err := response.Unpack(wire); err != nil {
+			return nil, err
+		}
+		response.Response = true
+		name := response.Questions[0].Name.String()
+		ip := [4]byte{203, 0, 113, 1}
+		if strings.HasPrefix(name, "offline") {
+			ip[3] = 2
+		}
+		response.Answers = []dnsmessage.Resource{managedTestA(name, ip, 30)}
+		return response.Pack()
+	}
+	r.publishBatch = func(ctx context.Context, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings) (managedDNSBatchResult, error) {
+		return publishManagedDNSBatchWithOperators(ctx, root, network.Snapshot{}, rules, answers, settings, runtimeNoDuplicateRoutes{routeOp}, guardOp, r.snapshot)
+	}
+	if err := r.prepareRoots(initial); err != nil {
+		t.Fatalf("offline target aborted preparation: %v", err)
+	}
+	if !equalStrings(r.rules[1].LastAddress, cached) {
+		t.Fatalf("skipped domain cache overwritten: %v", r.rules[1].LastAddress)
+	}
+	if len(r.rules[0].LastAddress) != 1 || r.rules[0].LastAddress[0] != "203.0.113.1/32" {
+		t.Fatalf("published domain cache=%v", r.rules[0].LastAddress)
+	}
+	if len(routeOp.routes) != 1 || guardOp.writes != 1 {
+		t.Fatalf("routes=%v guardWrites=%d", routeOp.routes, guardOp.writes)
+	}
+}
+
 func TestManagedDNSRuntimeRootSnapshotFailureDoesNotPublish(t *testing.T) {
 	r := runtimeTestPolicy()
 	failure := errors.New("fresh snapshot unavailable")
 	r.snapshot = func() (network.Snapshot, error) { return network.Snapshot{}, failure }
-	r.publishBatch = func(ctx context.Context, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings) error {
+	r.publishBatch = func(ctx context.Context, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings) (managedDNSBatchResult, error) {
 		return publishManagedDNSBatchWithOperators(ctx, r.root, network.Snapshot{}, rules, answers, settings, windowsManagedRouteOperator{}, windowsTargetGuardOperator{}, r.snapshot)
 	}
 	if err := r.prepareRoots(network.Snapshot{}); !errors.Is(err, failure) {
@@ -281,7 +331,7 @@ func TestManagedDNSRuntimeRejectsStalePolicy(t *testing.T) {
 		r.mu.Unlock()
 		return initial, nil
 	}
-	err := publishManagedDNSBatchWithOperators(ctx, root, network.Snapshot{}, current, []managedDNSAnswer{{domain: "child.example.test", addresses: publicationAddresses("203.0.113.7")}}, currentSettings, routeOp, guardOp, provider)
+	_, err := publishManagedDNSBatchWithOperators(ctx, root, network.Snapshot{}, current, []managedDNSAnswer{{domain: "child.example.test", addresses: publicationAddresses("203.0.113.7")}}, currentSettings, routeOp, guardOp, provider)
 	if err == nil || !strings.Contains(err.Error(), "managed DNS policy changed") {
 		t.Fatalf("stale policy committed: %v", err)
 	}
@@ -306,7 +356,7 @@ func TestManagedDNSRuntimePolicySwitchBlocksStalePublication(t *testing.T) {
 	if err := r.updatePolicy(nil, "", r.appSettings); err != nil {
 		t.Fatal(err)
 	}
-	err := publishManagedDNSBatchWithOperators(staleCtx, root, initial, staleRules, []managedDNSAnswer{{domain: "child.example.test", addresses: publicationAddresses("203.0.113.7")}}, staleSettings, routeOp, guardOp, func() (network.Snapshot, error) { return initial, nil })
+	_, err := publishManagedDNSBatchWithOperators(staleCtx, root, initial, staleRules, []managedDNSAnswer{{domain: "child.example.test", addresses: publicationAddresses("203.0.113.7")}}, staleSettings, routeOp, guardOp, func() (network.Snapshot, error) { return initial, nil })
 	if err == nil || !strings.Contains(err.Error(), "managed DNS policy changed") {
 		t.Fatalf("disabled rule still published: %v", err)
 	}
@@ -336,7 +386,7 @@ func TestManagedDNSRuntimePolicySwitchBlocksStalePublication(t *testing.T) {
 	}
 	// 切换后的新代次可以正常发布。
 	ctx, current, currentSettings := r.publicationPolicy(context.Background())
-	if err = publishManagedDNSBatchWithOperators(ctx, root, initial, current, []managedDNSAnswer{{domain: "child.example.test", addresses: publicationAddresses("203.0.113.7")}}, currentSettings, routeOp, guardOp, func() (network.Snapshot, error) { return initial, nil }); err != nil {
+	if _, err = publishManagedDNSBatchWithOperators(ctx, root, initial, current, []managedDNSAnswer{{domain: "child.example.test", addresses: publicationAddresses("203.0.113.7")}}, currentSettings, routeOp, guardOp, func() (network.Snapshot, error) { return initial, nil }); err != nil {
 		t.Fatalf("fresh policy rejected: %v", err)
 	}
 }

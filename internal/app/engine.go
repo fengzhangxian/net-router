@@ -11,6 +11,11 @@ type Engine struct {
 	Store Store
 }
 
+// ErrPreviewStale marks a plan whose snapshot no longer matches the live
+// network. A startup apply retries it instead of backing off, because the plan
+// is rebuilt from a fresh snapshot on the next pass.
+var ErrPreviewStale = errors.New("网卡或路由已变化，请重新生成预览")
+
 func (e Engine) ApplyAdapterMetric(adapterID string, desired uint32) error {
 	snapshot, err := e.Net.Snapshot()
 	if err != nil {
@@ -73,7 +78,7 @@ func (e Engine) ApplyPriority(p network.PriorityPlan) error {
 		return nil
 	}
 	if fresh.Fingerprint != p.Fingerprint {
-		return errors.New("网卡或路由已变化，请重新生成预览")
+		return ErrPreviewStale
 	}
 	b := newBackup("metric")
 	b.Adapter = p.Wired
