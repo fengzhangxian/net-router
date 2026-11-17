@@ -294,7 +294,7 @@ func inspectSubscriptionsLocked(dataRoot string, scheme DesktopScheme, stage boo
 	if err != nil {
 		return SubscriptionResult{}, false, err
 	}
-	if !validProfileYAML(merged) {
+	if !parsableProfileYAML(merged) {
 		return SubscriptionResult{}, false, errors.New("合并后的订阅不是有效的 Mihomo / FlClash YAML")
 	}
 	inspectDir := filepath.Join(dataRoot, "subscription-inspect")
@@ -303,7 +303,7 @@ func inspectSubscriptionsLocked(dataRoot string, scheme DesktopScheme, stage boo
 		return SubscriptionResult{}, false, err
 	}
 	diff := SubscriptionDiff{}
-	if old, readErr := os.ReadFile(filepath.Join(dataRoot, subscriptionCacheFileName)); readErr == nil && validProfileYAML(old) {
+	if old, readErr := os.ReadFile(filepath.Join(dataRoot, subscriptionCacheFileName)); readErr == nil && parsableProfileYAML(old) {
 		diff = computeSubscriptionDiff(old, merged)
 	}
 	if stage && fresh > 0 {
@@ -326,7 +326,7 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 	identity := subscriptionIdentityForScheme(scheme)
 	cachePath := filepath.Join(dataRoot, subscriptionCacheFileName)
 	if !forceFetch && subscriptionPinnedForScheme(dataRoot, scheme) {
-		if raw, err := os.ReadFile(cachePath); err == nil && validProfileYAML(raw) {
+		if raw, err := os.ReadFile(cachePath); err == nil && parsableProfileYAML(raw) {
 			info, _ := os.Stat(cachePath)
 			updated := ""
 			if info != nil {
@@ -349,7 +349,7 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 		}, errors.Join(staged.errs...)
 	}
 	if !forceFetch && !subscriptionHasLocalSource(enabled) {
-		if raw, err := os.ReadFile(cachePath); err == nil && validProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, identity) {
+		if raw, err := os.ReadFile(cachePath); err == nil && parsableProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, identity) {
 			info, _ := os.Stat(cachePath)
 			if info != nil && time.Since(info.ModTime()) < subscriptionCacheTTL {
 				return SubscriptionResult{Path: cachePath, FromCache: true, UsedCache: true, Sources: len(enabled), UpdatedAt: info.ModTime().Format(time.RFC3339)}, nil
@@ -358,7 +358,7 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 	}
 	docs, errs, usedCache, _ := loadSubscriptionSources(dataRoot, enabled, forceFetch)
 	if len(docs) == 0 {
-		if raw, err := os.ReadFile(cachePath); err == nil && validProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, identity) {
+		if raw, err := os.ReadFile(cachePath); err == nil && parsableProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, identity) {
 			info, _ := os.Stat(cachePath)
 			updated := ""
 			if info != nil {
@@ -372,7 +372,7 @@ func prepareSubscriptionsLocked(dataRoot string, scheme DesktopScheme, forceFetc
 	if err != nil {
 		return SubscriptionResult{}, err
 	}
-	if !validProfileYAML(merged) {
+	if !parsableProfileYAML(merged) {
 		return SubscriptionResult{}, errors.New("合并后的订阅不是有效的 Mihomo / FlClash YAML")
 	}
 	diff, err := commitMergedSubscription(dataRoot, merged, identity, forceFetch)
@@ -394,7 +394,7 @@ func commitMergedSubscription(dataRoot string, merged []byte, identity string, f
 	cachePath := filepath.Join(dataRoot, subscriptionCacheFileName)
 	old, _ := os.ReadFile(cachePath)
 	diff := SubscriptionDiff{}
-	if len(bytes.TrimSpace(old)) > 0 && validProfileYAML(old) {
+	if len(bytes.TrimSpace(old)) > 0 && parsableProfileYAML(old) {
 		diff = computeSubscriptionDiff(old, merged)
 		if !bytes.Equal(old, merged) {
 			oldIdentity, readErr := os.ReadFile(filepath.Join(dataRoot, subscriptionSourceFileName))
@@ -507,7 +507,9 @@ func loadSubscriptionSource(dataRoot string, source SubscriptionSource, forceFet
 		if err != nil {
 			return nil, false, fmt.Errorf("读取本地 YAML 失败：%w", err)
 		}
-		if !validProfileYAML(raw) {
+		// Accept a local file saved as UTF-16 or in the system ANSI code page.
+		raw = normalizeProfileYAML(raw)
+		if !parsableProfileYAML(raw) {
 			return nil, false, errors.New("本地文件不是有效的 Mihomo / FlClash YAML")
 		}
 		return raw, false, nil
@@ -516,7 +518,7 @@ func loadSubscriptionSource(dataRoot string, source SubscriptionSource, forceFet
 	hashPath := cachePath + ".sha256"
 	wantHash := subscriptionSourceHash(subscriptionSourceIdentity(source))
 	cachedValid := false
-	if raw, err := os.ReadFile(cachePath); err == nil && validProfileYAML(raw) {
+	if raw, err := os.ReadFile(cachePath); err == nil && parsableProfileYAML(raw) {
 		if hash, hashErr := os.ReadFile(hashPath); hashErr == nil && strings.TrimSpace(string(hash)) == wantHash {
 			cachedValid = true
 			if !forceFetch {
@@ -800,7 +802,7 @@ func rollbackMergedSubscription(dataRoot string, identity string) (SubscriptionD
 	if err != nil {
 		return SubscriptionDiff{}, errors.New("没有可回滚的上一版订阅")
 	}
-	if !validProfileYAML(previous) {
+	if !parsableProfileYAML(previous) {
 		return SubscriptionDiff{}, errors.New("上一版订阅损坏，无法回滚")
 	}
 	previousIdentity, err := os.ReadFile(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName))

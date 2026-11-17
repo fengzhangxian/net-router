@@ -28,28 +28,47 @@ func TestSimulateProcessPathRule(t *testing.T) {
 	if result.Matched == "" || result.Line != "FlClash 代理" || result.ProxyGroup != "PROXY" {
 		t.Fatalf("result = %+v", result)
 	}
+	// Split mode binds proxy nodes to the wireless adapter.
+	if result.Adapter != "WLAN" {
+		t.Fatalf("proxy traffic must leave through the wireless line: %+v", result)
+	}
 }
 
 func TestSimulateProcessNameDoesNotMatchPathRule(t *testing.T) {
 	root, scheme := simulatorFixture(t)
 	result := SimulateRouting(root, scheme, fixture(), "demo.exe", "程序")
-	if result.Matched != "MATCH" || result.ProxyGroup != "默认代理组" {
+	// No configured default group: report the generic subscription fallback
+	// instead of inventing a group name the subscription may not contain.
+	if result.Matched != "MATCH" || result.ProxyGroup != "" || result.Line != "代理（订阅默认）" {
 		t.Fatalf("path rule matched by name: %+v", result)
+	}
+	if result.Adapter != "WLAN" {
+		t.Fatalf("unmatched traffic still follows the subscription through the wireless line: %+v", result)
 	}
 }
 
 func TestSimulateDomainAndIPRules(t *testing.T) {
 	root, scheme := simulatorFixture(t)
 	domain := SimulateRouting(root, scheme, fixture(), "api.corp.example", "域名")
-	if domain.Line != "直连" || domain.Matched == "" {
+	if domain.Line != "直连" || domain.Matched == "" || domain.Adapter != "Ethernet" {
 		t.Fatalf("domain result = %+v", domain)
 	}
 	ip := SimulateRouting(root, scheme, fixture(), "10.20.1.9", "IP")
-	if ip.Line != "FlClash 代理" || ip.ProxyGroup != "PROXY" {
+	if ip.Line != "FlClash 代理" || ip.ProxyGroup != "PROXY" || ip.Adapter != "WLAN" {
 		t.Fatalf("ip result = %+v", ip)
 	}
 	defaultResult := SimulateRouting(root, scheme, fixture(), "example.org", "域名")
 	if defaultResult.Matched != "MATCH" {
 		t.Fatalf("default result = %+v", defaultResult)
+	}
+}
+
+func TestProxyUplinkNameFollowsMode(t *testing.T) {
+	scheme := DesktopScheme{WiredName: "有线", WifiName: "无线"}
+	cases := map[string]string{"split": "无线", "wifi": "无线", "wired": "有线"}
+	for mode, want := range cases {
+		if got := proxyUplinkName(scheme, mode); got != want {
+			t.Fatalf("mode %s: got %q want %q", mode, got, want)
+		}
 	}
 }

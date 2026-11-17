@@ -71,8 +71,7 @@ func persistedFlClashRuntimeName(root string) string {
 	if err != nil || len(state.Runtimes) == 0 {
 		return ""
 	}
-	switch state.CurrentRuntime {
-	case "flclash-split-runtime.yaml", "flclash-wired-runtime.yaml", "flclash-wifi-runtime.yaml":
+	if isFlClashRuntimeName(state.CurrentRuntime) {
 		if state.Runtimes[state.CurrentRuntime].SHA256 != "" {
 			return state.CurrentRuntime
 		}
@@ -113,7 +112,7 @@ func matchingFlClashRuntime(root string, controller flClashController, client *h
 	if err != nil || len(state.Runtimes) == 0 {
 		return ""
 	}
-	for _, name := range []string{"flclash-split-runtime.yaml", "flclash-wired-runtime.yaml", "flclash-wifi-runtime.yaml"} {
+	for _, name := range flClashRuntimeNames() {
 		if state.Runtimes[name].SHA256 == "" {
 			continue
 		}

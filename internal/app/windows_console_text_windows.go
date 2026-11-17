@@ -79,6 +79,9 @@ func looksUTF16LE(raw []byte) bool {
 // decodeCodePage converts with strict error reporting, so a wrong guess is
 // rejected instead of producing replacement characters.
 func decodeCodePage(raw []byte, codePage uint32) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
 	size, err := windows.MultiByteToWideChar(codePage, mbErrInvalidChars, &raw[0], int32(len(raw)), nil, 0)
 	if err != nil || size <= 0 {
 		return "", false

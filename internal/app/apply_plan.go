@@ -85,7 +85,7 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 	if plan.EffectiveMode == "wifi" && effectiveModeDirect(scheme.Mode, plan.EffectiveMode) {
 		plan.ModeLabel += "（直连）"
 	}
-	ctx, err := loadConfigurationContext(dataRoot, scheme, snapshot, plan.EffectiveMode)
+	ctx, err := loadConfigurationContext(dataRoot, scheme, snapshot, plan.EffectiveMode, false)
 	if err != nil {
 		return plan, err
 	}
@@ -133,7 +133,7 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 		plan.Warnings = append(plan.Warnings, err.Error())
 	}
 	plan.Guards = plannedGuards(dataRoot, scheme, snapshot, ctx.Settings, plan.EffectiveMode)
-	plan.Conflicts = DetectNetworkConflictsWithSettings(snapshot, scheme, ctx.Settings)
+	plan.Conflicts = DetectNetworkConflictsWithSettings(dataRoot, snapshot, scheme, ctx.Settings)
 	plan.Warnings = uniqueStrings(plan.Warnings)
 	return plan, nil
 }
@@ -220,7 +220,8 @@ func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 	profile.SHA256 = hex.EncodeToString(sum[:])
 	profile.Summary = summary
 	profile.Nodes = summary.Nodes
-	applied, _ := loadFlClashAppliedRuntimes(filepath.Join(dataRoot, flClashAppliedRuntimeFileName))
+	// Preview: read the record without repairing it.
+	applied := peekFlClashAppliedRuntimes(filepath.Join(dataRoot, flClashAppliedRuntimeFileName))
 	profile.Changed = applied.Runtimes[profile.Runtime].SHA256 != profile.SHA256
 	return profile
 }
@@ -233,14 +234,14 @@ func subscriptionSourceForPlan(dataRoot string, scheme DesktopScheme) (string, b
 	if len(enabled) == 1 && enabled[0].URL == "" {
 		local := strings.TrimSpace(enabled[0].ProfileSource)
 		raw, err := os.ReadFile(local)
-		if err == nil && validProfileYAML(raw) {
+		if err == nil && parsableProfileYAML(normalizeProfileYAML(raw)) {
 			return local, true
 		}
 		return "", false
 	}
 	cachePath := filepath.Join(dataRoot, subscriptionCacheFileName)
 	raw, err := os.ReadFile(cachePath)
-	if err == nil && validProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, subscriptionIdentityForScheme(scheme)) {
+	if err == nil && parsableProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, subscriptionIdentityForScheme(scheme)) {
 		return cachePath, true
 	}
 	return "", false
@@ -432,7 +433,7 @@ func (s AppSettings) DNSCompanyFallback(scheme DesktopScheme) string {
 }
 
 func DetectNetworkConflicts(snapshot network.Snapshot, scheme DesktopScheme) []NetworkConflict {
-	return DetectNetworkConflictsWithSettings(snapshot, scheme, AppSettings{})
+	return DetectNetworkConflictsWithSettings("", snapshot, scheme, AppSettings{})
 }
 
 // DetectNetworkConflictsWithSettings treats the default route of the proxy
@@ -440,15 +441,15 @@ func DetectNetworkConflicts(snapshot network.Snapshot, scheme DesktopScheme) []N
 // identified by configuration or by adapter type plus fake-IP addressing;
 // adapter names are deliberately ignored because they are operator-editable and
 // vendor names are not a stable identity.
-func DetectNetworkConflictsWithSettings(snapshot network.Snapshot, scheme DesktopScheme, settings AppSettings) []NetworkConflict {
+func DetectNetworkConflictsWithSettings(dataRoot string, snapshot network.Snapshot, scheme DesktopScheme, settings AppSettings) []NetworkConflict {
 	conflicts := []NetworkConflict{}
 	selected := map[string]bool{scheme.WiredID: true, scheme.WifiID: true}
-	managedTunnel := ResolveProxyTunnel(snapshot, settings)
+	managedTunnel := ResolveProxyTunnel(dataRoot, snapshot, settings)
 	for _, adapter := range snapshot.Adapters {
 		if adapter.Kind != "Virtual" || !adapter.Up || selected[adapter.ID] {
 			continue
 		}
-		if managedTunnel.Online() && IsManagedProxyTunnelAdapter(snapshot, settings, adapter) {
+		if managedTunnel.Online() && IsManagedProxyTunnelAdapter(dataRoot, snapshot, settings, adapter) {
 			continue
 		}
 		for _, route := range snapshot.Routes {

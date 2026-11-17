@@ -16,11 +16,11 @@ func TestApplyPlanConflictsExemptOnlyManagedTunnel(t *testing.T) {
 		},
 		Routes: []network.Route{{InterfaceID: "managed", Prefix: "0.0.0.0/0"}, {InterfaceID: "other", Prefix: "0.0.0.0/0"}},
 	}
-	got := DetectNetworkConflictsWithSettings(snapshot, DesktopScheme{}, AppSettings{})
+	got := DetectNetworkConflictsWithSettings("", snapshot, DesktopScheme{}, AppSettings{})
 	if len(got) != 1 || got[0].Adapter != "FlClash unrelated" {
 		t.Fatalf("conflicts=%+v", got)
 	}
-	got = DetectNetworkConflictsWithSettings(snapshot, DesktopScheme{}, AppSettings{ProxyTunnelInterface: "other"})
+	got = DetectNetworkConflictsWithSettings("", snapshot, DesktopScheme{}, AppSettings{ProxyTunnelInterface: "other"})
 	if len(got) != 1 || got[0].Adapter != "private tunnel" {
 		t.Fatalf("configured conflicts=%+v", got)
 	}

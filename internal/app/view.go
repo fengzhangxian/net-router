@@ -443,9 +443,10 @@ func (a *App) dualNetwork(c *ui.Context) {
 					primaryButton(c, "生成并应用").Disabled(a.busy).OnClick(a.generateProfileNow)
 					iconButton(c, iconDownload, "导出 YAML").Disabled(a.busy).OnClick(a.exportProfile)
 				})
-				ui.Text(c, "flclash-split-runtime.yaml · flclash-wired-runtime.yaml").FontSize(10).TextColor(muted).SingleLine().
-					Tooltip("智能分流  " + filepath.Join(a.engine.Store.Root, "flclash-split-runtime.yaml") +
-						"\n有线应急  " + filepath.Join(a.engine.Store.Root, "flclash-wired-runtime.yaml") +
+				ui.Text(c, strings.Join(flClashRuntimeNames(), " · ")).FontSize(10).TextColor(muted).SingleLine().
+					Tooltip("智能分流  " + filepath.Join(a.engine.Store.Root, flClashRuntimeName("split")) +
+						"\n有线应急  " + filepath.Join(a.engine.Store.Root, flClashRuntimeName("wired")) +
+						"\n仅无线    " + filepath.Join(a.engine.Store.Root, flClashRuntimeName("wifi")) +
 						"\n只加载动态运行配置，不修改 FlClash 的程序、订阅或节点文件。")
 			})
 			a.renderApplyPlan(c)
@@ -1302,7 +1303,7 @@ func (a *App) usageSummary() string {
 }
 
 func (a *App) proxyTunnelUp() bool {
-	return ResolveProxyTunnel(a.snapshot, a.appSettings).Online()
+	return ResolveProxyTunnel(a.engine.Store.Root, a.snapshot, a.appSettings).Online()
 }
 
 func statusColor(up bool) ui.Color {

@@ -215,7 +215,10 @@ type configurationContext struct {
 	Warnings []string
 }
 
-func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, effectiveMode string) (configurationContext, error) {
+// loadConfigurationContext reads the persisted inputs of an apply. repair is
+// false for previews: renaming a damaged route inventory there would forget the
+// routes this program still owns and leave them behind.
+func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, effectiveMode string, repair bool) (configurationContext, error) {
 	ctx := configurationContext{}
 	rules, err := (RouteRuleStore{Root: dataRoot}).Load()
 	if err != nil {
@@ -231,7 +234,11 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 	}
 	ctx.Settings = settings
 	ruleFakeRanges := flClashRuntimeFakeIPRangeValues(dataRoot, flClashRuntimeName(effectiveMode), settings.FakeIPRanges)
-	prepareDomainRouteRetention(snapshot, rules, loadProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes, ruleFakeRanges)
+	previousRoutes := peekProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes
+	if repair {
+		previousRoutes = loadProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes
+	}
+	prepareDomainRouteRetention(snapshot, rules, previousRoutes, ruleFakeRanges)
 	// Resolve through the live core when available. During a subscription reload
 	// the Windows resolver can fail for every rule at once while the controller
 	// already answers correctly; using the OS resolver here only produced a burst
@@ -259,7 +266,7 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 		Wired:      scheme.WiredName,
 		CompanyDNS: companyDNS,
 		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
-			return IsManagedProxyTunnelAdapter(snapshot, settings, adapter)
+			return IsManagedProxyTunnelAdapter(dataRoot, snapshot, settings, adapter)
 		}),
 		RouteRules:            enabledRouteRules(rules),
 		DirectDomains:         policy.DirectDomains,
@@ -279,21 +286,21 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 }
 
 func applyTransactionFiles() []string {
-	return []string{
+	files := []string{
 		proxyRoutesFileName,
 		routeRulesFileName,
 		forwardingGuardFileName,
 		ipv6EgressGuardFileName,
 		flClashAppliedRuntimeFileName,
-		"flclash-split-runtime.yaml",
-		"flclash-wired-runtime.yaml",
-		"flclash-wifi-runtime.yaml",
+	}
+	files = append(files, flClashRuntimeNames()...)
+	return append(files,
 		subscriptionCacheFileName,
 		subscriptionSourceFileName,
 		subscriptionPreviousFileName,
 		subscriptionPreviousIdentityFileName,
 		subscriptionPinFileName,
-	}
+	)
 }
 
 func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, forceSubscription bool, persistedMode string, forceFlClashReload bool) (ConfigurationSyncResult, error) {
@@ -309,10 +316,27 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		persisted = "split"
 	}
 	directOnly := effectiveModeDirect(persisted, result.EffectiveMode)
+	// Repair a damaged rules file here, where the apply owns the data directory,
+	// and tell the user their custom rules were replaced. Previews stay
+	// read-only and must not rename anything.
+	if _, rulesErr := (RouteRuleStore{Root: dataRoot}).Load(); errors.Is(rulesErr, errRouteRulesCorrupt) {
+		if _, repairErr := (RouteRuleStore{Root: dataRoot}).LoadOrRepair(); repairErr != nil {
+			return result, repairErr
+		}
+		result.Warnings = append(result.Warnings, "访问规则文件损坏，已恢复内置规则；请重新添加自定义规则")
+	}
+	if _, settingsErr := (AppSettingsStore{Root: dataRoot}).Load(); errors.Is(settingsErr, errAppSettingsCorrupt) {
+		// Same treatment as the rules file: an undecodable settings file must
+		// not block every apply, and the user has to learn about the reset.
+		if _, repairErr := (AppSettingsStore{Root: dataRoot}).Update(func(*AppSettings) error { return nil }); repairErr != nil {
+			return result, repairErr
+		}
+		result.Warnings = append(result.Warnings, "应用设置文件损坏，已恢复默认设置；请重新检查代理程序与 DNS 设置")
+	}
 	// The listener policy is switched while loading the new context. Keep the
 	// previous one so a failed apply restores the answers clients already use.
 	previousDNS, previousDNSRules, previousDNSCompany, hadManagedDNS := activeManagedDNSPolicy(dataRoot)
-	ctx, err := loadConfigurationContext(dataRoot, scheme, snapshot, result.EffectiveMode)
+	ctx, err := loadConfigurationContext(dataRoot, scheme, snapshot, result.EffectiveMode, true)
 	if err != nil {
 		return result, err
 	}
@@ -354,7 +378,9 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	}
 	ctx.Options.DirectOnly = directOnly
 	ctx.Options.ManagedDNS = ctx.Settings.ManagedDNS
-	result.ResolvedRules, result.Warnings = ctx.Resolved, ctx.Warnings
+	result.ResolvedRules = ctx.Resolved
+	// Append so the rules-repair notice recorded above survives.
+	result.Warnings = append(result.Warnings, ctx.Warnings...)
 	settings := ctx.Settings
 	previousMode := persistedMode
 	if previousMode == "" {

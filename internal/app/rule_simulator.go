@@ -38,11 +38,30 @@ func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Sna
 	}
 	// The simulation must describe the line that actually carries traffic,
 	// including the temporary wireless mode.
-	effectiveMode, _ := resolveEffectiveMode(dataRoot, scheme, snapshot, schemeSettingsOrDefault(dataRoot))
+	settings := schemeSettingsOrDefault(dataRoot)
+	effectiveMode, _ := resolveEffectiveMode(dataRoot, scheme, snapshot, settings)
 	direct := effectiveModeDirect(scheme.Mode, effectiveMode)
 	if result.Line == "" {
-		result.Line = "默认代理组"
-		result.ProxyGroup = "默认代理组"
+		// No Net Router rule matched, so the subscription's MATCH rule decides.
+		// Name the configured default group when the runtime still has it;
+		// otherwise say so instead of naming a group the subscription dropped.
+		// The subscription's MATCH rule decides unmatched traffic; the saved
+		// default group only seeds new rules and cannot stand in for it.
+		target := runtimeMatchTarget(dataRoot)
+		switch {
+		case strings.EqualFold(target, "DIRECT"):
+			result.Line = "直连"
+		case target != "" && isBuiltinRuleTarget(target):
+			result.Line = "拒绝（订阅默认）"
+		case target != "":
+			result.Line, result.ProxyGroup = target, target
+		default:
+			if group := strings.TrimSpace(settings.DefaultProxyGroup); group != "" && runtimeHasProxyGroup(dataRoot, group) {
+				result.Line, result.ProxyGroup = group, group
+			} else {
+				result.Line, result.ProxyGroup = "代理（订阅默认）", ""
+			}
+		}
 		result.Matched = "MATCH"
 		result.Note = "未命中 Net Router 自定义规则；订阅规则、当前节点选择和操作系统路由仍可能改变实际出口。"
 		if direct {
@@ -50,12 +69,17 @@ func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Sna
 			result.Note = "主线路优先的 MATCH,DIRECT 优先于订阅规则。"
 		}
 	}
+	// Proxy nodes are bound to a physical adapter by the generated runtime, so
+	// name the line that really carries the traffic instead of assuming that
+	// every proxy rule leaves through the wireless card.
+	proxyLine := result.Line != "" && result.Line != "直连"
 	if result.Adapter == "" || result.Adapter == "主线路" || result.Adapter == "无线线路" {
-		result.Adapter = scheme.WiredName
-		if effectiveMode == "wifi" {
+		if proxyLine {
+			result.Adapter = proxyUplinkName(scheme, effectiveMode)
+		} else if effectiveMode == "wifi" {
 			result.Adapter = scheme.WifiName
-		} else if !direct && (result.Line == "FlClash 代理" || result.ProxyGroup != "") {
-			result.Adapter = scheme.WifiName
+		} else {
+			result.Adapter = scheme.WiredName
 		}
 	}
 	return result
@@ -116,6 +140,9 @@ func simulateProcess(result *SimulationResult, dataRoot, input string) {
 			result.Line = "FlClash 代理"
 			result.ProxyGroup = program.ProxyGroup
 			result.Adapter = "无线线路"
+			if !runtimeHasProxyGroup(dataRoot, program.ProxyGroup) {
+				result.Note = "代理组 " + program.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+			}
 		}
 		return
 	}
@@ -145,6 +172,9 @@ func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopSch
 		if rule.Mode == "proxy" {
 			result.Line = "FlClash 代理"
 			result.ProxyGroup = rule.ProxyGroup
+			if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
+				result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+			}
 		}
 		return
 	}
@@ -155,7 +185,10 @@ func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopSch
 			return
 		}
 	}
-	rules, _ := (RouteRuleStore{Root: dataRoot}).Load()
+	rules, rulesErr := (RouteRuleStore{Root: dataRoot}).Load()
+	if rulesErr != nil {
+		result.Steps = append(result.Steps, "读取访问规则失败："+rulesErr.Error())
+	}
 	for _, rule := range rules {
 		if !rule.Enabled || rule.Kind != "domain" || !matchesDomain(domain, rule.Match) {
 			continue
@@ -194,10 +227,16 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 		if rule.Mode == "proxy" {
 			result.Line = "FlClash 代理"
 			result.ProxyGroup = rule.ProxyGroup
+			if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
+				result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+			}
 		}
 		return
 	}
-	rules, _ := (RouteRuleStore{Root: dataRoot}).Load()
+	rules, rulesErr := (RouteRuleStore{Root: dataRoot}).Load()
+	if rulesErr != nil {
+		result.Steps = append(result.Steps, "读取访问规则失败："+rulesErr.Error())
+	}
 	for _, rule := range rules {
 		if !rule.Enabled || rule.Kind != "ip" {
 			continue

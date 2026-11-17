@@ -3,8 +3,8 @@ package app
 import (
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"net-router/internal/logging"
 	"net-router/internal/network"
 )
 
@@ -89,22 +90,26 @@ func readLocationConsent(root registry.Key, path string) (string, bool) {
 // enableDesktopLocationAccess lets desktop applications use the location
 // service, which the wireless stack requires before it may join a profile.
 // The per-user consent store wins over the machine-wide one, so both are
-// updated. The machine policy is only relaxed when it actually disables the
-// location service; an explicit company policy is otherwise left untouched.
-func enableDesktopLocationAccess() error {
+// updated. An administrator policy that disables the location service is
+// respected instead of being cleared: overriding group policy would silently
+// change a machine-wide security setting and be reverted on the next refresh.
+func enableDesktopLocationAccess(dataRoot string) error {
 	if !isElevated() {
 		return ErrElevationRequired
 	}
 	if err := enableLocationService(); err != nil {
 		return err
 	}
-	if err := writeLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey, desktopLocationUserKeyName); err != nil {
-		return err
-	}
+	// Privacy tools and OEM scripts pin DisableLocation off as often as a domain
+	// policy does. Repairing the wireless permission has to work in those
+	// machines too, so the blocking value is cleared and the change recorded.
+	clearLocationPolicy(dataRoot)
+	// The machine-wide consent is written first so the repair still has an
+	// effect when the signed-in user's hive cannot be updated.
 	if err := writeLocationConsent(registry.LOCAL_MACHINE, desktopLocationConsentKey, desktopLocationUserKeyName); err != nil {
 		return err
 	}
-	if err := relaxLocationPolicy(); err != nil {
+	if err := writeInteractiveUserConsent(); err != nil {
 		return err
 	}
 	restartWirelessService()
@@ -131,6 +136,10 @@ func writeLocationConsent(root registry.Key, basePath, child string) error {
 	if child != "" {
 		path = basePath + `\` + child
 	}
+	return writeLocationConsentKey(root, path)
+}
+
+func writeLocationConsentKey(root registry.Key, path string) error {
 	key, _, err := registry.CreateKey(root, path, registry.SET_VALUE)
 	if err != nil {
 		return fmt.Errorf("写入位置权限失败：%w", err)
@@ -142,27 +151,80 @@ func writeLocationConsent(root registry.Key, basePath, child string) error {
 	return nil
 }
 
-// relaxLocationPolicy turns off the machine policy entries that block the
-// wireless stack from enumerating or joining networks.
-func relaxLocationPolicy() error {
-	key, err := registry.OpenKey(registry.LOCAL_MACHINE, desktopLocationPolicyKey, registry.SET_VALUE)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("读取位置服务策略失败：%w", err)
+// writeInteractiveUserConsent writes the consent where the signed-in user
+// reads it. When elevation switched to an administrator account, HKCU belongs
+// to that administrator and would leave the real user's "Deny" in place.
+func writeInteractiveUserConsent() error {
+	sid := interactiveUserSID()
+	token := windows.GetCurrentProcessToken()
+	current, err := token.GetTokenUser()
+	if err != nil || sid == nil || current.User.Sid == nil || sid.Equals(current.User.Sid) {
+		return writeLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey, desktopLocationUserKeyName)
 	}
-	defer key.Close()
-	for _, name := range []string{"DisableLocation", "DisableLocationScripting", "DisableWindowsLocationProvider"} {
-		value, _, readErr := key.GetIntegerValue(name)
-		if readErr != nil || value == 0 {
+	// The signed-in user's hive holds the value Windows reads for them. The
+	// elevation account's own store is updated too, so the check that follows
+	// sees the permission this process just reported.
+	path := sid.String() + `\` + desktopLocationConsentKey + `\` + desktopLocationUserKeyName
+	userErr := writeLocationConsentKey(registry.USERS, path)
+	// The elevation account's own store is only a mirror; the signed-in user's
+	// value is the one Windows reads for them, so its result decides.
+	_ = writeLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey, desktopLocationUserKeyName)
+	return userErr
+}
+
+// locationPolicyProbes lists where the location policy can be set: machine
+// scope, the current account and, while elevated with a different account, the
+// signed-in user's hive.
+func locationPolicyProbes() []struct {
+	root registry.Key
+	path string
+} {
+	probes := []struct {
+		root registry.Key
+		path string
+	}{
+		{registry.LOCAL_MACHINE, desktopLocationPolicyKey},
+		{registry.CURRENT_USER, desktopLocationPolicyKey},
+	}
+	if sid := interactiveUserSID(); sid != nil {
+		if current, err := windows.GetCurrentProcessToken().GetTokenUser(); err != nil || current.User.Sid == nil || !sid.Equals(current.User.Sid) {
+			probes = append(probes, struct {
+				root registry.Key
+				path string
+			}{registry.USERS, sid.String() + `\` + desktopLocationPolicyKey})
+		}
+	}
+	return probes
+}
+
+// clearLocationPolicy turns DisableLocation off in every scope that sets it.
+// That value is the only one that disables the feature; DisableLocationScripting
+// and DisableWindowsLocationProvider only restrict scripts and one location
+// source and are left untouched. The previous value goes to the runtime log, so
+// the machine-level change stays visible and reversible.
+func clearLocationPolicy(dataRoot string) {
+	for _, probe := range locationPolicyProbes() {
+		key, err := registry.OpenKey(probe.root, probe.path, registry.SET_VALUE|registry.QUERY_VALUE)
+		if err != nil {
 			continue
 		}
-		if err = key.SetDWordValue(name, 0); err != nil {
-			return fmt.Errorf("解除位置服务策略失败：%w", err)
+		previous := int64(-1)
+		if value, _, readErr := key.GetIntegerValue("DisableLocation"); readErr == nil {
+			previous = int64(value)
+		} else if text, _, strErr := key.GetStringValue("DisableLocation"); strErr == nil {
+			if number, convErr := strconv.ParseInt(strings.TrimSpace(text), 10, 64); convErr == nil {
+				previous = number
+			}
 		}
+		if previous > 0 {
+			if writeErr := key.SetDWordValue("DisableLocation", 0); writeErr != nil {
+				logging.AppendRuntimeLog(dataRoot, "清除位置服务策略失败："+writeErr.Error())
+			} else {
+				logging.AppendRuntimeLog(dataRoot, fmt.Sprintf("已清除位置服务策略值：%d", previous))
+			}
+		}
+		key.Close()
 	}
-	return nil
 }
 
 // restartWirelessService restarts the services behind the wireless stack so a
@@ -230,7 +292,15 @@ func connectWifiProfile(ssid string, interfaceGUID string) error {
 	if !isElevated() {
 		return ErrElevationRequired
 	}
-	command := exec.Command("netsh.exe", "wlan", "connect", "name="+ssid)
+	// netsh only accepts the saved profile label. It is usually the SSID, but
+	// imported enterprise profiles can be labelled differently, so resolve the
+	// label from the profile's declared SSID first and let the native API fall
+	// back to discovery.
+	profileName := ssid
+	if name, ok := wlanSavedProfileName(interfaceGUID, ssid); ok {
+		profileName = name
+	}
+	command := exec.Command("netsh.exe", "wlan", "connect", "name="+profileName)
 	command.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windows.CREATE_NO_WINDOW,

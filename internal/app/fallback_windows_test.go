@@ -23,7 +23,7 @@ func TestProxyTunnelResolution(t *testing.T) {
 		{"configured missing", network.Adapter{ID: "tun", Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}}, AppSettings{ProxyTunnelInterface: "missing"}, ProxyTunnelOffline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ResolveProxyTunnel(network.Snapshot{Adapters: []network.Adapter{tc.adapter}}, tc.settings)
+			got := ResolveProxyTunnel("", network.Snapshot{Adapters: []network.Adapter{tc.adapter}}, tc.settings)
 			if got.State != tc.want {
 				t.Fatalf("got=%+v want=%s", got, tc.want)
 			}
@@ -34,7 +34,7 @@ func TestProxyTunnelResolution(t *testing.T) {
 func TestProxyTunnelConfiguredDuplicateNamePrefersOnline(t *testing.T) {
 	snapshot := network.Snapshot{Adapters: []network.Adapter{{ID: "first", Name: "tunnel"}, {ID: "second", Name: "tunnel", Up: true, LUID: 42}}}
 	for _, value := range []string{"tunnel", "SECOND", "42"} {
-		got := ResolveProxyTunnel(snapshot, AppSettings{ProxyTunnelInterface: value})
+		got := ResolveProxyTunnel("", snapshot, AppSettings{ProxyTunnelInterface: value})
 		if !got.Online() || got.Adapter.ID != "second" {
 			t.Fatalf("%s: %+v", value, got)
 		}

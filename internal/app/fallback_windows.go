@@ -1,10 +1,16 @@
 package app
 
 import (
+	"errors"
+	"fmt"
 	"net-router/internal/network"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // ProxyTunnelState keeps "we could not identify the tunnel" apart from "the
@@ -34,18 +40,96 @@ func (r ProxyTunnelResolution) Online() bool { return r.State == ProxyTunnelOnli
 // ResolveProxyTunnel locates the proxy tunnel without relying on any vendor
 // name. A configured interface wins; otherwise a tunnel-type adapter whose
 // addresses overlap the effective fake-IP ranges is treated as the managed
-// tunnel. When several adapters share that identity the first online one wins.
-func ResolveProxyTunnel(snapshot network.Snapshot, settings AppSettings) ProxyTunnelResolution {
+// tunnel. The ranges include the ones declared by the generated runtime files,
+// so a subscription that moves them is still recognised; pass an empty dataRoot
+// when no runtime is available. When several adapters share that identity the
+// first online one wins.
+func ResolveProxyTunnel(dataRoot string, snapshot network.Snapshot, settings AppSettings) ProxyTunnelResolution {
 	if configured := strings.TrimSpace(settings.ProxyTunnelInterface); configured != "" {
 		return resolveConfiguredProxyTunnel(snapshot, configured)
 	}
-	return inferProxyTunnel(snapshot, settings.FakeIPRanges)
+	ranges := append([]string(nil), settings.FakeIPRanges...)
+	if strings.TrimSpace(dataRoot) != "" {
+		ranges = append(ranges, runtimeFakeIPRanges(dataRoot)...)
+	}
+	return inferProxyTunnel(snapshot, ranges)
+}
+
+var (
+	runtimeFakeIPMu       sync.Mutex
+	runtimeFakeIPKey      string
+	runtimeFakeIPValue    []string
+	runtimeFakeIPComplete bool
+	runtimeFakeIPAt       time.Time
+)
+
+// runtimeFakeIPIncompleteTTL bounds how long a partial read is reused: a file
+// locked by another process is retried soon, while repeated status renders in
+// between do not re-parse every profile.
+const runtimeFakeIPIncompleteTTL = 30 * time.Second
+
+// maxRuntimeProfileSize stops a corrupted or replaced runtime from being parsed
+// again on every render. Generated runtimes are slightly larger than the 16 MB
+// subscription limit, so the cap leaves room for rules and exclusions.
+const maxRuntimeProfileSize = 32 << 20
+
+// runtimeFakeIPRanges caches the fake-ip-range of the active runtime files.
+// Status text asks for it on every render, and parsing full profiles each time
+// would be wasteful; the cache is keyed by path, size and mtime. Only the
+// runtime the program last loaded is read: a leftover file from another mode
+// must not widen the identity of the managed tunnel.
+func runtimeFakeIPRanges(dataRoot string) []string {
+	names := activeFlClashRuntimeNames(dataRoot)
+	key := dataRoot
+	for _, name := range names {
+		key += "|" + name
+		if info, err := os.Stat(filepath.Join(dataRoot, name)); err == nil {
+			key += fmt.Sprintf(":%d:%d", info.Size(), info.ModTime().UnixNano())
+		} else {
+			key += ":-"
+		}
+	}
+	runtimeFakeIPMu.Lock()
+	defer runtimeFakeIPMu.Unlock()
+	if key == runtimeFakeIPKey && (runtimeFakeIPComplete || time.Since(runtimeFakeIPAt) < runtimeFakeIPIncompleteTTL) {
+		return append([]string(nil), runtimeFakeIPValue...)
+	}
+	values := []string{}
+	complete := true
+	for _, name := range names {
+		path := filepath.Join(dataRoot, name)
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				complete = false
+			}
+			continue
+		}
+		if info.Size() <= 0 || info.Size() > maxRuntimeProfileSize {
+			complete = false
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			complete = false
+			continue
+		}
+		expected, err := parseFlClashExpectedRuntime(raw)
+		if err != nil {
+			complete = false
+			continue
+		}
+		values = flClashFakeIPRangeValues(expected, values)
+	}
+	runtimeFakeIPKey, runtimeFakeIPValue = key, values
+	runtimeFakeIPComplete, runtimeFakeIPAt = complete, time.Now()
+	return append([]string(nil), values...)
 }
 
 // IsManagedProxyTunnelAdapter reports whether adapter is the tunnel this
 // program manages, so callers can describe or exempt it without matching names.
-func IsManagedProxyTunnelAdapter(snapshot network.Snapshot, settings AppSettings, adapter network.Adapter) bool {
-	resolved := ResolveProxyTunnel(snapshot, settings)
+func IsManagedProxyTunnelAdapter(dataRoot string, snapshot network.Snapshot, settings AppSettings, adapter network.Adapter) bool {
+	resolved := ResolveProxyTunnel(dataRoot, snapshot, settings)
 	if !resolved.Online() {
 		return false
 	}
@@ -205,7 +289,7 @@ func resolveEffectiveMode(dataRoot string, scheme DesktopScheme, snapshot networ
 	if !profileConfigured(scheme) {
 		return scheme.Mode, ""
 	}
-	tunnel := ResolveProxyTunnel(snapshot, settings)
+	tunnel := ResolveProxyTunnel(dataRoot, snapshot, settings)
 	switch tunnel.State {
 	case ProxyTunnelOffline:
 		return "wired", "代理隧道不可用"

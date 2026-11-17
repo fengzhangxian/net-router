@@ -27,7 +27,7 @@ Windows 双线路路由管理工具，基于 Go 与 MyGo，提供深色毛玻璃
 
 在本私有仓库的 Releases 页面下载 Windows amd64 安装程序。安装后选择网卡，配置订阅地址或本地 YAML，并填写 FlClash Controller 地址与密钥（也支持读取本机 Controller 设置）。保存并应用方案。
 
-修改 Windows 路由、网卡参数和注册自动应用任务需要管理员权限。启用开机应用后，登录 Windows 约 20 秒启动到托盘并应用保存的方案；主窗口默认不弹出。
+程序以管理员权限运行：可执行文件清单声明 `requireAdministrator`，每次启动由 UAC 确认；安装与卸载同样请求管理员权限。请使用管理员账户登录系统。标准用户账户无法直接启动程序；以其他账户凭据提权时，数据目录跟随提权后的账户。启用开机应用后，登录 Windows 约 20 秒启动到托盘并应用保存的方案；主窗口默认不弹出，计划任务在管理员账户下取得最高权限。
 
 DNS 可在独立菜单中配置。自动模式使用选定网卡下发的 IPv4 DNS；手动模式支持 IPv4 地址、`https://`（DoH）、`tls://`（DoT）和 `tcp://`（TCP DNS），URL 每行一个，线路由程序绑定，无需填写 `#DIRECT` 或网卡后缀。普通 DNS 查询受网络限制时，可将公网解析改用可达的 DoH 服务。内部域名应继续使用指定的内部 DNS，并开启“直连解析遵循订阅中的域名 DNS 策略”，避免直连时绕过域名策略再次解析。加密 DNS 仍会采用上游返回的地址；若上游发布了不可达的内网地址，应修正 DNS 记录或内网路由，“域名地址”只用于确有固定入口的站点，填写的地址优先于订阅与受管 DNS 的结果。
 
@@ -52,12 +52,15 @@ Net Router 只管理自己的配置目录，通过公开 Controller 接口加载
 应用入口为 `cmd/net-router/main.go`，MyGo 从 `mygo.json` 中的 `main` 字段读取该入口。
 
 ```powershell
+go generate ./cmd/net-router
 go test -count=1 ./...
 go run github.com/egoist/mygo/cmd/mygo vet .
 go run github.com/egoist/mygo/cmd/mygo build -o installer-dist .
 ```
 
-直接启动源码可使用 `go run ./cmd/net-router`；生成图标使用 `go run ./cmd/icon`，两者都从工程根目录执行。
+`go generate ./cmd/net-router` 由 `cmd/winres` 写入 `rsrc_windows_amd64.syso`：应用图标、版本信息和声明管理员权限的清单。MyGo 在主包自带 `.syso` 时改用该资源，因此修改 `assets/icon.png` 或 `mygo.json` 中的版本后需要重新生成；生成文件属于构建产物，不进入仓库。
+
+直接启动源码可使用 `go run ./cmd/net-router`，同样会请求管理员权限；生成图标使用 `go run ./cmd/icon`，两者都从工程根目录执行。
 
 MyGo 构建会生成应用 EXE 和 NSIS 安装程序。发行附件附带 SHA-256 校验文件。
 

@@ -29,3 +29,7 @@
 !/cmd/net-router/
 /cmd/net-router/*
 !/cmd/net-router/main.go
+!/cmd/winres/
+/cmd/winres/*
+!/cmd/winres/main.go
+!/cmd/winres/THIRD_PARTY_NOTICES.md

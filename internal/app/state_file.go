@@ -17,7 +17,9 @@ const stateFileVersion = 1
 var errStateQuarantined = errors.New("状态文件已隔离")
 
 func quarantineStateFile(path string) (string, error) {
-	destination := fmt.Sprintf("%s.corrupt-%s", path, time.Now().Format("20060102-150405"))
+	// Nanosecond precision keeps two damaged copies found in the same second
+	// from overwriting each other's evidence.
+	destination := fmt.Sprintf("%s.corrupt-%s", path, time.Now().Format("20060102-150405.000000000"))
 	if err := os.Rename(path, destination); err != nil {
 		return "", err
 	}

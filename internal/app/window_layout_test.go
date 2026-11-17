@@ -241,6 +241,11 @@ func TestSaveWindowStatePreservesOtherPreferences(t *testing.T) {
 	settings.HighContrastBackground = true
 	settings.UIOverlayOpacity = 0.6
 	settings.UITheme = "ocean"
+	// Window saves merge into the on-disk settings, so seed disk first, as the
+	// real settings form does.
+	if err = (AppSettingsStore{Root: root}).Save(settings); err != nil {
+		t.Fatal(err)
+	}
 	a.appSettings = settings
 	a.saveWindowState(mygo.Rectangle{X: -20, Y: 30, Width: 1300, Height: 850})
 	saved, err := (AppSettingsStore{Root: root}).Load()
@@ -361,11 +366,17 @@ func TestHighContrastOptionPersistsWithoutChangingTransparency(t *testing.T) {
 	setHighContrastRendering(false)
 	root := t.TempDir()
 	a := newApp(Engine{Store: Store{Root: root}})
-	seeded, err := (AppSettingsStore{Root: root}).Load()
+	store := AppSettingsStore{Root: root}
+	seeded, err := store.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
 	seeded.ConfigurationHistoryLimit = 137
+	// Appearance saves merge into the on-disk settings, so the seeded value must
+	// be persisted rather than kept only in memory.
+	if err = store.Save(seeded); err != nil {
+		t.Fatal(err)
+	}
 	a.appSettings = seeded
 	a.uiOpacity = 0.35
 	a.uiTheme = "nebula"

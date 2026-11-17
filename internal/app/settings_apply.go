@@ -31,15 +31,18 @@ func (a *App) saveDNSSettings() {
 	a.operation(operationDNS, "保存并应用 DNS", func() error {
 		var settings AppSettings
 		err := a.networkRunner.Do("保存 DNS", func() error {
-			var loadErr error
-			settings, loadErr = a.appSettingsStore.Load()
-			if loadErr == nil {
-				settings.DNS = &dns
-				if loadErr = a.saveConfigurationHistoryBeforeApplyLocked("DNS 设置"); loadErr == nil {
-					loadErr = a.appSettingsStore.Save(settings)
-				}
+			if err := a.saveConfigurationHistoryBeforeApplyLocked("DNS 设置"); err != nil {
+				return err
 			}
-			return loadErr
+			updated, err := a.appSettingsStore.Update(func(current *AppSettings) error {
+				current.DNS = &dns
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			settings = updated
+			return nil
 		})
 		if err != nil {
 			return err

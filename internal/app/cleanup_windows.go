@@ -77,7 +77,11 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 	}
 	if restored, metricErr := restoreOriginalMetric(dataRoot, snapshot); metricErr != nil {
 		report.Errors = append(report.Errors, metricErr.Error())
-		errs = append(errs, metricErr)
+		// A skipped restore is reported but never fails the cleanup: the other
+		// steps already ran, and an uninstall must not abort on a damaged backup.
+		if !errors.Is(metricErr, errMetricRestoreSkipped) {
+			errs = append(errs, metricErr)
+		}
 	} else {
 		report.MetricRestored = restored
 	}
@@ -130,13 +134,21 @@ func holdSharedNetworkResources(action string) (func(), error) {
 	}, nil
 }
 
+var errMetricRestoreSkipped = errors.New("已跳过网卡跃点还原")
+
 // restoreOriginalMetric puts the wired adapter back to the metric it had
 // before Net Router first changed it. Metric backups are saved before every
 // change, so the oldest one per adapter holds the user's original value.
 func restoreOriginalMetric(dataRoot string, snapshot network.Snapshot) (bool, error) {
-	backups, err := (Store{Root: dataRoot}).List()
+	backups, skipped, err := (Store{Root: dataRoot}).Inventory()
 	if err != nil {
 		return false, err
+	}
+	if skipped > 0 {
+		// The original value is read from the oldest backup, so a missing entry
+		// would make the next-oldest value look original. Leave the metric alone
+		// rather than write a value the user never had, and say why.
+		return false, fmt.Errorf("%w：有 %d 个备份无法读取", errMetricRestoreSkipped, skipped)
 	}
 	original := map[string]Backup{}
 	latest := map[string]Backup{}

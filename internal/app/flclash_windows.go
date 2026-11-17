@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
@@ -49,6 +50,11 @@ func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (built
 	if err != nil {
 		return builtFlClashProfile{}, fmt.Errorf("读取代理配置失败：%w", err)
 	}
+	// Accept files saved as UTF-16 or in the system ANSI code page, not only
+	// UTF-8, before parsing endpoints and transforming the profile.
+	if needsProfileNormalization(raw) {
+		raw = normalizeProfileYAML(raw)
+	}
 	endpoints := []string{}
 	if options.Mode == "split" || options.Mode == "wifi" {
 		options, endpoints = includeProxyEndpoints(options, raw, dataRoot)
@@ -70,6 +76,70 @@ func flClashRuntimeName(mode string) string {
 	default:
 		return "flclash-split-runtime.yaml"
 	}
+}
+
+// flClashRuntimeNames lists every runtime file the program may generate. New
+// modes must be added here so status text, conflict detection and the
+// fake-IP range cache keep reading all of them.
+func flClashRuntimeNames() []string {
+	return []string{flClashRuntimeName("split"), flClashRuntimeName("wired"), flClashRuntimeName("wifi")}
+}
+
+func isFlClashRuntimeName(name string) bool {
+	for _, candidate := range flClashRuntimeNames() {
+		if candidate == name {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	appliedRuntimeMu    sync.Mutex
+	appliedRuntimeKey   string
+	appliedRuntimeValue string
+)
+
+// appliedFlClashRuntimeName returns the runtime the program last loaded. It is
+// read without repairing, and cached by size and mtime: status text calls it on
+// every render.
+func appliedFlClashRuntimeName(dataRoot string) string {
+	path := filepath.Join(dataRoot, flClashAppliedRuntimeFileName)
+	key := path
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		return ""
+	}
+	key += fmt.Sprintf(":%d:%d", info.Size(), info.ModTime().UnixNano())
+	appliedRuntimeMu.Lock()
+	defer appliedRuntimeMu.Unlock()
+	if key == appliedRuntimeKey {
+		return appliedRuntimeValue
+	}
+	value := ""
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		var state flClashAppliedRuntimes
+		if json.Unmarshal(raw, &state) == nil && state.Version == 1 && isFlClashRuntimeName(state.CurrentRuntime) {
+			value = state.CurrentRuntime
+		}
+	}
+	appliedRuntimeKey, appliedRuntimeValue = key, value
+	return value
+}
+
+// activeFlClashRuntimeNames returns the runtime files that describe what the
+// program is running: the recorded one, or every known name when no record
+// exists or the recorded file is gone. A leftover runtime from another mode
+// must not feed identity decisions such as the fake-IP range, but a missing
+// record cannot be allowed to blank the answer either.
+func activeFlClashRuntimeNames(dataRoot string) []string {
+	if name := appliedFlClashRuntimeName(dataRoot); name != "" {
+		if _, err := os.Stat(filepath.Join(dataRoot, name)); err == nil {
+			return []string{name}
+		}
+	}
+	return flClashRuntimeNames()
 }
 
 func generateFlClashProfile(dataRoot, source string, options ProfileOptions) (ProfileSummary, []string, error) {

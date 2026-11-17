@@ -99,6 +99,15 @@ func (t *applyTransaction) save() error {
 	return saveVersionedState(filepath.Join(t.root, applyJournalFileName), t.state)
 }
 
+// saveBestEffort records a journal write failure instead of discarding it.
+// These writes happen on failure and rollback paths, where a silently lost
+// journal update would make the next startup replay an outdated transaction.
+func (t *applyTransaction) saveBestEffort(stage string) {
+	if err := t.save(); err != nil {
+		logging.AppendRuntimeLog(t.root, "事务日志保存失败（"+stage+"）："+err.Error())
+	}
+}
+
 func (t *applyTransaction) Step(name string, fn func() error) error {
 	record := applyStepRecord{Name: name, Status: "running", StartedAt: time.Now().Format(time.RFC3339)}
 	t.state.Steps = append(t.state.Steps, record)
@@ -113,7 +122,7 @@ func (t *applyTransaction) Step(name string, fn func() error) error {
 		// Keep the stage name, error type and short reason for diagnosis, but
 		// never persist a controller secret or tokenized URL in the journal.
 		t.state.Steps[index].Detail = logging.RedactSensitive(err.Error())
-		_ = t.save()
+		t.saveBestEffort("步骤失败")
 		return err
 	}
 	t.state.Steps[index].Status = "ok"
@@ -199,7 +208,7 @@ func (t *applyTransaction) Rollback(cause error) error {
 		t.state.Result = "rollback-failed"
 	}
 	t.state.FinishedAt = time.Now().Format(time.RFC3339)
-	_ = t.save()
+	t.saveBestEffort("回滚结束")
 	// A rolled-back transaction no longer needs its backup. Prune here too,
 	// or a sync that keeps failing would pile up one directory per retry.
 	pruneApplyBackups(t.root)

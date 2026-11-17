@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -90,15 +91,15 @@ func downloadSubscription(rawURL string) ([]byte, error) {
 	if len(raw) > 16*1024*1024 {
 		return nil, errors.New("订阅文件超过 16 MB")
 	}
-	raw = bytes.TrimSpace(raw)
-	if validProfileYAML(raw) {
+	raw = normalizeProfileYAML(raw)
+	if parsableProfileYAML(raw) {
 		return raw, nil
 	}
 	decoded, err := base64.StdEncoding.DecodeString(string(raw))
 	if err != nil {
 		decoded, err = base64.RawStdEncoding.DecodeString(string(raw))
 	}
-	if err == nil && validProfileYAML(decoded) {
+	if err == nil && parsableProfileYAML(decoded) {
 		return decoded, nil
 	}
 	return nil, errors.New("订阅内容不是 Mihomo / FlClash YAML，也不是可识别的 Base64 配置")
@@ -109,7 +110,71 @@ func transientNetworkError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func validProfileYAML(raw []byte) bool {
+// normalizeProfileYAML accepts a profile saved by any Windows editor or served
+// by a subscription with a legacy charset. A UTF-16 byte stream is converted
+// first, so later byte-oriented callers always see UTF-8. Encoded text is
+// accepted only when it parses as a profile and carries no replacement or
+// control characters: a wrong code page usually leaves one of them behind, and
+// silently accepting its output would ship mojibake node names.
+// needsProfileNormalization reports whether the bytes may need an encoding
+// conversion. Plain UTF-8 without NUL bytes needs none, which avoids parsing
+// the whole document just to prove that on every generate and preview.
+func needsProfileNormalization(raw []byte) bool {
+	return !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0
+}
+
+func normalizeProfileYAML(raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return trimmed
+	}
+	if text, ok := decodeUTF16(trimmed); ok {
+		candidate := bytes.TrimSpace([]byte(text))
+		if parsableProfileYAML(candidate) {
+			return candidate
+		}
+	}
+	if parsableProfileYAML(trimmed) {
+		return trimmed
+	}
+	candidates := []func([]byte) (string, bool){
+		func(value []byte) (string, bool) { return decodeCodePage(value, codePageANSI) },
+		func(value []byte) (string, bool) { return decodeCodePage(value, codePageOEM) },
+	}
+	for _, decode := range candidates {
+		text, ok := decode(trimmed)
+		if !ok {
+			continue
+		}
+		candidate := bytes.TrimSpace([]byte(text))
+		if plausibleProfileText(candidate) && parsableProfileYAML(candidate) {
+			return candidate
+		}
+	}
+	return trimmed
+}
+
+// plausibleProfileText rejects decodings that plainly produced replacement or
+// control characters; that is the usual signature of a wrong code page.
+func plausibleProfileText(text []byte) bool {
+	for _, r := range string(text) {
+		switch {
+		case r == utf8.RuneError:
+			return false
+		case r < 0x20 && r != '\n' && r != '\r' && r != '\t':
+			return false
+		case r == 0x7f:
+			return false
+		case r >= 0x80 && r <= 0x9f:
+			return false
+		}
+	}
+	return true
+}
+
+// parsableProfileYAML reports whether the bytes are a UTF-8 Mihomo/FlClash
+// profile. It never converts encodings; normalizeProfileYAML owns that.
+func parsableProfileYAML(raw []byte) bool {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return false
 	}

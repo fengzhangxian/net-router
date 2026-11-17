@@ -118,7 +118,7 @@ func ReconcileNetworkRoutes(dataRoot string, snapshot network.Snapshot, wifi, wi
 	if err := requireNetworkResourceWriter(); err != nil {
 		return err
 	}
-	rules, err := (RouteRuleStore{Root: dataRoot}).Load()
+	rules, err := (RouteRuleStore{Root: dataRoot}).LoadOrRepair()
 	if err != nil {
 		return err
 	}

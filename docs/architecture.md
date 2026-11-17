@@ -23,10 +23,13 @@
 测试文件与实现相邻。现有应用测试继续覆盖网络规划与存储调用边界。统一从仓库根执行：
 
 ```powershell
+go generate ./cmd/net-router
 go test -count=1 ./...
 go run github.com/egoist/mygo/cmd/mygo vet .
 go run github.com/egoist/mygo/cmd/mygo build -o installer-dist .
 ```
+
+`go generate ./cmd/net-router` 由 `cmd/winres` 生成 `rsrc_windows_amd64.syso`，包含图标、版本信息和声明 `requireAdministrator` 的清单。MyGo 默认自行生成这些资源，其清单不含执行级别；主包存在自备 `.syso` 时 MyGo 改用应用资源，据此实现每次启动即管理员。`assets/installer.nsh` 把安装器与卸载器同样设为管理员：未提权进程对这类可执行文件调用 `CreateProcess` 会返回 740，完成页启动应用与卸载时执行 `--cleanup` 都会失败。生成文件不进入仓库，图标或版本变更后需重新生成。管理员权限改变了两处既有行为：标准用户账户无法启动程序，开机自动应用的计划任务也只在管理员账户下取得最高权限；以其他账户凭据提权时数据目录跟随该账户。
 
 `mygo.json` 的 `main` 指向 `./cmd/net-router`。资源由 `assets/embed.go` 嵌入，图标工具仍从根目录读取 `assets`。安装后仍使用 `%APPDATA%\Net Router`；工程目录下运行时的数据目录探测逻辑保持原样。
 
@@ -78,4 +81,4 @@ Mihomo 自上而下匹配 `nameserver-policy`，因此生成时把 `geosite:`、
 
 ## 版本与本机文件
 
-当前版本为 `0.9.0`。`mygo.json`、`internal/app/version.go` 和发行产物版本需要同步修改。`.gitignore` 按源码目录放行，持续排除订阅、凭据、诊断数据、工具链、第三方源码副本和构建产物。
+当前版本为 `0.9.1`。`mygo.json`、`internal/app/version.go` 和发行产物版本需要同步修改。`.gitignore` 按源码目录放行，持续排除订阅、凭据、诊断数据、工具链、第三方源码副本和构建产物。

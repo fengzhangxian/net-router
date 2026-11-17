@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf16"
+	"unsafe"
 )
 
 const startupTaskName = "NetRouter-AutoApply"
@@ -61,23 +62,10 @@ func startupTaskEnabledXML(raw []byte) (bool, error) {
 }
 
 func startupTaskStateXML(raw []byte, startup WindowsStartup) (bool, bool, error) {
-	if bytes.HasPrefix(raw, []byte{0xff, 0xfe}) || (len(raw) > 1 && raw[1] == 0) {
-		raw = bytes.TrimPrefix(raw, []byte{0xff, 0xfe})
-		if len(raw)%2 != 0 {
-			return false, false, errors.New("计划任务 XML 编码不完整")
-		}
-		units := make([]uint16, len(raw)/2)
-		for i := range units {
-			units[i] = binary.LittleEndian.Uint16(raw[i*2:])
-		}
-		raw = []byte(string(utf16.Decode(units)))
+	raw, err := decodeTaskXML(raw)
+	if err != nil {
+		return false, false, err
 	}
-	// Only XML structure and the ASCII Enabled value are used. schtasks can
-	// emit OEM/ANSI metadata despite a UTF-16 declaration; normalize invalid
-	// metadata bytes without guessing a process-dependent code page.
-	raw = bytes.ToValidUTF8(raw, []byte{0xef, 0xbf, 0xbd})
-	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
-	raw = bytes.ReplaceAll(raw, []byte("UTF-16"), []byte("UTF-8"))
 	var task struct {
 		XMLName xml.Name `xml:"Task"`
 		Enabled *bool    `xml:"Settings>Enabled"`
@@ -99,6 +87,44 @@ func startupTaskStateXML(raw []byte, startup WindowsStartup) (bool, bool, error)
 	return enabled, matches, nil
 }
 
+// decodeTaskXML turns schtasks output into UTF-8 text that encoding/xml can
+// read. Only XML structure and ASCII values are used, so invalid metadata bytes
+// are replaced instead of guessing a process-dependent code page.
+func decodeTaskXML(raw []byte) ([]byte, error) {
+	if bytes.HasPrefix(raw, []byte{0xff, 0xfe}) || (len(raw) > 1 && raw[1] == 0) {
+		raw = bytes.TrimPrefix(raw, []byte{0xff, 0xfe})
+		if len(raw)%2 != 0 {
+			return nil, errors.New("计划任务 XML 编码不完整")
+		}
+		units := make([]uint16, len(raw)/2)
+		for i := range units {
+			units[i] = binary.LittleEndian.Uint16(raw[i*2:])
+		}
+		raw = []byte(string(utf16.Decode(units)))
+	}
+	raw = bytes.ToValidUTF8(raw, []byte{0xef, 0xbf, 0xbd})
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+	return bytes.ReplaceAll(raw, []byte("UTF-16"), []byte("UTF-8")), nil
+}
+
+// startupTaskUserID returns the account the task was registered for. A task
+// created for the elevation account instead of the signed-in user must be
+// rebuilt, so the caller cannot treat a matching command line as final.
+func startupTaskUserID(raw []byte) string {
+	text, err := decodeTaskXML(raw)
+	if err != nil {
+		return ""
+	}
+	var task struct {
+		XMLName xml.Name `xml:"Task"`
+		UserID  string   `xml:"Principals>Principal>UserId"`
+	}
+	if xml.Unmarshal(text, &task) != nil {
+		return ""
+	}
+	return strings.TrimSpace(task.UserID)
+}
+
 func (s WindowsStartup) SetEnabled(enabled bool) error {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		return ErrElevationRequired
@@ -116,13 +142,22 @@ func (s WindowsStartup) SetEnabled(enabled bool) error {
 			return parseErr
 		}
 		if matches {
-			if currentlyEnabled {
+			// A task registered for the elevation account instead of the user who
+			// signs in never fires; rebuild it rather than reporting success.
+			owner := startupTaskUserID(raw)
+			wanted := ""
+			if sid := interactiveUserSID(); sid != nil {
+				wanted = sid.String()
+			}
+			if wanted == "" || sameAccount(owner, wanted) {
+				if currentlyEnabled {
+					return nil
+				}
+				if err := setStartupTaskEnabled(true); err != nil {
+					return err
+				}
 				return nil
 			}
-			if err := setStartupTaskEnabled(true); err != nil {
-				return err
-			}
-			return nil
 		}
 	}
 	content, err := s.taskXMLContent()
@@ -174,10 +209,12 @@ func (s WindowsStartup) taskXMLContent() (string, error) {
 	if err := os.MkdirAll(s.DataDir, 0700); err != nil {
 		return "", err
 	}
-	token := windows.GetCurrentProcessToken()
-	user, err := token.GetTokenUser()
-	if err != nil || user.User.Sid == nil {
-		return "", fmt.Errorf("读取当前用户 SID 失败：%w", err)
+	// The task must belong to the user who signs in, not to the account that
+	// happened to approve elevation. Otherwise a standard user who elevates
+	// with an administrator's credentials gets a task that never fires.
+	sid := interactiveUserSID()
+	if sid == nil {
+		return "", errors.New("读取登录用户 SID 失败")
 	}
 	esc := xmlText
 	content := `<?xml version="1.0" encoding="UTF-16"?>
@@ -188,13 +225,13 @@ func (s WindowsStartup) taskXMLContent() (string, error) {
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
-      <UserId>` + esc(user.User.Sid.String()) + `</UserId>
+      <UserId>` + esc(sid.String()) + `</UserId>
       <Delay>PT20S</Delay>
     </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>` + esc(user.User.Sid.String()) + `</UserId>
+      <UserId>` + esc(sid.String()) + `</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>
@@ -225,6 +262,200 @@ func (s WindowsStartup) taskXMLContent() (string, error) {
   </Actions>
 </Task>`
 	return content, nil
+}
+
+// interactiveUserSID returns the SID of the user signed in to this session.
+// When elevation switched the process to another account (a standard user
+// entering administrator credentials), the process token is not the identity
+// that logs on, so the session shell's token is preferred. The console session
+// is only a fallback: over RDP, or after a fast user switch, it belongs to a
+// different person.
+func interactiveUserSID() *windows.SID {
+	ownSession := windows.WTSGetActiveConsoleSessionId()
+	var processSession uint32
+	if windows.ProcessIdToSessionId(uint32(os.Getpid()), &processSession) == nil {
+		ownSession = processSession
+	}
+	if session := ownSession; session != 0xFFFFFFFF {
+		if sid := consoleSessionUserSID(session); sid != nil {
+			return sid
+		}
+		// Opening another account's process needs a privilege an elevated
+		// administrator token does not enable by default, which is exactly the
+		// standard-user-elevation case. The WTS API answers without it.
+		if sid := accountNameSID(sessionUserName(session)); sid != nil {
+			return sid
+		}
+	}
+	if session := windows.WTSGetActiveConsoleSessionId(); session != 0xFFFFFFFF && session != ownSession {
+		if sid := consoleSessionUserSID(session); sid != nil {
+			return sid
+		}
+		if sid := accountNameSID(sessionUserName(session)); sid != nil {
+			return sid
+		}
+	}
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil || user.User.Sid == nil {
+		return nil
+	}
+	return user.User.Sid
+}
+
+var (
+	wtsapiDLL                      = windows.NewLazySystemDLL("wtsapi32.dll")
+	procWTSQuerySessionInformation = wtsapiDLL.NewProc("WTSQuerySessionInformationW")
+	procWTSFreeMemory              = wtsapiDLL.NewProc("WTSFreeMemory")
+)
+
+const (
+	wtsUserName   = 5
+	wtsDomainName = 7
+)
+
+// sessionUserName returns "DOMAIN\user" for the session, read through the WTS
+// API. It works for another user's session without a process handle, so the
+// signed-in account is still identified when elevation switched accounts.
+func sessionUserName(sessionID uint32) string {
+	if sessionID == 0xFFFFFFFF {
+		return ""
+	}
+	for _, proc := range []*windows.LazyProc{procWTSQuerySessionInformation, procWTSFreeMemory} {
+		if err := proc.Find(); err != nil {
+			return ""
+		}
+	}
+	query := func(class uint32) string {
+		var buffer *uint16
+		var size uint32
+		result, _, _ := procWTSQuerySessionInformation.Call(
+			0, uintptr(sessionID), uintptr(class),
+			uintptr(unsafe.Pointer(&buffer)), uintptr(unsafe.Pointer(&size)),
+		)
+		if result == 0 || buffer == nil {
+			return ""
+		}
+		defer procWTSFreeMemory.Call(uintptr(unsafe.Pointer(buffer)))
+		return strings.TrimSpace(windows.UTF16PtrToString(buffer))
+	}
+	name := query(wtsUserName)
+	if name == "" {
+		return ""
+	}
+	if domain := query(wtsDomainName); domain != "" {
+		return domain + `\` + name
+	}
+	return name
+}
+
+// accountNameSID resolves an account name to its SID.
+func accountNameSID(account string) *windows.SID {
+	account = strings.TrimSpace(account)
+	if account == "" {
+		return nil
+	}
+	name, err := windows.UTF16PtrFromString(account)
+	if err != nil {
+		return nil
+	}
+	var sidSize, domainSize uint32
+	// The first call only reports the required buffer sizes.
+	_ = windows.LookupAccountName(nil, name, nil, &sidSize, nil, &domainSize, nil)
+	if sidSize == 0 {
+		return nil
+	}
+	sidBuffer := make([]byte, sidSize)
+	domain := make([]uint16, domainSize)
+	var use uint32
+	if err := windows.LookupAccountName(nil, name,
+		(*windows.SID)(unsafe.Pointer(&sidBuffer[0])), &sidSize,
+		&domain[0], &domainSize, &use); err != nil {
+		return nil
+	}
+	return (*windows.SID)(unsafe.Pointer(&sidBuffer[0]))
+}
+
+// consoleSessionUserSID reads the token owner of explorer.exe in the given
+// session. Reading another process's token only needs PROCESS_QUERY_LIMITED_
+// INFORMATION, unlike WTSQueryUserToken which requires SYSTEM privileges.
+func consoleSessionUserSID(sessionID uint32) *windows.SID {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snapshot)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err = windows.Process32First(snapshot, &entry); err != nil {
+		return nil
+	}
+	for {
+		if strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), "explorer.exe") {
+			var processSession uint32
+			if windows.ProcessIdToSessionId(entry.ProcessID, &processSession) == nil && processSession == sessionID {
+				if sid := processUserSID(entry.ProcessID); sid != nil {
+					return sid
+				}
+			}
+		}
+		if err = windows.Process32Next(snapshot, &entry); err != nil {
+			return nil
+		}
+	}
+}
+
+func processUserSID(pid uint32) *windows.SID {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(process)
+	var token windows.Token
+	if err = windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token); err != nil {
+		return nil
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil || user.User.Sid == nil {
+		return nil
+	}
+	return user.User.Sid
+}
+
+// sameAccount reports whether two principal identifiers name the same account.
+// The Task Scheduler may echo either a SID or an account name for the same
+// principal, so a plain string comparison would rebuild the task on every
+// enable and never converge.
+func sameAccount(left, right string) bool {
+	left, right = strings.TrimSpace(left), strings.TrimSpace(right)
+	if left == "" || right == "" {
+		return false
+	}
+	if strings.EqualFold(left, right) {
+		return true
+	}
+	resolve := func(value string) *windows.SID {
+		if looksLikeSID(value) {
+			sid, err := windows.StringToSid(value)
+			if err != nil {
+				return nil
+			}
+			return sid
+		}
+		return accountNameSID(value)
+	}
+	leftSID, rightSID := resolve(left), resolve(right)
+	if leftSID != nil && rightSID != nil {
+		return leftSID.Equals(rightSID)
+	}
+	// Two names that cannot be resolved must not force a rebuild on every
+	// attempt; a SID that cannot be resolved is reported as a different account.
+	return leftSID == nil && rightSID == nil && !looksLikeSID(left) && !looksLikeSID(right)
+}
+
+func looksLikeSID(value string) bool {
+	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(value)), "S-1-")
 }
 
 func xmlText(value string) string {

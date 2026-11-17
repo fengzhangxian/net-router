@@ -8,6 +8,17 @@ import (
 )
 
 func AppendRuntimeLog(dataRoot, message string) {
+	appendRuntimeLog(dataRoot, message, true)
+}
+
+// AppendRuntimeLogDetail keeps line breaks and the full length of a secret-
+// redacted detail. Panic stacks and structured diagnostics lose their meaning
+// when they are collapsed to one line and cut to the standard limit.
+func AppendRuntimeLogDetail(dataRoot, message string) {
+	appendRuntimeLog(dataRoot, message, false)
+}
+
+func appendRuntimeLog(dataRoot, message string, singleLine bool) {
 	if strings.TrimSpace(dataRoot) == "" || strings.TrimSpace(message) == "" {
 		return
 	}
@@ -16,7 +27,11 @@ func AppendRuntimeLog(dataRoot, message string) {
 	}
 	// Every caller passes untrusted error text; scrub it here so no caller can
 	// leak a controller secret, Authorization header or subscription token.
-	message = RedactSensitive(message)
+	if singleLine {
+		message = RedactSensitive(message)
+	} else {
+		message = RedactSecrets(message)
+	}
 	line := time.Now().Format(time.RFC3339) + " " + message + "\n"
 	file, err := os.OpenFile(filepath.Join(dataRoot, "net-router.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {

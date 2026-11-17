@@ -333,6 +333,12 @@ func applyManagedDNSProfile(root, dns, policy *yaml.Node, settings ManagedDNSSet
 }
 
 func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummary, error) {
+	// Preview, export and subscription checks call this directly, so the
+	// encoding conversion has to live here as well as in the apply path. A
+	// plain UTF-8 document is left untouched.
+	if needsProfileNormalization(raw) {
+		raw = normalizeProfileYAML(raw)
+	}
 	wifi, exclusions := options.Wifi, options.Exclusions
 	summary := ProfileSummary{}
 	mode := strings.TrimSpace(options.Mode)
@@ -542,17 +548,17 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			addedGuards[guard] = true
 		}
 	}
-	groupNames := proxyGroupNameSet(root)
+	// Rules may target a group, a single proxy or a provider, so every legal
+	// target name has to be recognised before one is reported as missing.
+	targetNames := proxyTargetNameSet(root)
+	fallbackGroup := defaultRuleProxyGroup(root, targetNames)
 	for _, program := range options.Programs {
 		if !program.Enabled {
 			continue
 		}
 		target := "DIRECT"
 		if program.Mode == "proxy" {
-			target = strings.TrimSpace(program.ProxyGroup)
-			if target == "" || !groupNames[target] {
-				return nil, summary, fmt.Errorf("程序 %s 指定的代理组 %q 不存在", program.Process, target)
-			}
+			target = resolveRuleProxyGroup(program.ProxyGroup, targetNames, fallbackGroup, &summary.Warnings)
 		}
 		guardsFor, guardErr := programRuleGuards(program, target)
 		if guardErr != nil {
@@ -573,10 +579,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		}
 		target := "DIRECT"
 		if rule.Mode == "proxy" {
-			target = strings.TrimSpace(rule.ProxyGroup)
-			if target == "" || !groupNames[target] {
-				return nil, summary, fmt.Errorf("域名或 IP 目标 %s 指定的代理组 %q 不存在", rule.Target, target)
-			}
+			target = resolveRuleProxyGroup(rule.ProxyGroup, targetNames, fallbackGroup, &summary.Warnings)
 		}
 		var guard string
 		switch rule.Kind {
@@ -795,6 +798,35 @@ func containsString(values []string, target string) bool {
 	return false
 }
 
+// proxyTargetNameSet collects every name a rule target may legally use: proxy
+// group names and individual proxy names. Provider keys are only referenced by
+// a group's use: entry, and built-in policies are handled separately. A
+// subscription may write "MATCH,US-Node-1" or point a rule at a node, and
+// calling that missing would reroute traffic it deliberately sends to a proxy.
+func proxyTargetNameSet(root *yaml.Node) map[string]bool {
+	names := proxyGroupNameSet(root)
+	if proxies := field(root, "proxies"); proxies != nil && proxies.Kind == yaml.SequenceNode {
+		for _, node := range proxies.Content {
+			if name := field(node, "name"); name != nil {
+				if trimmed := validRuleTarget(name.Value); trimmed != "" {
+					names[trimmed] = true
+				}
+			}
+		}
+	}
+	return names
+}
+
+// validRuleTarget returns the trimmed name when it can appear in a rule, and ""
+// when a comma or line break would truncate the rule.
+func validRuleTarget(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.ContainsAny(trimmed, ",\r\n") {
+		return ""
+	}
+	return trimmed
+}
+
 func proxyGroupNameSet(root *yaml.Node) map[string]bool {
 	names := make(map[string]bool)
 	groups := field(root, "proxy-groups")
@@ -807,6 +839,85 @@ func proxyGroupNameSet(root *yaml.Node) map[string]bool {
 		}
 	}
 	return names
+}
+
+// defaultRuleProxyGroup returns the target the subscription itself uses for
+// unmatched traffic. Only its MATCH rule expresses that intent, and that target
+// may be a built-in policy (DIRECT, REJECT) instead of a group; both are
+// returned as written, because substituting an unrelated group would send
+// traffic the subscription keeps off the proxy. Without a usable MATCH rule the
+// first group in sorted order is used; targets also accepts single proxy names,
+// which a MATCH rule may legally point at.
+func defaultRuleProxyGroup(root *yaml.Node, targets map[string]bool) string {
+	rules := field(root, "rules")
+	if rules != nil && rules.Kind == yaml.SequenceNode {
+		// mihomo applies the first MATCH rule it reaches, so scan forward.
+		for _, rule := range rules.Content {
+			var value string
+			if rule.Decode(&value) != nil {
+				continue
+			}
+			parts := strings.Split(value, ",")
+			if len(parts) < 2 || !strings.EqualFold(strings.TrimSpace(parts[0]), "MATCH") {
+				continue
+			}
+			target := strings.TrimSpace(parts[1])
+			if targets[target] || isBuiltinRuleTarget(target) {
+				return target
+			}
+			break
+		}
+	}
+	// The replacement is always a group: picking a single node would bypass the
+	// group's selection, health checks and failover.
+	first := ""
+	for candidate := range proxyGroupNameSet(root) {
+		if first == "" || candidate < first {
+			first = candidate
+		}
+	}
+	return first
+}
+
+// isBuiltinRuleTarget reports whether a rule target is a built-in policy rather
+// than a proxy group name.
+func isBuiltinRuleTarget(value string) bool {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE", "GLOBAL":
+		return true
+	}
+	return false
+}
+
+// resolveRuleProxyGroup keeps a rule usable after the subscription renames or
+// removes its proxy group. Failing the whole profile would leave the previous
+// runtime in place indefinitely, so fall back to the subscription's MATCH target
+// and record a warning; only a subscription without any group becomes DIRECT.
+// The warning names the group rather than the rule, so a subscription-wide
+// rename produces one message instead of one per rule.
+func resolveRuleProxyGroup(requested string, groups map[string]bool, fallback string, warnings *[]string) string {
+	name := strings.TrimSpace(requested)
+	if name != "" && groups[name] {
+		return name
+	}
+	subject := fmt.Sprintf("代理组 %s 不存在", name)
+	if name == "" {
+		subject = "有规则未指定代理组"
+	}
+	message := ""
+	switch {
+	case fallback == "":
+		fallback = "DIRECT"
+		message = subject + "，已改为直连"
+	case isBuiltinRuleTarget(fallback):
+		message = fmt.Sprintf("%s，已按订阅 MATCH 规则改为 %s", subject, fallback)
+	default:
+		message = fmt.Sprintf("%s，已改用代理组 %s", subject, fallback)
+	}
+	if warnings != nil && !containsString(*warnings, message) {
+		*warnings = append(*warnings, message)
+	}
+	return fallback
 }
 
 func applyYAMLOverrides(root *yaml.Node, raw []byte) error {

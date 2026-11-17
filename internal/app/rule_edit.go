@@ -209,7 +209,7 @@ func (a *App) ruleEditHasSubscriptionDraft() bool {
 func (s RuleEditSnapshot) clone() RuleEditSnapshot { return cloneRuleEditSnapshot(s) }
 
 func loadPersistedRuleEditSnapshot(root string) (RuleEditSnapshot, error) {
-	rules, err := (RouteRuleStore{Root: root}).Load()
+	rules, err := (RouteRuleStore{Root: root}).LoadOrRepair()
 	if err != nil {
 		return RuleEditSnapshot{}, err
 	}

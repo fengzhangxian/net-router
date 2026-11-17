@@ -40,19 +40,14 @@ func (a *App) saveWindowState(bounds mygo.Rectangle) {
 	if bounds.Width <= 0 || bounds.Height <= 0 {
 		return
 	}
-	settings := a.appSettings
-	if settings.Version == 0 {
-		// Startup may still be reading settings. Load before writing instead of
-		// saving a zero-value struct over the user's preferences.
-		loaded, err := a.appSettingsStore.Load()
-		if err != nil {
-			return
-		}
-		settings = loaded
-	}
-	settings.WindowX, settings.WindowY = bounds.X, bounds.Y
-	settings.WindowWidth, settings.WindowHeight = bounds.Width, bounds.Height
-	if err := a.appSettingsStore.Save(settings); err != nil {
+	// Load from disk inside the update so a settings or DNS save that landed
+	// between the last UI refresh and this write is never reverted.
+	settings, err := a.appSettingsStore.Update(func(settings *AppSettings) error {
+		settings.WindowX, settings.WindowY = bounds.X, bounds.Y
+		settings.WindowWidth, settings.WindowHeight = bounds.Width, bounds.Height
+		return nil
+	})
+	if err != nil {
 		a.status = "窗口位置保存失败：" + err.Error()
 		return
 	}

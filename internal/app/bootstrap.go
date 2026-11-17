@@ -35,7 +35,7 @@ func Run() {
 	cleanupMarker := flag.String("cleanup-marker", "", "内部使用：管理员清理完成标记")
 	flag.Parse()
 	if *enableLocation {
-		if err := enableDesktopLocationAccess(); err != nil {
+		if err := enableDesktopLocationAccess(*dataDir); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -133,14 +133,22 @@ func Run() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+		// Connection names are case-insensitive on Windows, and duplicate
+		// names make the choice ambiguous, so count matches instead of
+		// letting the last adapter win by iteration order.
 		var wired, wifi *network.Adapter
+		wiredMatches, wifiMatches := 0, 0
 		for i := range s.Adapters {
-			if s.Adapters[i].Name == *wiredName {
-				wired = &s.Adapters[i]
+			if *wiredName != "" && strings.EqualFold(s.Adapters[i].Name, *wiredName) {
+				wired, wiredMatches = &s.Adapters[i], wiredMatches+1
 			}
-			if s.Adapters[i].Name == *wifiName {
-				wifi = &s.Adapters[i]
+			if *wifiName != "" && strings.EqualFold(s.Adapters[i].Name, *wifiName) {
+				wifi, wifiMatches = &s.Adapters[i], wifiMatches+1
 			}
+		}
+		if wiredMatches > 1 || wifiMatches > 1 {
+			fmt.Fprintln(os.Stderr, "同名网卡不止一块，请先在网络连接中重命名后重试")
+			os.Exit(1)
 		}
 		if wired == nil || wifi == nil || wired.Kind != "Ethernet" || wifi.Kind != "Wi-Fi" {
 			fmt.Fprintln(os.Stderr, "未找到选择的有线或 Wi-Fi 物理网卡")

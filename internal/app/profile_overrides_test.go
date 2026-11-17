@@ -30,7 +30,7 @@ func TestProfileOverrideCanModifyAddAndDelete(t *testing.T) {
 	}
 }
 
-func TestProgramProxyRuleRequiresExistingGroup(t *testing.T) {
+func TestProgramProxyRuleFallsBackWhenGroupMissing(t *testing.T) {
 	options := profileOptions()
 	options.Programs = []ProgramRule{{
 		Process: "Client.exe", Mode: "proxy", ProxyGroup: "PROXY", Enabled: true,
@@ -44,8 +44,21 @@ func TestProgramProxyRuleRequiresExistingGroup(t *testing.T) {
 	if !containsString(stringSlice(document["rules"]), "PROCESS-NAME,Client.exe,PROXY") {
 		t.Fatal("program proxy rule missing")
 	}
+	// A subscription that renames or removes the group must not fail the whole
+	// profile; the rule falls back to an existing group and reports why.
 	options.Programs[0].ProxyGroup = "missing"
-	if _, _, err = TransformProfile([]byte(sampleProfile), options); err == nil {
-		t.Fatal("missing proxy group accepted")
+	out, summary, err := TransformProfile([]byte(sampleProfile), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document = map[string]any{}
+	if err = yaml.Unmarshal(out, &document); err != nil {
+		t.Fatal(err)
+	}
+	if !containsString(stringSlice(document["rules"]), "PROCESS-NAME,Client.exe,PROXY") {
+		t.Fatalf("fallback rule missing: %v", document["rules"])
+	}
+	if len(summary.Warnings) == 0 {
+		t.Fatal("missing proxy group should produce a warning")
 	}
 }

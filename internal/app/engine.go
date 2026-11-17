@@ -1,9 +1,12 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net-router/internal/network"
+	"os"
+	"path/filepath"
 )
 
 type Engine struct {
@@ -182,7 +185,18 @@ func (e Engine) Restore(id string) error {
 			break
 		}
 	}
-	if b == nil || b.State == "restored" || b.State == "failed" {
+	if b == nil {
+		// List skips unreadable entries, so distinguish "damaged" from "already
+		// restored" instead of telling the user to pick another backup.
+		if raw, readErr := os.ReadFile(filepath.Join(e.Store.Root, id+".json")); readErr == nil {
+			var probe Backup
+			if json.Unmarshal(raw, &probe) != nil || probe.ID != id || probe.Version != 1 {
+				return errors.New("所选备份文件已损坏，无法恢复")
+			}
+		}
+		return errors.New("请选择尚未恢复的备份")
+	}
+	if b.State == "restored" || b.State == "failed" {
 		return errors.New("请选择尚未恢复的备份")
 	}
 	s, err := e.Net.Snapshot()

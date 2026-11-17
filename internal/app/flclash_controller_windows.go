@@ -516,6 +516,25 @@ func parseFlClashExpectedRuntime(raw []byte) (flClashExpectedRuntime, error) {
 	return expected, nil
 }
 
+// peekFlClashAppliedRuntimes reads the applied-runtime record without changing
+// it. The plan preview uses it: looking at the plan must never rename a damaged
+// state file.
+func peekFlClashAppliedRuntimes(path string) flClashAppliedRuntimes {
+	empty := flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return empty
+	}
+	var state flClashAppliedRuntimes
+	if json.Unmarshal(raw, &state) != nil || state.Version != 1 {
+		return empty
+	}
+	if state.Runtimes == nil {
+		state.Runtimes = map[string]flClashAppliedRuntime{}
+	}
+	return state
+}
+
 func loadFlClashAppliedRuntimes(path string) (flClashAppliedRuntimes, error) {
 	state := flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}
 	raw, err := os.ReadFile(path)
@@ -526,10 +545,25 @@ func loadFlClashAppliedRuntimes(path string) (flClashAppliedRuntimes, error) {
 		return state, err
 	}
 	if err = json.Unmarshal(raw, &state); err != nil {
-		return flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}, fmt.Errorf("FlClash 应用状态损坏：%w", err)
+		// This file only records which runtime was last loaded. A damaged copy
+		// must not block every later sync, so keep it as evidence and start over;
+		// the next load simply re-applies the runtime.
+		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
+			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态损坏且无法隔离："+quarantineErr.Error())
+		} else {
+			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态损坏，已隔离并重建")
+		}
+		return flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}, nil
 	}
 	if state.Version != 1 {
-		return flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}, errors.New("FlClash 应用状态版本不受支持")
+		// The file only records which runtime was last loaded, so a newer version
+		// after a downgrade can be rebuilt instead of blocking every sync.
+		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
+			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态版本不受支持且无法隔离："+quarantineErr.Error())
+		} else {
+			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态版本不受支持，已隔离并重建")
+		}
+		return flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}, nil
 	}
 	if state.Runtimes == nil {
 		state.Runtimes = map[string]flClashAppliedRuntime{}

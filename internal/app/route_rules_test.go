@@ -120,6 +120,27 @@ func TestDecideRouteExplainsManagedTunnelPhysicalPath(t *testing.T) {
 	}
 }
 
+func TestDecideRoutePrefersConfiguredProxyUplink(t *testing.T) {
+	snapshot := fixture()
+	snapshot.Adapters = append(snapshot.Adapters, network.Adapter{ID: "tunnel", Name: "Private Link", Kind: "Virtual", IfType: 53, Tunnel: true, Up: true})
+	snapshot.Routes = append(snapshot.Routes, network.Route{
+		InterfaceID: "tunnel", InterfaceName: "Private Link", Prefix: "128.0.0.0/1", NextHop: "0.0.0.0", Metric: 1,
+	})
+	// The generated configuration binds proxy nodes to a specific adapter, so
+	// that adapter wins over whichever interface holds the default route.
+	policy := RouteQueryPolicy{
+		ManagedTunnel: func(adapter network.Adapter) bool { return adapter.ID == "tunnel" },
+		ProxyUplink:   "WLAN",
+	}
+	decisions, err := DecideRouteWithPolicy(snapshot, "203.0.113.20", nil, policy, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(decisions[0].Line, "WLAN") {
+		t.Fatalf("configured proxy uplink not named: %+v", decisions[0])
+	}
+}
+
 func TestDecideRouteUsesDomainPolicyAndDirectDNS(t *testing.T) {
 	snapshot := fixture()
 	var lookupDomainName, lookupDNS string

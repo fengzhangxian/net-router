@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -65,8 +66,8 @@ type AppSettings struct {
 	DiagnosticsMTUHost string
 	// DiagnosticsSpeedURL 是下载测速地址，留空用内置默认。
 	DiagnosticsSpeedURL string
-	DNS                         *DNSSettings
-	ManagedDNS                  ManagedDNSSettings
+	DNS                 *DNSSettings
+	ManagedDNS          ManagedDNSSettings
 	// FakeIPRanges 是额外需要拒绝的 fake-IP 网段；内置 198.18.0.0/15 始终生效。
 	// 留空只使用内置范围，避免把特殊环境配置固化进代码。
 	FakeIPRanges []string
@@ -119,7 +120,7 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	}
 	var settings AppSettings
 	if err = json.Unmarshal(raw, &settings); err != nil {
-		return AppSettings{}, errors.New("应用设置文件损坏")
+		return AppSettings{}, errAppSettingsCorrupt
 	}
 	if settings.Version < 1 || settings.Version > appSettingsVersion {
 		return AppSettings{}, errors.New("应用设置版本不受支持")
@@ -169,6 +170,56 @@ func (s AppSettingsStore) Save(settings AppSettings) error {
 		return err
 	}
 	return storage.WritePrivateFileAtomic(s.Path(), raw)
+}
+
+// appSettingsWriteMu serializes whole read-modify-write cycles on the settings
+// file. The window tracker saves on the UI thread while DNS, history and form
+// saves run on the network runner; without one lock, a save built from a stale
+// snapshot could silently revert a concurrent change.
+var appSettingsWriteMu sync.Mutex
+
+// errAppSettingsCorrupt marks a settings file that cannot be decoded. Update
+// quarantines it so one damaged file cannot block every later save.
+var errAppSettingsCorrupt = errors.New("应用设置文件损坏")
+
+// Update reads the settings from disk, applies mutate to that fresh copy and
+// writes the result. Partial updates (window bounds, appearance, DNS) must use
+// it instead of Save so they never overwrite unrelated fields.
+func (s AppSettingsStore) Update(mutate func(*AppSettings) error) (AppSettings, error) {
+	appSettingsWriteMu.Lock()
+	defer appSettingsWriteMu.Unlock()
+	settings, err := s.Load()
+	repaired := false
+	if errors.Is(err, errAppSettingsCorrupt) {
+		// Keep the damaged copy for manual recovery and rebuild from defaults.
+		// Reads never rename state, so this repair only happens on a save. A file
+		// no save can replace would leave the program unconfigurable, and the
+		// values it held are unrecoverable once decoding failed.
+		if _, quarantineErr := quarantineStateFile(s.Path()); quarantineErr == nil || errors.Is(quarantineErr, os.ErrNotExist) {
+			repaired = true
+			logging.AppendRuntimeLog(s.Root, "应用设置文件损坏，已隔离并将按默认值重建")
+			settings, err = s.Load()
+		} else {
+			err = fmt.Errorf("%w（无法隔离损坏文件：%v）", errAppSettingsCorrupt, quarantineErr)
+		}
+	}
+	if err != nil {
+		return AppSettings{}, err
+	}
+	if err := mutate(&settings); err != nil {
+		return AppSettings{}, err
+	}
+	if err := s.Save(settings); err != nil {
+		if repaired {
+			return AppSettings{}, fmt.Errorf("应用设置已隔离，但重建失败：%w", err)
+		}
+		return AppSettings{}, err
+	}
+	// Return what landed on disk, including the normalization Save applies.
+	if saved, loadErr := s.Load(); loadErr == nil {
+		settings = saved
+	}
+	return settings, nil
 }
 
 func normalizeAppSettings(settings AppSettings) (AppSettings, error) {

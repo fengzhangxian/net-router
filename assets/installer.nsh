@@ -1,4 +1,9 @@
 ; Net Router installer hooks.
+; The application's manifest requires administrator rights, so the installer
+; and the uninstaller request them too: CreateProcess from an unelevated
+; process fails with 740 on such an executable, which would leave the finish
+; page unable to start the app and the uninstall cleanup below unable to run.
+RequestExecutionLevel admin
 ; Undo routes, forwarding and IPv6 guard state before the files are removed.
 ; 清理失败时不能静默删除程序：程序删除后就没有能恢复这些网络设置的执行文件了。
 !macro customUnInstall

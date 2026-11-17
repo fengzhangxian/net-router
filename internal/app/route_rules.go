@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net-router/internal/logging"
 	"net-router/internal/network"
 	"net-router/internal/storage"
 	"net/netip"
@@ -68,6 +69,15 @@ func (s RouteRuleStore) Path() string {
 	return filepath.Join(s.Root, routeRulesFileName)
 }
 
+// errRouteRulesCorrupt marks an undecodable rules file. Load never rewrites a
+// damaged file (when none exists it creates the built-in rules); only
+// LoadOrRepair quarantines one.
+var errRouteRulesCorrupt = errors.New("访问规则文件损坏")
+
+// routeRulesWriteMu serializes the repair path so two callers cannot quarantine
+// and rebuild the same file at once.
+var routeRulesWriteMu sync.Mutex
+
 func (s RouteRuleStore) Load() ([]RouteRule, error) {
 	raw, err := os.ReadFile(s.Path())
 	if errors.Is(err, os.ErrNotExist) {
@@ -79,7 +89,7 @@ func (s RouteRuleStore) Load() ([]RouteRule, error) {
 	}
 	var state RouteRulesState
 	if err = json.Unmarshal(raw, &state); err != nil {
-		return nil, errors.New("访问规则文件损坏")
+		return nil, errRouteRulesCorrupt
 	}
 	if state.Version != 1 {
 		return nil, errors.New("访问规则文件版本不受支持")
@@ -97,6 +107,44 @@ func (s RouteRuleStore) Load() ([]RouteRule, error) {
 		return state.Rules[i].CreatedAt < state.Rules[j].CreatedAt
 	})
 	return state.Rules, nil
+}
+
+// LoadOrRepair is the write-capable form used by apply, the editor and the
+// status paths. A damaged file must not block them forever, so it is kept as
+// .corrupt-* evidence and the built-in rules are restored. Backup validation
+// keeps using Load: a preview must never rewrite what it was asked to inspect.
+func (s RouteRuleStore) LoadOrRepair() ([]RouteRule, error) {
+	rules, _, err := s.LoadOrRepairResult()
+	return rules, err
+}
+
+// LoadOrRepairResult also reports whether a damaged file was replaced, so the
+// caller can tell the user their custom rules are gone.
+func (s RouteRuleStore) LoadOrRepairResult() ([]RouteRule, bool, error) {
+	rules, err := s.Load()
+	if err == nil || !errors.Is(err, errRouteRulesCorrupt) {
+		return rules, false, err
+	}
+	routeRulesWriteMu.Lock()
+	defer routeRulesWriteMu.Unlock()
+	// Another writer may have replaced the file between the failed read and this
+	// lock. Only content that is still damaged may be quarantined, or a freshly
+	// rebuilt rules file would be renamed away.
+	if raw, readErr := os.ReadFile(s.Path()); readErr == nil {
+		var state RouteRulesState
+		if json.Unmarshal(raw, &state) == nil {
+			rules, loadErr := s.Load()
+			return rules, false, loadErr
+		}
+	}
+	if _, quarantineErr := quarantineStateFile(s.Path()); quarantineErr != nil && !errors.Is(quarantineErr, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("访问规则文件损坏，且无法隔离：%w", quarantineErr)
+	}
+	logging.AppendRuntimeLog(s.Root, "访问规则文件损坏，已重建规则文件")
+	// Load returns whatever a concurrent writer rebuilt; when the file is still
+	// missing it writes the built-in rules.
+	rebuilt, loadErr := s.Load()
+	return rebuilt, loadErr == nil, loadErr
 }
 
 func (s RouteRuleStore) Save(rules []RouteRule) error {
@@ -119,7 +167,7 @@ func (s RouteRuleStore) Save(rules []RouteRule) error {
 }
 
 func (s RouteRuleStore) Upsert(rule RouteRule) ([]RouteRule, error) {
-	rules, err := s.Load()
+	rules, err := s.LoadOrRepair()
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +640,9 @@ func adaptersByName(snapshot network.Snapshot, name string) []network.Adapter {
 	}
 	matches := make([]network.Adapter, 0, 1)
 	for _, adapter := range snapshot.Adapters {
-		if adapter.Name == name {
+		// Windows connection names are case-insensitive; a rule saved with a
+		// different casing must still bind to the same adapter.
+		if strings.EqualFold(adapter.Name, name) {
 			matches = append(matches, adapter)
 		}
 	}

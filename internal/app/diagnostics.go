@@ -25,10 +25,10 @@ import (
 // Built-in diagnostic targets. They are only fallbacks: every one of them can
 // be overridden in settings so no particular host is baked into behaviour.
 const (
-	defaultDiagnosticsDNSHost   = "www.baidu.com"
-	defaultDiagnosticsDelayURL  = "https://www.gstatic.com/generate_204"
-	defaultDiagnosticsMTUHost   = "www.baidu.com"
-	defaultDiagnosticsSpeedURL  = "https://speed.cloudflare.com/__down?bytes=5000000"
+	defaultDiagnosticsDNSHost  = "www.baidu.com"
+	defaultDiagnosticsDelayURL = "https://www.gstatic.com/generate_204"
+	defaultDiagnosticsMTUHost  = "www.baidu.com"
+	defaultDiagnosticsSpeedURL = "https://speed.cloudflare.com/__down?bytes=5000000"
 )
 
 func diagnosticsDNSHost(settings AppSettings) string {
@@ -98,7 +98,7 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	}
 	checkFakeIP(&report, dataRoot)
 	if scheme != nil {
-		for _, conflict := range DetectNetworkConflicts(snapshot, *scheme) {
+		for _, conflict := range DetectNetworkConflictsWithSettings(dataRoot, snapshot, *scheme, settings) {
 			add("VPN / TUN 冲突", conflict.Severity, conflict.Adapter+"："+conflict.Detail)
 		}
 	}
@@ -479,11 +479,26 @@ func probeProxyDelay(dataRoot string) DiagnosticItem {
 		return item
 	}
 	settings, err := (AppSettingsStore{Root: dataRoot}).Load()
-	if err != nil || settings.DefaultProxyGroup == "" {
-		item.Detail = "未设置默认代理组，无法指定延迟测试目标"
+	if err != nil {
+		item.Detail = err.Error()
 		return item
 	}
-	path := "/proxies/" + url.PathEscape(settings.DefaultProxyGroup) + "/delay?timeout=4000&url=" + url.QueryEscape(diagnosticsDelayURL(settings))
+	// A saved default group wins when the runtime still has it; otherwise use
+	// the first group the runtime declares, so the probe keeps a target instead
+	// of asking the controller for a group that no longer exists.
+	groups := loadProxyGroups(dataRoot)
+	group := strings.TrimSpace(settings.DefaultProxyGroup)
+	if !runtimeHasProxyGroup(dataRoot, group) {
+		group = ""
+	}
+	if group == "" && len(groups) > 0 {
+		group = groups[0]
+	}
+	if group == "" {
+		item.Detail = "运行配置中没有可用的代理组，无法指定延迟测试目标"
+		return item
+	}
+	path := "/proxies/" + url.PathEscape(group) + "/delay?timeout=4000&url=" + url.QueryEscape(diagnosticsDelayURL(settings))
 	var result struct {
 		Delay int `json:"delay"`
 	}
@@ -492,7 +507,7 @@ func probeProxyDelay(dataRoot string) DiagnosticItem {
 	} else if result.Delay <= 0 {
 		item.Status, item.Detail = "warn", "控制器未返回有效延迟"
 	} else {
-		item.Status, item.Detail = "ok", fmt.Sprintf("%s：%d ms（控制器测试 URL）", settings.DefaultProxyGroup, result.Delay)
+		item.Status, item.Detail = "ok", fmt.Sprintf("%s：%d ms（控制器测试 URL）", group, result.Delay)
 	}
 	return item
 }

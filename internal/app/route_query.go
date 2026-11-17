@@ -23,6 +23,9 @@ type RouteDecision struct {
 type RouteQueryPolicy struct {
 	DomainRules []DomainRule
 	DirectDNS   string
+	// ProxyUplink names the adapter the generated configuration binds proxy
+	// nodes to. Empty falls back to the adapter that carries the default route.
+	ProxyUplink string
 	// ManagedTunnel reports whether an adapter is the proxy tunnel this program
 	// manages. It replaces name matching, so a renamed or rebuild adapter is
 	// still recognised, and an unrelated adapter with a similar name is not.
@@ -91,12 +94,11 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 			if domainMatched.ProxyGroup != "" {
 				decision.Line += " → " + domainMatched.ProxyGroup
 			}
-			for _, adapter := range snapshot.Adapters {
-				if adapter.Kind == "Wi-Fi" && adapter.Up {
-					decision.Adapter = adapter.Name
-					decision.Line += " · " + adapter.Name
-					break
-				}
+			// Proxy nodes are bound to a physical adapter by the generated
+			// configuration, so name that one instead of assuming Wi-Fi.
+			if physical, ok := proxyUplinkAdapter(snapshot, policy); ok {
+				decision.Adapter = physical.Name
+				decision.Line += " · " + physical.Name
 			}
 		} else {
 			decision.Line = "直连"
@@ -113,11 +115,8 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 		}
 	}
 	if endpointContains(proxyEndpoints, address) {
-		for _, adapter := range snapshot.Adapters {
-			if adapter.Kind == "Wi-Fi" && adapter.Up {
-				decision.Adapter, decision.Line = adapter.Name, "代理节点出口"
-				break
-			}
+		if physical, ok := proxyUplinkAdapter(snapshot, policy); ok {
+			decision.Adapter, decision.Line = physical.Name, "代理节点出口"
 		}
 		decision.Reason = "匹配代理节点地址，绕过 TUN"
 	}
@@ -132,9 +131,9 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 			decision.Adapter = adapter.Name
 			decision.Line = lineName(adapter)
 			if policy.ManagedTunnel != nil && policy.ManagedTunnel(adapter) {
-				// Name the physical interface that actually carries the traffic
-				// instead of assuming a vendor-specific Wi-Fi adapter.
-				if physical, ok := defaultEgressAdapter(snapshot); ok {
+				// Name the physical interface the generated configuration binds
+				// proxy nodes to, not a vendor-specific or default-route guess.
+				if physical, ok := proxyUplinkAdapter(snapshot, policy); ok {
 					decision.Line = "代理物理出口 → " + physical.Name
 				}
 			}
@@ -289,8 +288,10 @@ func lineName(adapter network.Adapter) string {
 }
 
 // defaultEgressAdapter returns the physical interface that carries the IPv4
-// default route with the lowest metric. The proxy tunnel is skipped so the
-// description names the real uplink rather than the tunnel itself.
+// default route with the lowest metric. The proxy tunnel and the loopback
+// adapter are skipped so the description names a real uplink. Adapters the
+// classifier groups as "Virtual" are candidates like any other: Windows picks
+// the lowest total metric, and PPPoE or mobile broadband land in that class too.
 func defaultEgressAdapter(snapshot network.Snapshot) (network.Adapter, bool) {
 	interfaces := map[string]network.Adapter{}
 	for _, adapter := range snapshot.Adapters {
@@ -298,23 +299,48 @@ func defaultEgressAdapter(snapshot network.Snapshot) (network.Adapter, bool) {
 			interfaces[adapter.ID] = adapter
 		}
 	}
-	bestMetric := uint32(0)
 	var best network.Adapter
-	found := false
+	bestMetric, found := uint32(0), false
 	for _, route := range snapshot.Routes {
 		prefix, err := netip.ParsePrefix(route.Prefix)
 		if err != nil || prefix.Bits() != 0 {
 			continue
 		}
 		adapter, ok := interfaces[route.InterfaceID]
-		if !ok || !adapter.Up || network.IsTunnel(adapter) || adapter.Kind == "Loopback" {
+		if !ok || !adapter.Up || network.IsTunnel(adapter) || adapter.Loopback {
 			continue
 		}
-		if !found || route.Metric < bestMetric {
-			best, bestMetric, found = adapter, route.Metric, true
+		// Windows chooses the default route by adding the route metric to the
+		// interface metric, so compare the same total the forwarding path uses.
+		metric := route.Metric + adapter.Metric
+		if !found || metric < bestMetric {
+			best, bestMetric, found = adapter, metric, true
 		}
 	}
 	return best, found
+}
+
+// proxyUplinkName reports which physical adapter carries proxy traffic for the
+// given scheme and effective mode. It mirrors the interface-name binding in the
+// generated runtime: split and wireless modes bind proxy nodes to the wireless
+// adapter, wired mode binds them to the wired one.
+func proxyUplinkName(scheme DesktopScheme, mode string) string {
+	if mode == "wired" {
+		return scheme.WiredName
+	}
+	return scheme.WifiName
+}
+
+// proxyUplinkAdapter resolves the configured proxy uplink. A name that cannot
+// be resolved reports "unknown" instead of guessing: naming a different adapter
+// would contradict the interface binding written into the generated runtime.
+// Only a caller without a configured uplink falls back to the default route.
+func proxyUplinkAdapter(snapshot network.Snapshot, policy RouteQueryPolicy) (network.Adapter, bool) {
+	if name := strings.TrimSpace(policy.ProxyUplink); name != "" {
+		adapter, err := adapterByIDOrName(snapshot, "", name)
+		return adapter, err == nil
+	}
+	return defaultEgressAdapter(snapshot)
 }
 
 func uniqueIPv4(values []netip.Addr) []netip.Addr {

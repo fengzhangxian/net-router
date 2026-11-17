@@ -70,14 +70,18 @@ func (a *App) saveHistoryLimit() {
 		a.status = "历史保留数量应为 1–1000 的整数"
 		return
 	}
-	settings := a.appSettings
-	settings.ConfigurationHistoryLimit = limit
+	var settings AppSettings
 	a.busy = true
 	go func() {
 		err := a.networkRunner.Do("保存历史保留数量", func() error {
-			if err := a.appSettingsStore.Save(settings); err != nil {
+			updated, err := a.appSettingsStore.Update(func(current *AppSettings) error {
+				current.ConfigurationHistoryLimit = limit
+				return nil
+			})
+			if err != nil {
 				return err
 			}
+			settings = updated
 			if a.configurationHistory != nil {
 				a.configurationHistory.retention = limit
 			}

@@ -198,12 +198,12 @@ type App struct {
 	managedDNSPrewarmed         atomic.Bool
 	// prewarmPrepare is a test seam for the managed-DNS warm-up; nil means use
 	// prepareManagedDNSRuntime.
-	prewarmPrepare func(string, AppSettings, network.Snapshot, []RouteRule, string) error
-	startupMu                   sync.Mutex
-	routeWatchMu                sync.Mutex
-	topologyWatchMu             sync.Mutex
-	runtimeStateMu              sync.RWMutex
-	effectiveMode               string
+	prewarmPrepare  func(string, AppSettings, network.Snapshot, []RouteRule, string) error
+	startupMu       sync.Mutex
+	routeWatchMu    sync.Mutex
+	topologyWatchMu sync.Mutex
+	runtimeStateMu  sync.RWMutex
+	effectiveMode   string
 
 	// Rule draft editor. All rule edits are staged here and only written to the
 	// live route/policy files by ApplyRuleDraft.
@@ -250,7 +250,7 @@ func newApp(e Engine) *App {
 		autoApply:          true, status: "正在读取本机网络…", routeMetric: "10",
 		exclusions: defaultExclusions, profileInfo: "配置订阅后，软件会动态生成并加载 Net Router 运行配置。",
 		ruleAutoNetwork: true, subscriptionEditing: -1, configBackupInfo: latestConfigurationBackupInfo(e.Store.Root),
-		networkRunner:  newSerialRunner(),
+		networkRunner:  newSerialRunner(e.Store.Root),
 		speedURL:       "",
 		mtuHost:        "",
 		simulationKind: "自动",
@@ -288,7 +288,7 @@ func (a *App) refresh() {
 		}
 		egressEditor, egressErr := OpenDefaultEgressEditor(a.engine.Store.Root, egressApplied)
 		boardHidden, boardSort := loadBoardView(a.engine.Store.Root)
-		rules, rulesErr := a.ruleStore.Load()
+		rules, rulesRepaired, rulesErr := a.ruleStore.LoadOrRepairResult()
 		networkPolicy, policyErr := a.routingPolicyStore.Load()
 		appSettings, settingsErr := a.appSettingsStore.Load()
 		proxyGroups := loadProxyGroups(a.engine.Store.Root)
@@ -339,6 +339,9 @@ func (a *App) refresh() {
 			if rulesErr != nil {
 				loadNotes = append(loadNotes, rulesErr.Error())
 			}
+			if rulesRepaired {
+				loadNotes = append(loadNotes, "访问规则文件损坏，已恢复内置规则，请重新添加自定义规则")
+			}
 			if policyErr != nil {
 				loadNotes = append(loadNotes, policyErr.Error())
 			}
@@ -361,7 +364,7 @@ func (a *App) refresh() {
 			}
 			a.snapshot = s
 			a.adapterBoard.IsManagedTunnel = func(adapter network.Adapter) bool {
-				return IsManagedProxyTunnelAdapter(a.snapshot, a.appSettings, adapter)
+				return IsManagedProxyTunnelAdapter(a.engine.Store.Root, a.snapshot, a.appSettings, adapter)
 			}
 			a.backups = backups
 			a.lastRefresh = time.Now().Format("15:04:05")
@@ -838,12 +841,11 @@ func (a *App) onAdapterLabelsChanged() {
 			if revision != a.adapterLabelRevision {
 				return
 			}
-			settings, err := a.appSettingsStore.Load()
-			if err == nil {
+			settings, err := a.appSettingsStore.Update(func(settings *AppSettings) error {
 				settings.WiredDisplayName = strings.TrimSpace(a.wiredDisplayName)
 				settings.WifiDisplayName = strings.TrimSpace(a.wifiDisplayName)
-				err = a.appSettingsStore.Save(settings)
-			}
+				return nil
+			})
 			if err != nil {
 				a.status = "网卡显示名称已更新，但保存失败：" + err.Error()
 				return
@@ -872,12 +874,14 @@ func replaceAdapterLabel(value, oldLabel, newLabel, actualName string) string {
 
 // persistAppearance 只保存外观设置，拖动透明度滑块时不必同步网络方案。
 func (a *App) persistAppearance() {
-	settings := a.appSettings
-	settings.UIOverlayOpacity = a.uiOpacity
-	settings.UITheme = a.uiTheme
-	settings.HighContrastBackground = a.highContrastBackground()
-	settings.TableDensity = a.effectiveTableDensity()
-	if err := a.appSettingsStore.Save(settings); err != nil {
+	settings, err := a.appSettingsStore.Update(func(settings *AppSettings) error {
+		settings.UIOverlayOpacity = a.uiOpacity
+		settings.UITheme = a.uiTheme
+		settings.HighContrastBackground = a.highContrastBackground()
+		settings.TableDensity = a.effectiveTableDensity()
+		return nil
+	})
+	if err != nil {
 		a.status = "外观设置保存失败：" + err.Error()
 		return
 	}
@@ -1004,7 +1008,7 @@ func (a *App) retryPendingTargetGuardRefresh(snapshot network.Snapshot) {
 	}
 	var rules []RouteRule
 	if settings.TargetGuardEnabled {
-		if rules, err = a.ruleStore.Load(); err != nil {
+		if rules, err = a.ruleStore.LoadOrRepair(); err != nil {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "目标断线保护重试读取规则失败："+err.Error())
 			return
 		}
@@ -1195,7 +1199,7 @@ func (a *App) prewarmManagedDNS() {
 		if !settings.ManagedDNS.Enabled {
 			return nil
 		}
-		rules, err := a.ruleStore.Load()
+		rules, err := a.ruleStore.LoadOrRepair()
 		if err != nil {
 			return err
 		}
@@ -1249,7 +1253,7 @@ func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRu
 		}
 		var rules []RouteRule
 		if settings.TargetGuardEnabled {
-			rules, err = a.ruleStore.Load()
+			rules, err = a.ruleStore.LoadOrRepair()
 			if err != nil {
 				return err
 			}
@@ -1325,16 +1329,26 @@ func (a *App) saveAppSettings() {
 		a.status = "没有未保存的更改"
 		return
 	}
-	settings := a.settingsDraft()
-	dns := a.appSettings.DNS
-	settings.DNS = dns
+	draft := a.settingsDraft()
 	companyDNS, companyDNSManual, exclusions := a.companyDNS, a.companyDNSManual, a.exclusions
 	a.operation(operationSettings, "保存应用设置", func() error {
 		if err := a.networkRunner.Do("保存设置与方案", func() error {
 			if err := a.saveConfigurationHistoryBeforeApplyLocked("应用设置"); err != nil {
 				return err
 			}
-			if err := a.appSettingsStore.Save(settings); err != nil {
+			// Apply the form draft to the settings currently on disk. Window
+			// geometry, appearance and DNS are owned by their own save paths, so
+			// they must keep whatever a concurrent save already wrote.
+			incoming := draft
+			if _, err := a.appSettingsStore.Update(func(current *AppSettings) error {
+				incoming.WindowX, incoming.WindowY = current.WindowX, current.WindowY
+				incoming.WindowWidth, incoming.WindowHeight = current.WindowWidth, current.WindowHeight
+				incoming.UITheme, incoming.UIOverlayOpacity = current.UITheme, current.UIOverlayOpacity
+				incoming.HighContrastBackground, incoming.TableDensity = current.HighContrastBackground, current.TableDensity
+				incoming.DNS = current.DNS
+				*current = incoming
+				return nil
+			}); err != nil {
 				return err
 			}
 			return a.saveSettingsSchemeFields(companyDNS, companyDNSManual, exclusions)
@@ -1569,10 +1583,55 @@ func topologyConnectionEgress(connection flClashConnection, snapshot network.Sna
 	}
 }
 
+// runtimeMatchTarget returns the target of the MATCH rule in the active runtime
+// configuration. The saved default group only seeds new rules, so it cannot
+// substitute for the subscription's own default.
+func runtimeMatchTarget(dataRoot string) string {
+	for _, name := range activeFlClashRuntimeNames(dataRoot) {
+		raw, err := os.ReadFile(filepath.Join(dataRoot, name))
+		if err != nil {
+			continue
+		}
+		var doc yaml.Node
+		if yaml.Unmarshal(raw, &doc) != nil || len(doc.Content) == 0 {
+			continue
+		}
+		rules := field(doc.Content[0], "rules")
+		if rules == nil || rules.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, rule := range rules.Content {
+			var value string
+			if rule.Decode(&value) != nil {
+				continue
+			}
+			parts := strings.Split(value, ",")
+			if len(parts) >= 2 && strings.EqualFold(strings.TrimSpace(parts[0]), "MATCH") {
+				return strings.TrimSpace(parts[1])
+			}
+		}
+	}
+	return ""
+}
+
+// runtimeHasProxyGroup reports whether the active runtime still declares the
+// group. When no runtime exists yet the answer is unknown, so the configured
+// name is kept instead of being reported as missing.
+func runtimeHasProxyGroup(dataRoot, name string) bool {
+	if strings.TrimSpace(name) == "" {
+		return true
+	}
+	groups := loadProxyGroups(dataRoot)
+	return len(groups) == 0 || containsString(groups, name)
+}
+
 func loadProxyGroups(dataRoot string) []string {
 	seen := make(map[string]bool)
 	groups := []string{}
-	for _, name := range []string{"flclash-split-runtime.yaml", "flclash-wired-runtime.yaml", "flclash-wifi-runtime.yaml"} {
+	// Only the runtime the program last loaded describes the active groups; a
+	// leftover file from another mode may still hold names the subscription no
+	// longer has.
+	for _, name := range activeFlClashRuntimeNames(dataRoot) {
 		raw, err := os.ReadFile(filepath.Join(dataRoot, name))
 		if err != nil {
 			continue
@@ -1932,6 +1991,14 @@ func (a *App) waitAndApplyScheme() {
 			} else {
 				s = a.prepareStartupNetwork(effective, s, settings)
 				if !hasUsableLine(s, effective) {
+					if !isElevated() {
+						// An unelevated instance can never apply, and it is also
+						// the reason the wireless line cannot be brought up.
+						logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用需要管理员权限：当前进程没有管理员令牌")
+						a.setAutoStatus("自动应用需要管理员权限：请以管理员身份运行，或使用管理员账户登录", false)
+						a.startRouteWatch()
+						return
+					}
 					logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用：暂无可承载流量的网络，等待恢复")
 					a.setAutoStatus("暂无可用网络，等待网络恢复后自动应用", false)
 					time.Sleep(2 * time.Second)
@@ -2010,6 +2077,15 @@ func (a *App) waitAndApplyScheme() {
 			a.scheduleAutoApplyRetry(err)
 			return
 		}
+		if errors.Is(err, ErrElevationRequired) {
+			// The task can run without an administrator token (a standard user's
+			// HighestAvailable task), but applying routes never can. Say so
+			// instead of reporting a network timeout two minutes later.
+			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用需要管理员权限：当前进程没有管理员令牌")
+			a.startRouteWatch()
+			a.setAutoStatus("自动应用需要管理员权限：请以管理员身份运行，或使用管理员账户登录", false)
+			return
+		}
 		time.Sleep(2 * time.Second)
 	}
 	logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用等待网络超时")
@@ -2031,7 +2107,7 @@ func (a *App) fixWifiLocationAccess() {
 		a.status = "已请求管理员权限，正在修复无线网络连接权限"
 		return
 	}
-	if err := enableDesktopLocationAccess(); err != nil {
+	if err := enableDesktopLocationAccess(a.engine.Store.Root); err != nil {
 		a.status = "修复无线网络权限失败：" + err.Error()
 		return
 	}
@@ -2040,7 +2116,7 @@ func (a *App) fixWifiLocationAccess() {
 		a.status = "已写入位置服务设置；Windows 的位置开关需要重启后生效，请重启电脑再验证自动连接"
 		return
 	}
-	a.status = "已开启位置服务并重启无线服务，现在可以自动连接无线网络"
+	a.status = "已写入位置服务设置并重启无线服务；若自动连接仍失败，请重启电脑后重试"
 }
 
 // startupNeedsWifi reports whether startup should bring the wireless line
@@ -2080,7 +2156,7 @@ func (a *App) prepareStartupNetwork(scheme DesktopScheme, snapshot network.Snaps
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用启动 FlClash 失败："+err.Error())
 		} else if path != "" {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用已启动 FlClash："+path)
-			WaitForProxyTunnel(settings, 20*time.Second)
+			WaitForProxyTunnel(a.engine.Store.Root, settings, 20*time.Second)
 			if refreshed, refreshErr := a.engine.Net.Snapshot(); refreshErr == nil {
 				snapshot = refreshed
 			}
@@ -2454,7 +2530,7 @@ func managedRoutesMissing(dataRoot string, snapshot network.Snapshot) bool {
 func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot, mode string) error {
 	// Only touch the runtime while the managed tunnel is actually online; an
 	// unrecognised or offline tunnel keeps the previous runtime untouched.
-	if !ResolveProxyTunnel(snapshot, a.appSettings).Online() {
+	if !ResolveProxyTunnel(a.engine.Store.Root, snapshot, a.appSettings).Online() {
 		return nil
 	}
 	scheme, err := a.schemeStore.Load()
@@ -2576,7 +2652,7 @@ func (a *App) currentEffectiveMode() string {
 // fake address. The periodic inspector uses it so a core that reverted to its
 // own profile is reloaded even while every route still exists.
 func (a *App) ruleDomainDNSStale() bool {
-	rules, err := (RouteRuleStore{Root: a.engine.Store.Root}).Load()
+	rules, err := (RouteRuleStore{Root: a.engine.Store.Root}).LoadOrRepair()
 	if err != nil {
 		return false
 	}
@@ -2886,7 +2962,7 @@ func (a *App) exportProfile() {
 }
 
 func (a *App) profileOptionsForScheme(scheme DesktopScheme, snapshot network.Snapshot, mode string) (ProfileOptions, error) {
-	rules, err := a.ruleStore.Load()
+	rules, err := a.ruleStore.LoadOrRepair()
 	if err != nil {
 		return ProfileOptions{}, err
 	}
@@ -2907,19 +2983,19 @@ func (a *App) profileOptionsForScheme(scheme DesktopScheme, snapshot network.Sna
 	companyDNS := effectiveCompanyDNS(scheme, snapshot, mode)
 	rules = applyDefaultRuleDNS(rules, companyDNS, snapshot)
 	return ProfileOptions{
-		Mode:             mode,
-		Wifi:             scheme.WifiName,
-		Wired:            scheme.WiredName,
-		CompanyDNS:       companyDNS,
+		Mode:       mode,
+		Wifi:       scheme.WifiName,
+		Wired:      scheme.WiredName,
+		CompanyDNS: companyDNS,
 		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
-			return IsManagedProxyTunnelAdapter(snapshot, settings, adapter)
+			return IsManagedProxyTunnelAdapter(a.engine.Store.Root, snapshot, settings, adapter)
 		}),
-		RouteRules:       enabledRouteRules(rules),
-		DirectDomains:    policy.DirectDomains,
-		Programs:         policy.Programs,
-		DomainRules:      policy.DomainRules,
-		ProfileOverrides: overrides,
-		HostOverrides:    pinnedHostOverrides(settings),
+		RouteRules:            enabledRouteRules(rules),
+		DirectDomains:         policy.DirectDomains,
+		Programs:              policy.Programs,
+		DomainRules:           policy.DomainRules,
+		ProfileOverrides:      overrides,
+		HostOverrides:         pinnedHostOverrides(settings),
 		ProviderDataDirectory: strings.TrimSpace(settings.ProxyDataDirectory),
 	}, nil
 }
@@ -3032,7 +3108,7 @@ func (a *App) queryRoute() {
 			})
 			return
 		}
-		rules, err := a.ruleStore.Load()
+		rules, err := a.ruleStore.LoadOrRepair()
 		if err == nil {
 			rules = bindBuiltInRules(rules, snapshot, schemeOrDefault(a.scheme))
 			fallbackDNS := effectiveCompanyDNS(schemeOrDefault(a.scheme), snapshot, a.currentModeOrDefault(schemeOrDefault(a.scheme)))
@@ -3054,8 +3130,9 @@ func (a *App) queryRoute() {
 					RouteQueryPolicy{
 						DomainRules: policy.DomainRules,
 						DirectDNS:   fallbackDNS,
+						ProxyUplink: proxyUplinkName(schemeOrDefault(a.scheme), a.currentModeOrDefault(schemeOrDefault(a.scheme))),
 						ManagedTunnel: func(adapter network.Adapter) bool {
-							return IsManagedProxyTunnelAdapter(snapshot, a.appSettings, adapter)
+							return IsManagedProxyTunnelAdapter(a.engine.Store.Root, snapshot, a.appSettings, adapter)
 						},
 					},
 					endpoints, nil)
