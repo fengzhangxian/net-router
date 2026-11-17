@@ -110,7 +110,7 @@ func syncRulesFromFlClash(client *http.Client, controller flClashController, sna
 				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, queryErr))
 				continue
 			}
-			if isFlClashControllerServerError(queryErr) {
+			if flClashDomainQueryUnavailable(queryErr) {
 				// One upstream timeout only affects one name. Count it; only a
 				// failure of every probe means the core's DNS server is broken.
 				serverFailures++

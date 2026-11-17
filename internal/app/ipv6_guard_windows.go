@@ -119,16 +119,17 @@ func windowsIPv6EgressOps() ipv6EgressGuardOps {
 		SetIgnoreDefaultRoutes:  windows.SetIPv6IgnoreDefaultRoutes,
 		ReadRouterDiscovery:     windows.IPv6RouterDiscovery,
 		SetRouterDiscovery:      windows.SetIPv6RouterDiscovery,
-		// Restoring a default route for an adapter that is gone (for example
-		// after undocking) can never succeed; report it so the guard can
-		// still clear its record instead of failing every sync.
+		// Restoring a default route fails on an adapter that is gone or down
+		// (after undocking, or while a wireless link reconnects). Both cases
+		// re-learn their defaults when the interface returns, so the guard
+		// clears the record instead of failing every sync during the outage.
 		HasAdapter: func(id string) bool {
 			current, err := windows.Snapshot()
 			if err != nil {
 				return true
 			}
-			_, adapterErr := current.Adapter(id)
-			return adapterErr == nil
+			adapter, adapterErr := current.Adapter(id)
+			return adapterErr == nil && adapter.Up
 		},
 	}
 }

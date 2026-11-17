@@ -456,7 +456,10 @@ func TestOuterRouteRollbackPhysicalIdentity(t *testing.T) {
 			} else {
 				current.NextHop = "192.168.30.2"
 			}
-			s := network.Snapshot{Routes: []network.Route{{InterfaceID: current.InterfaceID, Prefix: current.Prefix, NextHop: current.NextHop}}}
+			s := network.Snapshot{
+				Adapters: []network.Adapter{{ID: "wired", Up: true}, {ID: "wifi", Up: true}},
+				Routes:   []network.Route{{InterfaceID: current.InterfaceID, Prefix: current.Prefix, NextHop: current.NextHop}},
+			}
 			op := &failingManagedRouteOperator{routes: map[string]ManagedNetworkRoute{current.Prefix + "|" + current.NextHop: current}}
 			err := restoreManagedRouteStateWithOperator(path, s, proxyRouteState{Routes: []ManagedNetworkRoute{current}}, proxyRouteState{Routes: []ManagedNetworkRoute{old}}, op)
 			if err != nil || op.forceDeleteCalls != 1 || op.addCalls != 1 || len(op.routes) != 1 {
@@ -466,6 +469,21 @@ func TestOuterRouteRollbackPhysicalIdentity(t *testing.T) {
 				t.Fatalf("wrong route: %+v", got)
 			}
 		})
+	}
+}
+
+func TestOuterRouteRollbackSkipsDownInterface(t *testing.T) {
+	path := filepath.Join(t.TempDir(), proxyRoutesFileName)
+	old := ManagedNetworkRoute{Scope: "rule:x", InterfaceID: "wifi", Prefix: "203.0.113.1/32", NextHop: "192.168.0.1"}
+	// The wireless line dropped while the apply ran: the route cannot be put
+	// back now, and failing the rollback would block the wired fallback too.
+	s := network.Snapshot{Adapters: []network.Adapter{{ID: "wifi", Up: false}}}
+	op := &failingManagedRouteOperator{routes: map[string]ManagedNetworkRoute{}}
+	if err := restoreManagedRouteStateWithOperator(path, s, proxyRouteState{}, proxyRouteState{Routes: []ManagedNetworkRoute{old}}, op); err != nil {
+		t.Fatalf("rollback failed over a down adapter: %v", err)
+	}
+	if op.addCalls != 0 {
+		t.Fatalf("route restore attempted on a down adapter: %+v", op)
 	}
 }
 

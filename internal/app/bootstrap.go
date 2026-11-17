@@ -398,7 +398,15 @@ func Run() {
 		app.startInstanceSignalMonitor()
 		app.startTopologyWatch()
 		app.refresh()
-		if *autoApply {
+		// The login task is only one way to open the application. A manual
+		// launch must also reconcile an enabled scheme and keep its network
+		// watcher alive; otherwise a Wi-Fi disconnect leaves the proxy nodes
+		// bound to the old interface until the next explicit apply.
+		scheme, schemeErr := (SchemeStore{Root: *dataDir}).Load()
+		if schemeErr != nil {
+			logging.AppendRuntimeLog(*dataDir, "启动读取网络方案失败："+schemeErr.Error())
+		}
+		if shouldReconcileOnLaunch(*autoApply, scheme) {
 			go app.waitAndApplyScheme()
 		}
 	})
@@ -406,6 +414,12 @@ func Run() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// shouldReconcileOnLaunch makes a normal GUI launch take over the saved
+// network scheme as well as the login task. A disabled scheme stays idle.
+func shouldReconcileOnLaunch(autoApply bool, scheme *DesktopScheme) bool {
+	return autoApply || scheme != nil && scheme.Enabled
 }
 
 // startupApplyMode chooses the mode the elevated startup path applies. It

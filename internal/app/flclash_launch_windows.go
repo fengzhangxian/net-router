@@ -269,12 +269,22 @@ func processStartTime(pid uint32) (time.Time, bool) {
 }
 
 func terminateProcess(pid uint32) error {
-	process, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+	process, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(process)
-	return windows.TerminateProcess(process, 1)
+	if err := windows.TerminateProcess(process, 1); err != nil {
+		return err
+	}
+	state, err := windows.WaitForSingleObject(process, 10_000)
+	if err != nil {
+		return err
+	}
+	if state != windows.WAIT_OBJECT_0 {
+		return fmt.Errorf("代理程序 PID %d 未在 10 秒内退出", pid)
+	}
+	return nil
 }
 
 // startFlClashExecutable launches FlClash detached so it keeps running after
@@ -306,6 +316,10 @@ func ensureFlClashRunning(dataRoot string, timeout time.Duration) (string, error
 	if err = probeFlClashController(dataRoot); err == nil {
 		return "", nil
 	}
+	var statusErr *flClashControllerStatusError
+	if errors.As(err, &statusErr) && (statusErr.StatusCode == 401 || statusErr.StatusCode == 403) {
+		return "", fmt.Errorf("代理控制器拒绝访问，请核对地址与密钥：%w", err)
+	}
 	path := detectFlClashExecutable(settings)
 	if path == "" {
 		return "", errors.New("未找到代理程序，请在设置中填写存在的代理程序 .exe 路径，或配置用于自动发现的程序文件名")
@@ -332,8 +346,7 @@ func ensureFlClashRunning(dataRoot string, timeout time.Duration) (string, error
 		logging.AppendRuntimeLog(dataRoot, fmt.Sprintf("代理程序（PID %d）无响应，正在重启", pid))
 		if terminateErr := terminateProcess(pid); terminateErr != nil {
 			logging.AppendRuntimeLog(dataRoot, "结束无响应的代理程序失败："+terminateErr.Error())
-		} else {
-			time.Sleep(time.Second)
+			return path, fmt.Errorf("代理程序仍在运行，已跳过重复启动：%w", terminateErr)
 		}
 		pid, startErr := startFlClashExecutable(path)
 		if startErr != nil {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -264,6 +265,17 @@ func (c applyRollbackContext) restoreFlClashRuntime() error {
 	return nil
 }
 
+// routeInterfaceUsable reports whether a route can be installed on its
+// interface right now. An absent or down adapter re-learns its own routes when
+// it comes back, so a rollback must not fail over it.
+func routeInterfaceUsable(snapshot network.Snapshot, interfaceID string) bool {
+	if strings.TrimSpace(interfaceID) == "" {
+		return false
+	}
+	adapter, err := snapshot.Adapter(interfaceID)
+	return err == nil && adapter.Up
+}
+
 func restoreManagedRouteStateWithOperator(path string, snapshot network.Snapshot, applied, previous proxyRouteState, operator managedRouteOperator) error {
 	var publicationErr error
 	previous.Routes, publicationErr = mergeManagedDNSRoutes(filepath.Dir(path), previous.Routes)
@@ -301,6 +313,11 @@ func restoreManagedRouteStateWithOperator(path string, snapshot network.Snapshot
 			continue
 		}
 		seen[key] = true
+		if !routeInterfaceUsable(snapshot, route.InterfaceID) {
+			// The adapter is gone or down; its routes cannot be restored now and
+			// the line re-learns them when it returns.
+			continue
+		}
 		if err := operator.Add(snapshot, route); err != nil {
 			errs = append(errs, fmt.Errorf("回滚恢复路由 %s 失败：%w", route.Prefix, err))
 		}

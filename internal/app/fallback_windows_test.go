@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"net-router/internal/network"
 )
@@ -127,6 +128,84 @@ func TestResolveEffectiveModeReturnsToPersistedModeAfterWiredRecovers(t *testing
 	mode, reason := resolveEffectiveMode(t.TempDir(), scheme, snapshot, AppSettings{AutoFallback: true})
 	if mode != "wired" || reason != "" {
 		t.Fatalf("recovered mode=%s reason=%s", mode, reason)
+	}
+}
+
+func TestSplitPriorityAllowsWiredFallbackWhileWifiDown(t *testing.T) {
+	snapshot := fixture()
+	snapshot.Adapters[1].Up = false
+	if shouldValidateSplitPriority(snapshot, "wired", "wifi", true) {
+		t.Fatal("offline Wi-Fi should not reject a wired fallback")
+	}
+	if !shouldValidateSplitPriority(snapshot, "wired", "wifi", false) {
+		t.Fatal("disabled fallback still requires a full split plan")
+	}
+	snapshot.Adapters[1].Up = true
+	if !shouldValidateSplitPriority(snapshot, "wired", "wifi", true) {
+		t.Fatal("both lines available should validate the priority plan")
+	}
+}
+
+func TestProxyRestartOnlyWhenSplitFallsBack(t *testing.T) {
+	now := time.Now()
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WifiID: "wifi"}
+	snapshot := fixture()
+	settings := AppSettings{AutoStartFlClash: true}
+	if !proxyRestartDue(scheme, snapshot, settings, "wired", now, time.Time{}) {
+		t.Fatal("proxy outage must be retried")
+	}
+	if proxyRestartDue(scheme, snapshot, settings, "wired", now, now.Add(5*time.Minute)) {
+		t.Fatal("restart retry was not throttled")
+	}
+	if proxyRestartDue(scheme, snapshot, settings, "split", now, time.Time{}) {
+		t.Fatal("healthy split mode should not restart the proxy")
+	}
+	snapshot.Adapters[1].Up = false
+	if proxyRestartDue(scheme, snapshot, settings, "wired", now, time.Time{}) {
+		t.Fatal("a Wi-Fi outage is not a proxy process outage")
+	}
+}
+
+func TestWifiReconnectDoesNotDependOnFallback(t *testing.T) {
+	now := time.Now()
+	snapshot := fixture()
+	snapshot.Adapters[1].Up = false
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WifiID: "wifi"}
+	settings := AppSettings{AutoConnectWifi: true, WifiAutoConnectSSID: "test-network"}
+	if !wifiReconnectDue(scheme, snapshot, settings, now, time.Time{}) {
+		t.Fatal("disconnected Wi-Fi must be retried while wired is available")
+	}
+	if wifiReconnectDue(scheme, snapshot, settings, now, now.Add(time.Minute)) {
+		t.Fatal("reconnection ignored the retry interval")
+	}
+	settings.AutoConnectWifi = false
+	if wifiReconnectDue(scheme, snapshot, settings, now, time.Time{}) {
+		t.Fatal("automatic wireless connection was disabled")
+	}
+	scheme.Mode = "wired"
+	settings.AutoConnectWifi = true
+	if wifiReconnectDue(scheme, snapshot, settings, now, time.Time{}) {
+		t.Fatal("wired mode does not need the wireless line")
+	}
+}
+
+func TestLaunchReconcilesEnabledScheme(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		autoApply bool
+		scheme    *DesktopScheme
+		want      bool
+	}{
+		{"manual launch with enabled scheme", false, &DesktopScheme{Enabled: true}, true},
+		{"login task with enabled scheme", true, &DesktopScheme{Enabled: true}, true},
+		{"disabled scheme", false, &DesktopScheme{}, false},
+		{"no saved scheme", false, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldReconcileOnLaunch(tc.autoApply, tc.scheme); got != tc.want {
+				t.Fatalf("shouldReconcileOnLaunch=%t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 

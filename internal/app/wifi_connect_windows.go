@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -300,7 +301,11 @@ func connectWifiProfile(ssid string, interfaceGUID string) error {
 	if name, ok := wlanSavedProfileName(interfaceGUID, ssid); ok {
 		profileName = name
 	}
-	command := exec.Command("netsh.exe", "wlan", "connect", "name="+profileName)
+	// A stalled WLAN service must not block the serial network worker and
+	// prevent wired fallback or later recovery attempts indefinitely.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, "netsh.exe", "wlan", "connect", "name="+profileName)
 	command.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windows.CREATE_NO_WINDOW,

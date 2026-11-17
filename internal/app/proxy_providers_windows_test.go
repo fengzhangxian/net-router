@@ -67,6 +67,38 @@ rules:
 	}
 }
 
+func TestTransformProfileRebindsProviderOverrideOnWiredFallback(t *testing.T) {
+	raw := []byte(`
+proxy-providers:
+  provider-a:
+    type: http
+    url: https://provider.invalid/config.yaml
+    override:
+      interface-name: WLAN
+proxy-groups:
+  - name: PROXY
+    type: select
+    use: [provider-a]
+rules:
+  - MATCH,PROXY
+`)
+	out, _, err := TransformProfile(raw, ProfileOptions{
+		Mode: "wired", Wifi: "WLAN", Wired: "Ethernet", CompanyDNS: "192.0.2.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err = yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	providers := parsed["proxy-providers"].(map[string]any)
+	override := providers["provider-a"].(map[string]any)["override"].(map[string]any)
+	if override["interface-name"] != "Ethernet" {
+		t.Fatalf("wired fallback retained stale provider interface: %+v", override)
+	}
+}
+
 func TestProviderServerCacheRespectsTTL(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {

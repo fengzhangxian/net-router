@@ -536,6 +536,40 @@ func TestFlClashDNSVerificationFailsWhenEveryDomainFails(t *testing.T) {
 	}
 }
 
+// A controller that does not answer one domain in time is a domain-level
+// failure, not proof that the core is broken; blocking the apply for it would
+// keep the whole scheme from converging while every other name resolves.
+func TestFlClashDNSVerificationWarnsOnControllerTimeout(t *testing.T) {
+	core := &flClashDNSTestController{answer: func(domain string, _ bool) (string, int) {
+		if domain == "slow.example.com" {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return `{"Answer":[{"data":"93.184.216.34"}]}`, http.StatusOK
+	}}
+	controller := core.start(t)
+	expected := flClashExpectedRuntime{DomainRules: []string{"a.example.com", "slow.example.com"}}
+	check := verifyFlClashDNSWithCacheFallback(&http.Client{Timeout: 100 * time.Millisecond}, controller, expected, nil, false)
+	if check.err != nil {
+		t.Fatalf("one timing-out domain blocked the apply: %v", check.err)
+	}
+	if !strings.Contains(strings.Join(check.warnings, "\n"), "slow.example.com") {
+		t.Fatalf("timeout did not surface as a domain warning: %v", check.warnings)
+	}
+}
+
+func TestFlClashDNSVerificationFailsWhenEveryDomainTimesOut(t *testing.T) {
+	core := &flClashDNSTestController{answer: func(string, bool) (string, int) {
+		time.Sleep(300 * time.Millisecond)
+		return `{"Answer":[{"data":"93.184.216.34"}]}`, http.StatusOK
+	}}
+	controller := core.start(t)
+	expected := flClashExpectedRuntime{DomainRules: []string{"a.example.com", "b.example.com"}}
+	check := verifyFlClashDNSWithCacheFallback(&http.Client{Timeout: 100 * time.Millisecond}, controller, expected, nil, false)
+	if !errors.Is(check.err, errFlClashDNSVerification) {
+		t.Fatalf("every domain timing out must still block the apply, got %v", check.err)
+	}
+}
+
 func TestFlClashDNSVerificationWarnsOnSingleDomainFailure(t *testing.T) {
 	core := &flClashDNSTestController{answer: func(domain string, _ bool) (string, int) {
 		if domain == "broken.example.com" {

@@ -69,12 +69,12 @@ func TestProfilePreservesRulesAndCredentials(t *testing.T) {
 	if err = yaml.Unmarshal(out, &m); err != nil {
 		t.Fatal(err)
 	}
-	if s.Nodes != 2 || s.Bound != 1 || s.Groups != 1 || s.Rules < 3 || s.Exclusions != 5 {
+	if s.Nodes != 2 || s.Bound != 1 || s.Groups != 1 || s.Rules < 3 || s.Exclusions != 6 {
 		t.Fatalf("unexpected counts: %+v", s)
 	}
 	excluded := strings.Join(stringSlice(m["tun"].(map[string]any)["route-exclude-address"]), "\n")
-	if !strings.Contains(excluded, "192.168.30.1/32") {
-		t.Fatalf("company DNS must stay outside the tunnel: %s", excluded)
+	if !strings.Contains(excluded, "192.168.30.1/32") || !strings.Contains(excluded, "1.1.1.1/32") {
+		t.Fatalf("company and source DNS must stay outside the tunnel: %s", excluded)
 	}
 	nodes := m["proxies"].([]any)
 	proxy := nodes[0].(map[string]any)

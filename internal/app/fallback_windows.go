@@ -271,6 +271,24 @@ func effectiveModeDirect(persistedMode, effectiveMode string) bool {
 	return effectiveMode == "wired" || (effectiveMode == "wifi" && persistedMode == "wired")
 }
 
+// wifiReconnectDue is independent of the fallback switch: an unavailable
+// configured Wi-Fi line should be retried even when automatic mode fallback
+// was disabled. The caller throttles attempts to avoid repeatedly joining.
+func wifiReconnectDue(scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, now, nextAttempt time.Time) bool {
+	return scheme.Mode == "split" && settings.AutoConnectWifi &&
+		strings.TrimSpace(settings.WifiAutoConnectSSID) != "" && !now.Before(nextAttempt) &&
+		!adapterCarriesTraffic(snapshot, scheme.WifiID)
+}
+
+// proxyRestartDue limits restart attempts after an active split scheme has
+// fallen back to wired because its proxy tunnel or controller is unavailable.
+// Wi-Fi outages are handled separately by wifiReconnectDue.
+func proxyRestartDue(scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, desiredMode string, now, nextAttempt time.Time) bool {
+	return scheme.Mode == "split" && desiredMode == "wired" && settings.AutoStartFlClash &&
+		adapterCarriesTraffic(snapshot, scheme.WiredID) && adapterCarriesTraffic(snapshot, scheme.WifiID) &&
+		!now.Before(nextAttempt)
+}
+
 func resolveEffectiveMode(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings) (string, string) {
 	wiredUsable := adapterCarriesTraffic(snapshot, scheme.WiredID)
 	wifiUsable := adapterCarriesTraffic(snapshot, scheme.WifiID)

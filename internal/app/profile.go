@@ -7,6 +7,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"net-router/internal/network"
 	"net/netip"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -86,6 +87,58 @@ type ProfileOptions struct {
 
 // ruleDNSHosts lists /32 (or /128) prefixes for every plain DNS server the
 // rules rely on, so they can be kept outside the TUN capture.
+// plainDNSHosts collects configured resolver endpoints that must stay outside
+// TUN DNS hijacking. Resolve them from the emitted DNS block, including source
+// profile and per-domain policy values, without assuming particular providers.
+func plainDNSHosts(dns *yaml.Node) []string {
+	seen := map[string]bool{}
+	var hosts []string
+	add := func(value string) {
+		value, _, _ = strings.Cut(strings.TrimSpace(value), "#")
+		if strings.Contains(value, "://") {
+			endpoint, err := url.Parse(value)
+			if err != nil {
+				return
+			}
+			value = endpoint.Hostname()
+		}
+		if addrPort, err := netip.ParseAddrPort(value); err == nil {
+			value = addrPort.Addr().String()
+		}
+		addr, err := netip.ParseAddr(value)
+		if err != nil || !addr.Is4() || !addr.IsGlobalUnicast() {
+			return
+		}
+		prefix := netip.PrefixFrom(addr, 32).String()
+		if !seen[prefix] {
+			seen[prefix] = true
+			hosts = append(hosts, prefix)
+		}
+	}
+	collect := func(node *yaml.Node) {
+		if node == nil {
+			return
+		}
+		var values []string
+		if err := node.Decode(&values); err == nil {
+			for _, value := range values {
+				add(value)
+			}
+		} else if node.Kind == yaml.ScalarNode {
+			add(node.Value)
+		}
+	}
+	for _, key := range []string{"default-nameserver", "nameserver", "fallback", "direct-nameserver", "proxy-server-nameserver"} {
+		collect(field(dns, key))
+	}
+	if policy := field(dns, "nameserver-policy"); policy != nil && policy.Kind == yaml.MappingNode {
+		for i := 1; i < len(policy.Content); i += 2 {
+			collect(policy.Content[i])
+		}
+	}
+	return hosts
+}
+
 func ruleDNSHosts(rules []RouteRule, companyDNS string) []string {
 	seen := map[string]bool{}
 	var hosts []string
@@ -414,7 +467,11 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			}
 		}
 	}
-	if hasProviders && (mode == "split" || mode == "wifi") {
+	if hasProviders {
+		providerInterface := options.Wired
+		if mode == "split" || mode == "wifi" {
+			providerInterface = wifi
+		}
 		for index := 0; index+1 < len(providers.Content); index += 2 {
 			name := providers.Content[index].Value
 			provider := providers.Content[index+1]
@@ -425,7 +482,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			if overrideErr != nil {
 				return nil, summary, fmt.Errorf("proxy-provider %s 的 override 格式错误：%w", name, overrideErr)
 			}
-			put(override, "interface-name", wifi)
+			put(override, "interface-name", providerInterface)
 		}
 	}
 	prefixes := []string{}
@@ -737,6 +794,13 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	// resolver and must win; categories stay the catch-all behind them. Managed
 	// DNS may replace the whole policy mapping, so re-read the live node.
 	orderCategoryPoliciesLast(field(dns, "nameserver-policy"))
+	for _, resolver := range plainDNSHosts(dns) {
+		if !seen[resolver] {
+			seen[resolver] = true
+			prefixes = append(prefixes, resolver)
+		}
+	}
+	put(tun, "route-exclude-address", prefixes)
 	groups := field(root, "proxy-groups")
 	if groups != nil {
 		summary.Groups = len(groups.Content)

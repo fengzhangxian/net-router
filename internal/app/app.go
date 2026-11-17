@@ -1759,6 +1759,11 @@ func (a *App) wiredAdapterForApply() (network.Adapter, error) {
 	return network.Adapter{}, err
 }
 
+func shouldValidateSplitPriority(snapshot network.Snapshot, wiredID, wifiID string, autoFallback bool) bool {
+	return adapterCarriesTraffic(snapshot, wiredID) &&
+		(adapterCarriesTraffic(snapshot, wifiID) || !autoFallback)
+}
+
 func (a *App) applyMode(mode string) {
 	// The temporary wireless mode is never stored as the user's selection.
 	persistedMode := mode
@@ -1780,9 +1785,9 @@ func (a *App) applyMode(mode string) {
 			a.status = "智能分流需要连接并选择备用无线网卡"
 			return
 		}
-		// With the wired adapter not carrying traffic the wireless line
-		// temporarily takes over, so there is no priority plan to validate yet.
-		if adapterCarriesTraffic(a.snapshot, wired.ID) {
+		// The plan may temporarily run on wired while Wi-Fi reconnects.
+		// Validate a two-line priority only when both lines carry traffic.
+		if shouldValidateSplitPriority(a.snapshot, wired.ID, wifi.ID, a.autoFallback) {
 			if _, err = network.MakePriorityPlan(a.snapshot, wired.ID, wifi.ID); err != nil {
 				a.status = "当前网络不能启用智能分流：" + err.Error()
 				return
@@ -1852,6 +1857,9 @@ func (a *App) applyMode(mode string) {
 			// persisted mode can resume once the wired line recovers.
 			return a.applyModeMetrics(scheme, snapshot, effective.Mode, sync)
 		})
+		// A failed first sync must still leave recovery active. The watcher
+		// retries when the missing line, tunnel or DNS comes back.
+		a.startRouteWatch()
 		if err != nil {
 			return err
 		}
@@ -1860,7 +1868,6 @@ func (a *App) applyMode(mode string) {
 				return fmt.Errorf("网络分流已应用，但自动启动设置失败：%w", err)
 			}
 		}
-		a.startRouteWatch()
 		return nil
 	})
 }
@@ -2204,6 +2211,8 @@ func (a *App) startRouteWatch() {
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		initial := time.NewTimer(0)
+		defer initial.Stop()
 		const offlineStatus = "暂无可用网络，等待网络恢复"
 		// An inspection changes routes and may reload FlClash, which itself
 		// raises route events. Keep event-driven inspections at least this far
@@ -2212,9 +2221,11 @@ func (a *App) startRouteWatch() {
 		lastHealthError := ""
 		nextSubscriptionAttempt := time.Time{}
 		nextWifiAttempt := time.Time{}
+		nextProxyAttempt := time.Time{}
 		lastInspection := time.Time{}
 		for {
 			select {
+			case <-initial.C:
 			case <-ticker.C:
 			case <-events:
 				wait := 1500 * time.Millisecond
@@ -2241,6 +2252,7 @@ func (a *App) startRouteWatch() {
 						// After sleep the saved retry window may still be open;
 						// reconnect and verify immediately instead of waiting.
 						nextWifiAttempt = time.Time{}
+						nextProxyAttempt = time.Time{}
 					}
 					publicationState, stateErr := readHealthPublicationState(a.engine.Store.Root)
 					if stateErr != nil {
@@ -2288,6 +2300,18 @@ func (a *App) startRouteWatch() {
 							return nil
 						}
 						desiredMode, fallbackReason := resolveEffectiveMode(a.engine.Store.Root, *scheme, snapshot, settings)
+						// Startup is not the only time FlClash can hang. When a live
+						// split scheme has fallen back to wired with both physical lines
+						// available, retry its owned proxy process at a bounded cadence.
+						if proxyRestartDue(*scheme, snapshot, settings, desiredMode, now, nextProxyAttempt) {
+							nextProxyAttempt = now.Add(5 * time.Minute)
+							if _, startErr := ensureFlClashRunning(a.engine.Store.Root, flClashLaunchTimeout); startErr != nil {
+								logging.AppendRuntimeLog(a.engine.Store.Root, "网络巡检恢复代理程序失败："+startErr.Error())
+							} else if refreshed, snapshotErr := a.engine.Net.Snapshot(); snapshotErr == nil {
+								snapshot = refreshed
+								desiredMode, fallbackReason = resolveEffectiveMode(a.engine.Store.Root, *scheme, snapshot, settings)
+							}
+						}
 						guardSettings, skipGuard := forwardingGuardSettings(settings, *scheme, snapshot, desiredMode)
 						if !skipGuard {
 							if guardErr := protectConfiguredEgress(a.engine.Store.Root, guardSettings, *scheme, snapshot); guardErr != nil {
@@ -2299,16 +2323,12 @@ func (a *App) startRouteWatch() {
 							a.setAutoStatus(guardErr.Error(), false)
 							return nil
 						}
-						if scheme.Mode == "split" && fallbackReason != "" && settings.AutoConnectWifi &&
-							strings.TrimSpace(settings.WifiAutoConnectSSID) != "" && time.Now().After(nextWifiAttempt) {
-							adapter, adapterErr := snapshot.Adapter(scheme.WifiID)
-							if adapterErr != nil || !adapter.Up {
-								nextWifiAttempt = time.Now().Add(60 * time.Second)
-								ssid := settings.WifiAutoConnectSSID
-								a.networkRecovery.wait(now, "正在重新连接无线网络："+ssid)
-								if err := connectWifiProfile(ssid, scheme.WifiID); err != nil {
-									logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+err.Error())
-								}
+						if wifiReconnectDue(*scheme, snapshot, settings, now, nextWifiAttempt) {
+							nextWifiAttempt = now.Add(60 * time.Second)
+							ssid := settings.WifiAutoConnectSSID
+							a.networkRecovery.wait(now, "正在重新连接无线网络："+ssid)
+							if err := connectWifiProfile(ssid, scheme.WifiID); err != nil {
+								logging.AppendRuntimeLog(a.engine.Store.Root, "自动巡检连接无线网络失败："+err.Error())
 							}
 						}
 						previousMode := a.currentEffectiveMode()
@@ -2330,10 +2350,14 @@ func (a *App) startRouteWatch() {
 						if !a.networkRecovery.ready(now) {
 							// A failed recovery is retried after a short delay;
 							// polling must not replay the same failed apply.
+							logging.AppendRuntimeLog(a.engine.Store.Root, "网络巡检等待上一轮恢复的重试窗口")
 							return nil
 						}
 						dnsStale := a.ruleDomainDNSStale()
 						if modeChanged || routeMissing || needRuntime || forceApply || dnsStale {
+							logging.AppendRuntimeLog(a.engine.Store.Root, fmt.Sprintf(
+								"网络巡检重新同步：出口=%s（上一轮 %s，原因=%s），路由缺失=%t，运行时变化=%t，DNS=%t，强制=%t",
+								desiredMode, previousMode, fallbackReason, routeMissing, needRuntime, dnsStale, forceApply))
 							a.networkRecovery.begin(now, recoveryEventReason(recoveryEvent{
 								previousMode: previousMode, desiredMode: desiredMode, fallbackReason: fallbackReason,
 								routeMissing: routeMissing, woke: woke, forceApply: forceApply,

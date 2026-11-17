@@ -331,6 +331,42 @@ func TestProfileManagedDNSDisabledRegeneratesFromSource(t *testing.T) {
 	}
 }
 
+func TestProfileKeepsSourceResolversOutsideTun(t *testing.T) {
+	options := profileOptions()
+	raw := `proxies:
+  - {name: test-node, type: vless, server: example.com, port: 443, uuid: test-only}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [test-node]}
+rules:
+  - MATCH,PROXY
+dns:
+  default-nameserver: [203.0.113.53]
+  nameserver: [udp://198.51.100.53:53#DIRECT]
+  proxy-server-nameserver: [192.0.2.53#WLAN]
+  nameserver-policy:
+    '+.example.com': [192.0.2.54#DIRECT]
+    '+.local': [127.0.0.1:5359#DIRECT]
+`
+	out, _, err := TransformProfile([]byte(raw), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := yaml.Unmarshal(out, &document); err != nil {
+		t.Fatal(err)
+	}
+	tun := document["tun"].(map[string]any)
+	excluded := stringSlice(tun["route-exclude-address"])
+	for _, want := range []string{"203.0.113.53/32", "198.51.100.53/32", "192.0.2.53/32", "192.0.2.54/32"} {
+		if !containsString(excluded, want) {
+			t.Fatalf("resolver %s missing from TUN exclusions: %v", want, excluded)
+		}
+	}
+	if containsString(excluded, "127.0.0.1/32") {
+		t.Fatalf("loopback listener must not become a physical route: %v", excluded)
+	}
+}
+
 func TestFakeFilterAddsExceptionForEveryEnabledDomainRule(t *testing.T) {
 	options := profileOptions()
 	options.RouteRules = []RouteRule{

@@ -788,6 +788,24 @@ func isFlClashControllerServerError(err error) bool {
 	return errors.As(err, &statusErr) && statusErr.StatusCode >= 500
 }
 
+// flClashDomainQueryUnavailable reports whether one domain's lookup failed
+// without proving the core's DNS server is broken: a 5xx answer, a transport
+// timeout, or a client deadline. Such a failure is counted per domain; only
+// every probed domain failing blocks the apply.
+func flClashDomainQueryUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isFlClashControllerServerError(err) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func getFlClashControllerJSON(client *http.Client, controller flClashController, path string, target any) error {
 	request, err := http.NewRequest(http.MethodGet, controller.baseURL+path, nil)
 	if err != nil {
@@ -1165,7 +1183,7 @@ func verifyFlClashDomain(client *http.Client, controller flClashController, doma
 			}
 		}
 	}
-	if isFlClashControllerServerError(controllerErr) {
+	if flClashDomainQueryUnavailable(controllerErr) {
 		result.controllerServerErr = controllerErr
 	} else if controllerErr != nil {
 		result.err = fmt.Errorf("%w：%s：%v", errFlClashDNSVerification, domain, controllerErr)
