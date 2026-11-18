@@ -14,8 +14,54 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
+
+// overlapLogMu guards overlapLogged, which remembers the existing overlaps
+// already written per data directory. Reconcile runs on every inspection and
+// every refresh; without this the same message would be appended for each run.
+var (
+	overlapLogMu  sync.Mutex
+	overlapLogged = map[string]map[string]bool{}
+)
+
+// logNewRouteOverlaps writes an existing overlap once and stays silent while
+// the same set keeps recurring, so the runtime log records the state change
+// instead of the reload cadence.
+func logNewRouteOverlaps(root string, conflicts []ManagedRouteConflict) {
+	overlapLogMu.Lock()
+	if len(conflicts) == 0 {
+		delete(overlapLogged, root)
+		overlapLogMu.Unlock()
+		return
+	}
+	logged := overlapLogged[root]
+	if logged == nil {
+		logged = map[string]bool{}
+		overlapLogged[root] = logged
+	}
+	fresh := make([]string, 0, len(conflicts))
+	stillCurrent := make(map[string]bool, len(conflicts))
+	for _, conflict := range conflicts {
+		key := managedRouteConflictKey(conflict)
+		stillCurrent[key] = true
+		if !logged[key] {
+			logged[key] = true
+			fresh = append(fresh, conflict.String())
+		}
+	}
+	// Drop entries that no longer overlap so a later recurrence is reported again.
+	for key := range logged {
+		if !stillCurrent[key] {
+			delete(logged, key)
+		}
+	}
+	overlapLogMu.Unlock()
+	for _, text := range fresh {
+		logging.AppendRuntimeLog(root, "既有路由重叠："+text)
+	}
+}
 
 const proxyRoutesFileName = "proxy-routes.json"
 
@@ -271,6 +317,7 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 	}
 	conflictKeys := []string{}
 	seenConflicts := make(map[string]bool)
+	existingConflicts := make([]ManagedRouteConflict, 0, 4)
 	for _, conflict := range DetectManagedRouteConflicts(snapshot, desired, previous.Routes) {
 		key := managedRouteConflictKey(conflict)
 		if seenConflicts[key] {
@@ -283,11 +330,12 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 		if existing {
 			// The same overlap was already shown on an earlier apply. Keep it in
 			// the runtime log instead of flooding the status bar on every reload.
-			logging.AppendRuntimeLog(filepath.Dir(statePath), "既有路由重叠："+conflict.String())
+			existingConflicts = append(existingConflicts, conflict)
 			continue
 		}
 		warnings = append(warnings, conflict.String())
 	}
+	logNewRouteOverlaps(filepath.Dir(statePath), existingConflicts)
 	desiredByKey := make(map[string]ManagedNetworkRoute, len(desired))
 	for _, route := range desired {
 		desiredByKey[managedPhysicalKey(route)] = route

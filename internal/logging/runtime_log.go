@@ -33,10 +33,31 @@ func appendRuntimeLog(dataRoot, message string, singleLine bool) {
 		message = RedactSecrets(message)
 	}
 	line := time.Now().Format(time.RFC3339) + " " + message + "\n"
-	file, err := os.OpenFile(filepath.Join(dataRoot, "net-router.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	path := filepath.Join(dataRoot, "net-router.log")
+	file, err := openRuntimeLog(path)
 	if err != nil {
 		return
 	}
 	_, _ = file.WriteString(line)
 	_ = file.Close()
+}
+
+// maxRuntimeLogBytes bounds the runtime log. A repeated condition must not be
+// able to fill the user's disk before anyone notices; one previous generation
+// is enough to inspect what happened just before the cut.
+var maxRuntimeLogBytes int64 = 8 << 20
+
+func openRuntimeLog(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := file.Stat()
+	if statErr != nil || info.Size() <= maxRuntimeLogBytes {
+		return file, nil
+	}
+	_ = file.Close()
+	_ = os.Remove(path + ".1")
+	_ = os.Rename(path, path+".1")
+	return os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 }

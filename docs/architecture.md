@@ -81,4 +81,4 @@ Mihomo 自上而下匹配 `nameserver-policy`，因此生成时把 `geosite:`、
 
 ## 版本与本机文件
 
-当前版本为 `0.9.3`。`mygo.json`、`internal/app/version.go` 和发行产物版本需要同步修改。`.gitignore` 按源码目录放行，持续排除订阅、凭据、诊断数据、工具链、第三方源码副本和构建产物。
+当前版本为 `0.9.4`。`mygo.json`、`internal/app/version.go` 和发行产物版本需要同步修改。`.gitignore` 按源码目录放行，持续排除订阅、凭据、诊断数据、工具链、第三方源码副本和构建产物。

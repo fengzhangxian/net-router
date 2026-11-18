@@ -3,8 +3,10 @@ package app
 import (
 	"errors"
 	"fmt"
+	"net-router/internal/network"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -88,4 +90,41 @@ func TestWaitForDesktopLocationMarkerReportsFailure(t *testing.T) {
 	if err := waitForDesktopLocationMarker(path); err == nil || err.Error() != "denied" {
 		t.Fatalf("err=%v", err)
 	}
+}
+
+func TestExistingRouteOverlapsLoggedOnce(t *testing.T) {
+	root := t.TempDir()
+	conflict := ManagedRouteConflict{
+		Desired:  ManagedNetworkRoute{Scope: "rule", Prefix: "10.0.0.0/8", InterfaceID: "wired", NextHop: "192.168.1.1"},
+		External: network.Route{Prefix: "10.8.0.0/24", InterfaceName: "VPN", InterfaceID: "vpn", NextHop: "0.0.0.0"},
+		Reason:   "更具体的外部路由优先",
+	}
+	for i := 0; i < 5; i++ {
+		logNewRouteOverlaps(root, []ManagedRouteConflict{conflict})
+	}
+	if got := countRuntimeLines(t, root, "既有路由重叠"); got != 1 {
+		t.Fatalf("repeat logged %d times", got)
+	}
+	// Once the overlap disappears it stops being remembered, so a recurrence is
+	// reported again instead of being silently dropped.
+	logNewRouteOverlaps(root, nil)
+	logNewRouteOverlaps(root, []ManagedRouteConflict{conflict})
+	if got := countRuntimeLines(t, root, "既有路由重叠"); got != 2 {
+		t.Fatalf("recurrence logged %d times", got)
+	}
+}
+
+func countRuntimeLines(t *testing.T, root, needle string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "net-router.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, needle) {
+			count++
+		}
+	}
+	return count
 }
