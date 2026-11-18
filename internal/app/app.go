@@ -2107,11 +2107,18 @@ func (a *App) waitAndApplyScheme() {
 // that the network shell needs before it may join a wireless profile.
 func (a *App) fixWifiLocationAccess() {
 	if !isElevated() {
-		if err := requestElevationArgs("--enable-desktop-location", "--data-dir", a.engine.Store.Root); err != nil {
+		marker, err := beginDesktopLocationRepair(a.engine.Store.Root)
+		if err != nil {
 			a.status = "修复无线网络权限失败：" + err.Error()
 			return
 		}
 		a.status = "已请求管理员权限，正在修复无线网络连接权限"
+		// Waiting for the elevated helper would freeze the window for as long as
+		// the user takes to answer UAC, so the result is applied asynchronously.
+		go func() {
+			repairErr := waitForDesktopLocationMarker(marker)
+			a.setWifiLocationRepairResult(repairErr)
+		}()
 		return
 	}
 	if err := enableDesktopLocationAccess(a.engine.Store.Root); err != nil {
@@ -2124,6 +2131,29 @@ func (a *App) fixWifiLocationAccess() {
 		return
 	}
 	a.status = "已写入位置服务设置并重启无线服务；若自动连接仍失败，请重启电脑后重试"
+}
+
+// setWifiLocationRepairResult applies the outcome of a repair that finished on
+// another thread, so the status and the "位置服务未开启" hint refresh without a
+// manual reopen.
+func (a *App) setWifiLocationRepairResult(repairErr error) {
+	apply := func() {
+		if repairErr != nil {
+			a.status = "修复无线网络权限失败：" + repairErr.Error()
+			return
+		}
+		a.wifiLocationAllowed = wifiLocationUsable()
+		if !a.wifiLocationAllowed {
+			a.status = "已写入位置服务设置；Windows 的位置开关需要重启后生效，请重启电脑再验证自动连接"
+			return
+		}
+		a.status = "已写入位置服务设置并重启无线服务；若自动连接仍失败，请重启电脑后重试"
+	}
+	if a.win == nil {
+		apply()
+		return
+	}
+	a.win.Update(apply)
 }
 
 // startupNeedsWifi reports whether startup should bring the wireless line

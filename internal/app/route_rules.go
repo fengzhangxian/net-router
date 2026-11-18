@@ -21,6 +21,11 @@ import (
 	"time"
 )
 
+// routeRulesFileVersion is the highest schema version this build reads and writes.
+const routeRulesFileVersion = 1
+
+var errRouteRulesUnsupportedVersion = errors.New("访问规则文件版本不受支持")
+
 const routeRulesFileName = "route-rules.json"
 
 type RouteRule struct {
@@ -82,7 +87,7 @@ func (s RouteRuleStore) Load() ([]RouteRule, error) {
 	raw, err := os.ReadFile(s.Path())
 	if errors.Is(err, os.ErrNotExist) {
 		rules := defaultRouteRules()
-		return rules, s.Save(rules)
+		return rules, s.saveRulesUnlocked(rules)
 	}
 	if err != nil {
 		return nil, err
@@ -91,8 +96,8 @@ func (s RouteRuleStore) Load() ([]RouteRule, error) {
 	if err = json.Unmarshal(raw, &state); err != nil {
 		return nil, errRouteRulesCorrupt
 	}
-	if state.Version != 1 {
-		return nil, errors.New("访问规则文件版本不受支持")
+	if state.Version != routeRulesFileVersion {
+		return nil, errRouteRulesUnsupportedVersion
 	}
 	for i := range state.Rules {
 		state.Rules[i], err = normalizeRouteRule(state.Rules[i])
@@ -148,6 +153,12 @@ func (s RouteRuleStore) LoadOrRepairResult() ([]RouteRule, bool, error) {
 }
 
 func (s RouteRuleStore) Save(rules []RouteRule) error {
+	routeRulesWriteMu.Lock()
+	defer routeRulesWriteMu.Unlock()
+	return s.saveRulesUnlocked(rules)
+}
+
+func (s RouteRuleStore) saveRulesUnlocked(rules []RouteRule) error {
 	normalized := make([]RouteRule, 0, len(rules))
 	for _, rule := range rules {
 		next, err := normalizeRouteRule(rule)
@@ -159,7 +170,7 @@ func (s RouteRuleStore) Save(rules []RouteRule) error {
 	if err := validateUniqueRouteRules(normalized); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(RouteRulesState{Version: 1, Rules: normalized}, "", "  ")
+	raw, err := json.MarshalIndent(RouteRulesState{Version: routeRulesFileVersion, Rules: normalized}, "", "  ")
 	if err != nil {
 		return err
 	}

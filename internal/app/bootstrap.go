@@ -30,16 +30,21 @@ func Run() {
 	removeStartup := flag.Bool("remove-startup", false, "删除最高权限开机任务")
 	_ = flag.Bool("elevated", false, "由 UAC 启动的窗口")
 	enableLocation := flag.Bool("enable-desktop-location", false, "允许桌面程序访问位置信息")
+	desktopLocationMarker := flag.String("desktop-location-marker", "", "内部使用：位置权限修复完成标记")
 	allowExisting := flag.Bool("allow-existing", false, "替换正在退出的普通权限实例")
 	cleanup := flag.Bool("cleanup", false, "撤销 Net Router 创建的网络状态后退出")
 	cleanupMarker := flag.String("cleanup-marker", "", "内部使用：管理员清理完成标记")
 	flag.Parse()
 	if *enableLocation {
 		if err := enableDesktopLocationAccess(*dataDir); err != nil {
+			writeCleanupMarker(*desktopLocationMarker, "error: "+err.Error())
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Println("desktop location access enabled")
+		writeCleanupMarker(*desktopLocationMarker, "desktop location access enabled")
+		if *desktopLocationMarker == "" {
+			fmt.Println("desktop location access enabled")
+		}
 		return
 	}
 	if *snapshotPath != "" {

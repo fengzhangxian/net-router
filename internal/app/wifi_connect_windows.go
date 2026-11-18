@@ -49,14 +49,47 @@ func desktopLocationAccessEnabled() bool {
 // locationConsentEnabled reports whether the consent store allows desktop
 // applications to use the location service. The per-user value wins over the
 // machine-wide one, and a "Deny" on either side blocks the wireless stack.
+// An elevated process must not read HKCU alone: UAC may leave the token on the
+// administrator account while Windows evaluates the signed-in user's hive.
 func locationConsentEnabled() bool {
-	if value, ok := readLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey); ok {
-		return strings.EqualFold(strings.TrimSpace(value), "Allow")
+	if !locationServiceEnabled() {
+		return false
+	}
+	if value, ok := readLocationConsentForInteractiveUser(); ok {
+		return locationConsentValueAllows(value)
 	}
 	if value, ok := readLocationConsent(registry.LOCAL_MACHINE, desktopLocationConsentKey); ok {
-		return strings.EqualFold(strings.TrimSpace(value), "Allow")
+		return locationConsentValueAllows(value)
 	}
 	return false
+}
+
+func locationConsentValueAllows(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "Allow")
+}
+
+// readLocationConsentForInteractiveUser returns the desktop consent value for
+// the account that signed in, not necessarily the elevation account.
+func readLocationConsentForInteractiveUser() (string, bool) {
+	sid := interactiveUserSID()
+	current, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if sid != nil && err == nil && current.User.Sid != nil && sid.Equals(current.User.Sid) {
+		return readLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey)
+	}
+	if sid == nil {
+		return "", false
+	}
+	path := sid.String() + `\` + desktopLocationConsentKey + `\` + desktopLocationUserKeyName
+	key, err := registry.OpenKey(registry.USERS, path, registry.QUERY_VALUE)
+	if err != nil {
+		return "", false
+	}
+	defer key.Close()
+	value, _, err := key.GetStringValue("Value")
+	if err != nil {
+		return "", false
+	}
+	return value, true
 }
 
 // locationServiceEnabled reports the master switch of the Windows location
