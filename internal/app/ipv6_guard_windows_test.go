@@ -691,3 +691,39 @@ func TestIPv6GuardStatusDistinguishesMissingLedger(t *testing.T) {
 		t.Fatalf("valid ledger without routes: %q", a.ipv6GuardStatus)
 	}
 }
+
+func TestIPv6GuardKeepsFlagPendingWhenRouterDiscoveryInterfaceMissing(t *testing.T) {
+	root := t.TempDir()
+	fake := ipv6GuardFixture()
+	if err := reconcileIPv6EgressGuard(root, true, []string{"wired"}, fake.ops()); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate adapter disappearing between SetIgnoreDefaultRoutes and SetRouterDiscovery.
+	delete(fake.rd, "wired")
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatalf("disable failed when RouterDiscovery missing: %v", err)
+	}
+	state, exists := readIPv6GuardState(t, root)
+	if !exists || len(state.Pending) != 1 || state.Pending[0].InterfaceID != "wired" {
+		t.Fatalf("flag dropped instead of moved to Pending: state=%+v exists=%t", state, exists)
+	}
+	// Still missing during retryPendingIPv6Flags: must stay in Pending.
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatalf("retry while RD missing failed: %v", err)
+	}
+	state, exists = readIPv6GuardState(t, root)
+	if !exists || len(state.Pending) != 1 {
+		t.Fatalf("flag dropped during pending retry: state=%+v exists=%t", state, exists)
+	}
+	// Once RD returns, retry restores it and clears Pending.
+	fake.rd["wired"] = network.IPv6RouterDiscoveryDisabled
+	if err := reconcileIPv6EgressGuard(root, false, nil, fake.ops()); err != nil {
+		t.Fatalf("retry after RD returned failed: %v", err)
+	}
+	if fake.rd["wired"] != network.IPv6RouterDiscoveryEnabled {
+		t.Fatalf("RD=%d, want enabled", fake.rd["wired"])
+	}
+	if _, exists := readIPv6GuardState(t, root); exists {
+		t.Fatal("state file not removed after pending retry succeeded")
+	}
+}

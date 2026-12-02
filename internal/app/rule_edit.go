@@ -763,6 +763,9 @@ func detectRuleConflicts(working RuleEditSnapshot, snapshot network.Snapshot) []
 			add("error", RuleKindAccess, []string{rule.ID}, rule.Match, "访问规则 ID 重复")
 		}
 		seenRouteID[rule.ID] = true
+		if effectiveOfflinePolicy(rule) == OfflineBackup && rule.TargetID != "" && rule.TargetID == rule.FallbackID {
+			add("error", RuleKindAccess, []string{rule.ID}, rule.Match, "目标网卡与备用网卡相同，请先修改断线策略")
+		}
 	}
 	seenDomainID := map[string]bool{}
 	seenDomainKey := map[string]string{}

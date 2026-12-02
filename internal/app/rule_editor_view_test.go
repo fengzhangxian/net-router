@@ -148,3 +148,33 @@ func TestSmallWindowRulePagesExposeLabelsAndDraftControls(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveRuleFormReportsDeletedRule(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	a.snapshot = fixture()
+	if err := a.LoadRuleDraft(); err != nil {
+		t.Fatal(err)
+	}
+	id, err := a.AddDomainRuleDraft(DomainRule{Target: "gone.example.com", Mode: "direct", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.editRuleForm(RuleKindDomain, id)
+	if a.ruleEditingID != id {
+		t.Fatalf("editRuleForm did not select %q, got %q", id, a.ruleEditingID)
+	}
+	if _, err := a.BatchDeleteRules(RuleKindDomain, []string{id}); err != nil {
+		t.Fatal(err)
+	}
+	a.status = ""
+	a.saveRuleForm(RuleKindDomain)
+	if a.ruleFormError != "所选规则已不存在，请重新选择" {
+		t.Fatalf("expected missing-rule error, got %q", a.ruleFormError)
+	}
+	if a.ruleEditingID != "" {
+		t.Fatalf("ruleEditingID should be cleared, got %q", a.ruleEditingID)
+	}
+	if strings.Contains(a.status, "已保存") {
+		t.Fatalf("deleted rule save must not report success, got status %q", a.status)
+	}
+}

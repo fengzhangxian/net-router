@@ -88,3 +88,13 @@ func TestPrepareSubscriptionSupportsBase64Payload(t *testing.T) {
 		t.Fatal("base64 payload not decoded")
 	}
 }
+
+func TestDownloadSubscriptionRejectsInsecureRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.invalid/sub.yaml", http.StatusFound)
+	}))
+	defer server.Close()
+	if _, err := downloadSubscription(server.URL); err == nil {
+		t.Fatal("expected redirect to insecure remote HTTP URL to be rejected")
+	}
+}

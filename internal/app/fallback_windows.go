@@ -290,12 +290,19 @@ func proxyRestartDue(scheme DesktopScheme, snapshot network.Snapshot, settings A
 }
 
 func resolveEffectiveMode(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings) (string, string) {
-	wiredUsable := adapterCarriesTraffic(snapshot, scheme.WiredID)
-	wifiUsable := adapterCarriesTraffic(snapshot, scheme.WifiID)
+	return resolveEffectiveModeWithGateways(dataRoot, scheme, snapshot, settings, false, false)
+}
+
+func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, wiredDown, wifiDown bool) (string, string) {
+	wiredUsable := !wiredDown && adapterCarriesTraffic(snapshot, scheme.WiredID)
+	wifiUsable := !wifiDown && adapterCarriesTraffic(snapshot, scheme.WifiID)
 	// The wireless line takes over whenever the wired line cannot carry
 	// traffic, even before the failover option is consulted: without it the
 	// machine would keep a dead primary configuration.
 	if !wiredUsable && wifiUsable {
+		if wiredDown {
+			return "wifi", "有线默认网关连续探测无应答，使用无线线路"
+		}
 		return "wifi", "有线线路不可用，使用无线线路"
 	}
 	if scheme.Mode != "split" || !settings.AutoFallback {

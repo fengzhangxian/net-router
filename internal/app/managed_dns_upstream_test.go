@@ -186,9 +186,12 @@ func TestManagedDNSFakeAddressRanges(t *testing.T) {
 	if managedDNSIsFakeAddress(netip.MustParseAddr("8.8.8.8")) {
 		t.Fatal("public address reported as fake")
 	}
-	setManagedDNSFakeIPRanges([]string{"10.99.0.0/16", "not-a-prefix", "fd00::/8"})
+	setManagedDNSFakeIPRanges([]string{"10.99.0.0/16", "0.0.0.0/0", "not-a-prefix", "fd00::/8"})
 	if !managedDNSIsFakeAddress(netip.MustParseAddr("10.99.5.5")) {
 		t.Fatal("configured fake range not honoured")
+	}
+	if managedDNSIsFakeAddress(netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("/0 fake range must be rejected")
 	}
 	if !managedDNSIsFakeAddress(netip.MustParseAddr("198.18.0.4")) {
 		t.Fatal("built-in range dropped when custom ranges are set")

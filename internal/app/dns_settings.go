@@ -463,7 +463,7 @@ func profileOptionsForMode(settings AppSettings, scheme DesktopScheme, snapshot 
 	scheme.Mode = mode
 	base.Mode = mode
 	if mode == "wifi" {
-		// 外出时办公室有线 DNS 不可达，nameserver-policy 的回退 DNS 必须来自 Wi-Fi。
+		// 外出或有线异常时办公室有线 DNS 不可达，nameserver-policy 的回退 DNS 必须来自 Wi-Fi。
 		// 直连策略不使用 FlClash DNS，缺少 Wi-Fi DNS 时沿用已保存的回退地址。
 		dns, err := wifiAdapterDNS(scheme, snapshot)
 		if err != nil {
@@ -473,6 +473,12 @@ func profileOptionsForMode(settings AppSettings, scheme DesktopScheme, snapshot 
 		} else {
 			base.CompanyDNS = dns
 		}
+		// 仅无线模式下有线不可用：剥离绑定在有线网卡上的公网访问规则与对应排除网段，
+		// 避免直连流量绕过 TUN 误入失效有线；内网/VPN 私网网段与非有线规则保持原样。
+		base = stripWiredPublicExclusionsForWifi(base, scheme, snapshot)
+	}
+	if probeExclusions := lineProbeExclusionPrefixes(settings); len(probeExclusions) > 0 {
+		base.Exclusions = mergeExclusionLines(base.Exclusions, strings.Join(probeExclusions, "\n"))
 	}
 	effective := settings
 	if base.DirectOnly && mode == "wifi" {
@@ -486,6 +492,96 @@ func profileOptionsForMode(settings AppSettings, scheme DesktopScheme, snapshot 
 	base.ProfileOverrides = overrides
 	base.HostOverrides = pinnedHostOverrides(effective)
 	return base, nil
+}
+
+func isWiredTargetRouteRule(rule RouteRule, scheme DesktopScheme, snapshot network.Snapshot) bool {
+	if scheme.WiredID != "" && rule.TargetID != "" && strings.EqualFold(strings.TrimSpace(rule.TargetID), strings.TrimSpace(scheme.WiredID)) {
+		return true
+	}
+	if rule.TargetID == "" && scheme.WiredName != "" && strings.EqualFold(strings.TrimSpace(rule.TargetName), strings.TrimSpace(scheme.WiredName)) {
+		return true
+	}
+	if rule.TargetID == "" && rule.TargetName != "" && scheme.WiredID != "" {
+		if adapter, err := adapterByIDOrName(snapshot, "", rule.TargetName); err == nil && adapter.ID == scheme.WiredID {
+			return true
+		}
+	}
+	return false
+}
+
+func isPublicIPv4Prefix(raw string) (string, bool) {
+	p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+	if err != nil {
+		if addr, addrErr := netip.ParseAddr(strings.TrimSpace(raw)); addrErr == nil && addr.Is4() {
+			p = netip.PrefixFrom(addr, 32)
+		} else {
+			return "", false
+		}
+	}
+	if !p.Addr().Is4() || p.Bits() == 0 {
+		return "", false
+	}
+	p = p.Masked()
+	addr := p.Addr()
+	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return "", false
+	}
+	// Preserve RFC 6598 CGNAT / overlay ranges (100.64.0.0/10) often used by VPNs.
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	if cgnat.Contains(addr) {
+		return "", false
+	}
+	return p.String(), true
+}
+
+func stripWiredPublicExclusionsForWifi(options ProfileOptions, scheme DesktopScheme, snapshot network.Snapshot) ProfileOptions {
+	if len(options.RouteRules) == 0 {
+		return options
+	}
+	dropPrefixes := make(map[string]bool)
+	keptRules := make([]RouteRule, 0, len(options.RouteRules))
+	for _, rule := range options.RouteRules {
+		if !isWiredTargetRouteRule(rule, scheme, snapshot) {
+			keptRules = append(keptRules, rule)
+			continue
+		}
+		if rule.Kind == "ip" {
+			if canonical, ok := isPublicIPv4Prefix(rule.Match); ok {
+				dropPrefixes[canonical] = true
+			}
+		}
+		for _, last := range rule.LastAddress {
+			if canonical, ok := isPublicIPv4Prefix(last); ok {
+				dropPrefixes[canonical] = true
+			}
+		}
+	}
+	options.RouteRules = keptRules
+	if len(dropPrefixes) == 0 {
+		return options
+	}
+	if len(options.RulePrefixes) > 0 {
+		kept := make([]string, 0, len(options.RulePrefixes))
+		for _, prefix := range options.RulePrefixes {
+			if canonical, ok := isPublicIPv4Prefix(prefix); ok && dropPrefixes[canonical] {
+				continue
+			}
+			kept = append(kept, prefix)
+		}
+		options.RulePrefixes = kept
+	}
+	if strings.TrimSpace(options.Exclusions) != "" {
+		fields := strings.Fields(options.Exclusions)
+		kept := make([]string, 0, len(fields))
+		for _, field := range fields {
+			if canonical, ok := isPublicIPv4Prefix(field); ok && dropPrefixes[canonical] {
+				continue
+			}
+			kept = append(kept, field)
+		}
+		options.Exclusions = strings.Join(kept, "\n")
+	}
+	return options
 }
 
 func wifiAdapterDNS(scheme DesktopScheme, snapshot network.Snapshot) (string, error) {

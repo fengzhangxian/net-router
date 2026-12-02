@@ -300,3 +300,123 @@ func TestTransformProfileUsesCompanyDNSForRuleWithoutOwnResolver(t *testing.T) {
 		t.Fatal("company resolver was overwritten by the public DoH fallback")
 	}
 }
+
+func TestTransformProfileDeterministicNameserverPolicyAndCaseFolding(t *testing.T) {
+	source := `mixed-port: 7890
+proxies:
+  - name: HK-1
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [HK-1]
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver-policy:
+    'GeoSite:CN': [223.5.5.5]
+    'Rule-Set:Private': [223.5.5.5]
+    '+.Alpha.Example.com': [1.1.1.1]
+hosts:
+  'Pinned.Example.com': 192.0.2.1
+rules:
+  - MATCH,Proxy
+`
+	options := profileOptions()
+	options.HostOverrides = "pinned.example.com 192.0.2.99"
+	options.RouteRules = []RouteRule{
+		{ID: "r1", Match: "Zeta.Example.com", Kind: "domain", DNS: "10.0.0.1", Enabled: true},
+		{ID: "r2", Match: "Alpha.Example.com", Kind: "domain", DNS: "10.0.0.2", Enabled: true},
+		{ID: "r3", Match: "beta.example.com", Kind: "domain", DNS: "10.0.0.3", Enabled: true},
+		{ID: "r4", Match: "ALPHA.EXAMPLE.COM", Kind: "domain", DNS: "10.0.0.4", Enabled: true},
+	}
+
+	first, _, err := TransformProfile([]byte(source), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 15; i++ {
+		again, _, err := TransformProfile([]byte(source), options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(again) != string(first) {
+			t.Fatalf("TransformProfile output was non-deterministic on iteration %d", i)
+		}
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(first, &doc); err != nil {
+		t.Fatal(err)
+	}
+	root := doc.Content[0]
+	policy := field(field(root, "dns"), "nameserver-policy")
+	if policy == nil {
+		t.Fatal("missing nameserver-policy")
+	}
+	var keys []string
+	alphaCount := 0
+	for i := 0; i+1 < len(policy.Content); i += 2 {
+		k := policy.Content[i].Value
+		keys = append(keys, k)
+		if strings.EqualFold(k, "+.alpha.example.com") {
+			alphaCount++
+		}
+	}
+	if alphaCount != 1 {
+		t.Fatalf("expected 1 case-folded +.alpha.example.com entry, got %d (%v)", alphaCount, keys)
+	}
+	// Category matchers (GeoSite:, Rule-Set:) must appear after explicit domains regardless of case.
+	lastExplicit, firstCategory := -1, len(keys)
+	for i, k := range keys {
+		lower := strings.ToLower(k)
+		if strings.HasPrefix(lower, "geosite:") || strings.HasPrefix(lower, "rule-set:") {
+			if i < firstCategory {
+				firstCategory = i
+			}
+		} else {
+			lastExplicit = i
+		}
+	}
+	if firstCategory < lastExplicit {
+		t.Fatalf("case-variant category policy was not ordered after explicit domains: %v", keys)
+	}
+
+	hostsNode := field(root, "hosts")
+	if hostsNode == nil || len(hostsNode.Content) != 2 {
+		t.Fatalf("expected deduplicated hosts mapping with 1 entry, got %+v", hostsNode)
+	}
+	if hostsNode.Content[0].Value != "pinned.example.com" || hostsNode.Content[1].Value != "192.0.2.99" {
+		t.Fatalf("unexpected hosts entry: %s=%s", hostsNode.Content[0].Value, hostsNode.Content[1].Value)
+	}
+}
+
+func TestTransformProfileOverridableDefaults(t *testing.T) {
+	options := profileOptions()
+	options.CompanyDNS = "10.0.0.53"
+	options.LocalDomainSuffixes = []string{}
+	out, _, err := TransformProfile([]byte(sampleProfile), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "+.lan") {
+		t.Fatalf("empty LocalDomainSuffixes should disable +.lan: %s", string(out))
+	}
+
+	options.LocalDomainSuffixes = []string{"+.corp.local"}
+	out, _, err = TransformProfile([]byte(sampleProfile), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "+.corp.local") || strings.Contains(string(out), "+.lan") {
+		t.Fatalf("custom LocalDomainSuffixes not applied: %s", string(out))
+	}
+
+	resolvers := ruleDNSResolversWithDefault("", "", "https://custom-doh.example/dns-query")
+	if len(resolvers) != 1 || resolvers[0] != "https://custom-doh.example/dns-query#DIRECT" {
+		t.Fatalf("custom DefaultRuleDoH not applied: %v", resolvers)
+	}
+}

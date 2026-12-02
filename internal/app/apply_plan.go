@@ -222,7 +222,7 @@ func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 	profile.Nodes = summary.Nodes
 	// Preview: read the record without repairing it.
 	applied := peekFlClashAppliedRuntimes(filepath.Join(dataRoot, flClashAppliedRuntimeFileName))
-	profile.Changed = applied.Runtimes[profile.Runtime].SHA256 != profile.SHA256
+	profile.Changed = applied.CurrentRuntime != profile.Runtime || applied.Runtimes[profile.Runtime].SHA256 != profile.SHA256
 	return profile
 }
 
@@ -384,19 +384,34 @@ func plannedGuards(dataRoot string, scheme DesktopScheme, snapshot network.Snaps
 	actions := []PlannedGuardAction{}
 	forwardingState, forwardingExists, forwardingErr := peekForwardingGuardState(filepath.Join(dataRoot, forwardingGuardFileName))
 	if forwardingErr == nil {
-		current := false
-		if adapter, err := snapshot.Adapter(scheme.WiredID); err == nil {
-			current, _ = physicalForwarding(adapter.ID, nil)
+		targets, _ := forwardingGuardTargetAdapters(settings, scheme, snapshot, mode)
+		targetSet := make(map[string]bool, len(targets))
+		var disableNames []string
+		for _, adapter := range targets {
+			targetSet[adapter.ID] = true
+			if current, err := physicalForwarding(adapter.ID, nil); err == nil && current {
+				label := adapter.Name
+				if label == "" {
+					label = adapter.ID
+				}
+				disableNames = append(disableNames, label)
+			}
 		}
-		if settings.ProtectProxyEgress && mode == "split" && current {
-			actions = append(actions, PlannedGuardAction{Name: "有线出口保护", Enabled: true, Action: "关闭 IPv4 转发", Detail: scheme.WiredName})
+		if len(disableNames) > 0 {
+			actions = append(actions, PlannedGuardAction{Name: "出口保护", Enabled: true, Action: "关闭 IPv4 转发", Detail: strings.Join(disableNames, "、")})
 		}
-		if !settings.ProtectProxyEgress || mode != "split" {
-			// A removed wired adapter cannot be touched; its guard state is
-			// kept until the adapter returns.
-			_, wiredErr := snapshot.Adapter(scheme.WiredID)
-			if forwardingExists && !(mode == "wifi" && wiredErr != nil) {
-				actions = append(actions, PlannedGuardAction{Name: "有线出口保护", Enabled: false, Action: "恢复 IPv4 转发", Detail: forwardingState.AdapterID})
+		if forwardingExists {
+			var restoreIDs []string
+			for _, entry := range forwardingState.activeEntries() {
+				if settings.ProtectProxyEgress && targetSet[entry.AdapterID] {
+					continue
+				}
+				if _, err := snapshot.Adapter(entry.AdapterID); err == nil {
+					restoreIDs = append(restoreIDs, entry.AdapterID)
+				}
+			}
+			if len(restoreIDs) > 0 {
+				actions = append(actions, PlannedGuardAction{Name: "出口保护", Enabled: false, Action: "恢复 IPv4 转发", Detail: strings.Join(restoreIDs, "、")})
 			}
 		}
 	}

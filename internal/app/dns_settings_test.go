@@ -348,3 +348,75 @@ func TestDNSMigrationIgnoresEndpointOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestWifiModeStripsWiredPublicRuleExclusionsButKeepsVPNAndPrivate(t *testing.T) {
+	snapshot := network.Snapshot{
+		Adapters: []network.Adapter{
+			{ID: "wired", Name: "Ethernet", Kind: "Ethernet", Up: false},
+			{ID: "wifi", Name: "WLAN", Kind: "Wi-Fi", Up: true, DNS: []string{"192.168.0.1"}},
+			{ID: "vpn", Name: "OpenVPN", Kind: "Virtual", Tunnel: true, Up: true},
+		},
+	}
+	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
+	base := ProfileOptions{
+		Wired:      "Ethernet",
+		Wifi:       "WLAN",
+		CompanyDNS: "192.168.30.1",
+		Exclusions: "47.0.0.0/9\n8.128.0.0/10\n10.80.0.0/16\n192.168.30.0/24\n100.66.1.0/24",
+		RouteRules: []RouteRule{
+			{ID: "wired-pub", Match: "47.0.0.0/9", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+			{ID: "wired-pub-2", Match: "8.128.0.0/10", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+			{ID: "wired-priv", Match: "192.168.0.0/16", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+			{ID: "vpn-rule", Match: "10.80.0.0/16", Kind: "ip", TargetID: "vpn", TargetName: "OpenVPN", Enabled: true},
+			{ID: "vpn-pub", Match: "54.177.251.44/32", Kind: "ip", TargetID: "vpn", TargetName: "OpenVPN", Enabled: true},
+		},
+		RulePrefixes: []string{"47.0.0.0/9", "8.128.0.0/10", "10.80.0.0/16", "54.177.251.44/32"},
+	}
+	got, err := profileOptionsForMode(AppSettings{}, scheme, snapshot, base, "wifi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got.Exclusions, "47.0.0.0/9") || strings.Contains(got.Exclusions, "8.128.0.0/10") {
+		t.Fatalf("wired public exclusions leaked into wifi mode: %q", got.Exclusions)
+	}
+	for _, keep := range []string{"10.80.0.0/16", "192.168.30.0/24", "100.66.1.0/24"} {
+		if !strings.Contains(got.Exclusions, keep) {
+			t.Fatalf("private/VPN exclusion %s was dropped in wifi mode: %q", keep, got.Exclusions)
+		}
+	}
+	if containsString(got.RulePrefixes, "47.0.0.0/9") || containsString(got.RulePrefixes, "8.128.0.0/10") {
+		t.Fatalf("wired public rule prefixes leaked into wifi mode: %v", got.RulePrefixes)
+	}
+	if !containsString(got.RulePrefixes, "54.177.251.44/32") || !containsString(got.RulePrefixes, "10.80.0.0/16") {
+		t.Fatalf("VPN rule prefixes were dropped in wifi mode: %v", got.RulePrefixes)
+	}
+	if len(got.RouteRules) != 2 || got.RouteRules[0].ID != "vpn-rule" || got.RouteRules[1].ID != "vpn-pub" {
+		t.Fatalf("unexpected wifi route rules: %+v", got.RouteRules)
+	}
+}
+
+func TestProfileOptionsIncludeLineProbeExclusions(t *testing.T) {
+	snapshot := fixture()
+	scheme := DesktopScheme{WiredID: "wired", WifiID: "wifi", Mode: "split"}
+	got, err := profileOptionsForMode(AppSettings{
+		LineProbeTargets: []string{"119.29.29.29:443", "223.5.5.5:443"},
+	}, scheme, snapshot, ProfileOptions{}, "split")
+	if err != nil {
+		t.Fatalf("profileOptionsForMode error: %v", err)
+	}
+	for _, want := range []string{"119.29.29.29/32", "223.5.5.5/32"} {
+		if !strings.Contains(got.Exclusions, want) {
+			t.Fatalf("expected probe target %s in Exclusions, got %q", want, got.Exclusions)
+		}
+	}
+	disabled, err := profileOptionsForMode(AppSettings{
+		LineProbeDisabled: true,
+		LineProbeTargets:  []string{"119.29.29.29:443"},
+	}, scheme, snapshot, ProfileOptions{}, "split")
+	if err != nil {
+		t.Fatalf("profileOptionsForMode disabled error: %v", err)
+	}
+	if strings.Contains(disabled.Exclusions, "119.29.29.29/32") {
+		t.Fatalf("disabled probe target leaked into Exclusions: %q", disabled.Exclusions)
+	}
+}

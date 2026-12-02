@@ -246,7 +246,9 @@ func (a *App) adapterBoardCard(c *ui.Context, group adapterBoardGroup) {
 				ids = []string{payload.RuleID}
 			}
 			n, err := a.assignAdapterBoard(ids, payload.Target, group.Adapter)
-			a.ruleActionResult(n, err)
+			if err != nil || n > 0 {
+				a.ruleActionResult(n, err)
+			}
 			if err == nil && payload.RuleID == "" && b.NewTarget == payload.Target {
 				b.NewTarget = ""
 			}

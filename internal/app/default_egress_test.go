@@ -390,3 +390,30 @@ func TestSchemePersistsDefaultEgress(t *testing.T) {
 		t.Fatalf("order or identity lost: %+v", loaded.DefaultEgress)
 	}
 }
+
+func TestApplyEgressOrderAdoptsDraftWithoutWindow(t *testing.T) {
+	root := t.TempDir()
+	snapshot := egressTestSnapshot()
+	snapshot.Adapters[0].Up = false
+	fake := &fakeNetwork{State: snapshot}
+	a := newApp(Engine{Net: fake, Store: Store{Root: root}})
+	defer a.stopBackground()
+	editor, err := OpenDefaultEgressEditor(root, []EgressPreference{{ID: "wired", Name: "以太网"}, {ID: "wifi", Name: "WLAN"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = editor.Move("wifi", -1); err != nil {
+		t.Fatal(err)
+	}
+	a.egressEdit = editor
+	order := []EgressPreference{{ID: "wifi", Name: "WLAN"}, {ID: "wired", Name: "以太网"}}
+	if err = a.applyEgressOrder(order, snapshot, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if a.egressEdit.Dirty || len(a.egressEdit.Base) != 2 || a.egressEdit.Base[0].ID != "wifi" {
+		t.Fatalf("egress draft not adopted: %+v", a.egressEdit)
+	}
+	if !strings.Contains(a.status, "本次跳过") {
+		t.Fatalf("expected skipped adapter status, got %q", a.status)
+	}
+}

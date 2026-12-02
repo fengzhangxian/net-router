@@ -286,7 +286,7 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 		return
 	}
 	card(c, "应用前预览", "变更会同步 Windows 路由与代理配置；配置重载可能影响现有连接。草稿保存不会改变当前网络。", func() {
-		preview := a.ruleEditPreview
+		preview := a.RuleEditorSnapshot().Preview
 		ui.Text(c, fmt.Sprintf("新增 %d · 修改 %d · 删除 %d", preview.Adds, preview.Updates, preview.Deletes)).Bold()
 		listHeight := float32(62)
 		if len(preview.Changes) > 3 {
@@ -390,11 +390,13 @@ func (a *App) saveRuleForm(kind RuleKind) {
 		return
 	}
 	id := a.ruleEditingID
+	found := false
 	var err error
 	switch kind {
 	case RuleKindDomain:
 		for _, r := range a.domainRules {
 			if r.ID == id {
+				found = true
 				r.Target, r.Kind, r.Mode, r.ProxyGroup = a.domainTarget, "", a.domainMode, a.domainProxyGroup
 				err = a.UpdateDomainRuleDraft(id, r)
 				break
@@ -403,6 +405,7 @@ func (a *App) saveRuleForm(kind RuleKind) {
 	case RuleKindProgram:
 		for _, r := range a.programs {
 			if r.ID == id {
+				found = true
 				r.Process, r.Path = a.programProcess, a.programPath
 				r.SHA256, r.Publisher = "", ""
 				r.Mode, r.ProxyGroup = a.programMode, a.programProxyGroup
@@ -418,6 +421,7 @@ func (a *App) saveRuleForm(kind RuleKind) {
 		}
 		for _, r := range a.routeRules {
 			if r.ID == id {
+				found = true
 				r.Match, r.Kind, r.DNS = a.ruleMatch, "", a.ruleDNS
 				r.TargetID, r.TargetName = target.ID, target.Name
 				err = a.UpdateAccessRuleDraft(id, r)
@@ -427,6 +431,12 @@ func (a *App) saveRuleForm(kind RuleKind) {
 	}
 	if err != nil {
 		a.ruleFormError = err.Error()
+		return
+	}
+	if !found {
+		a.ruleEditingID = ""
+		a.ruleEditingLabel = ""
+		a.ruleFormError = "所选规则已不存在，请重新选择"
 		return
 	}
 	a.ruleEditingID = ""

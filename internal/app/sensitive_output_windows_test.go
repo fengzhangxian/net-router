@@ -304,3 +304,50 @@ func writeSensitiveArchive(t *testing.T, raw []byte) string {
 	}
 	return path
 }
+
+func TestSanitizeConfigurationFileRedactsRouteRulesAndAppSettingsURLs(t *testing.T) {
+	routeRaw, err := json.Marshal(RouteRulesState{
+		Version: 1,
+		Rules: []RouteRule{
+			{
+				ID:    "r1",
+				Match: "corp.example.invalid",
+				Kind:  "domain",
+				DNS:   "https://TEST-USER:TEST-PASSWORD@doh.example.invalid/subscribe/a1b2c3d4e5f60718?token=" + sensitiveTestToken,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sanitizedRoutes := string(sanitizeConfigurationFile(routeRulesFileName, routeRaw))
+	assertSensitiveOutput(t, sanitizedRoutes)
+	if strings.Contains(sanitizedRoutes, "a1b2c3d4e5f60718") || strings.Contains(sanitizedRoutes, "token=") {
+		t.Fatalf("route-rules.json kept URL token: %s", sanitizedRoutes)
+	}
+	if !strings.Contains(sanitizedRoutes, "https://doh.example.invalid/subscribe/<secret>") {
+		t.Fatalf("route-rules.json lost sanitized DoH host/path: %s", sanitizedRoutes)
+	}
+
+	settingsRaw, err := json.Marshal(AppSettings{
+		Version:             appSettingsVersion,
+		ControllerURL:       "https://TEST-USER:TEST-PASSWORD@ctrl.example.invalid:9090?token=" + sensitiveTestToken,
+		ControllerSecret:    sensitiveTestSecret,
+		DiagnosticsDelayURL: "https://delay.example.invalid/api/a1b2c3d4e5f60718?token=" + sensitiveTestToken,
+		DiagnosticsSpeedURL: "https://speed.example.invalid/link/AbCdEfGh12345678?key=" + sensitiveTestToken,
+		DNS: &DNSSettings{
+			DirectServers: "https://doh.example.invalid/dns-query?token=" + sensitiveTestToken,
+			NodeServers:   "https://TEST-USER:TEST-PASSWORD@node-doh.example.invalid/dns-query",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sanitizedSettings := string(sanitizeConfigurationFile(appSettingsFileName, settingsRaw))
+	assertSensitiveOutput(t, sanitizedSettings)
+	for _, leaked := range []string{"a1b2c3d4e5f60718", "AbCdEfGh12345678", "token=", "key="} {
+		if strings.Contains(sanitizedSettings, leaked) {
+			t.Fatalf("app-settings.json leaked %q: %s", leaked, sanitizedSettings)
+		}
+	}
+}

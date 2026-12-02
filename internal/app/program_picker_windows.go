@@ -62,7 +62,7 @@ func (a *App) selectProgramFile() {
 	a.busy = true
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: a.win, Title: "选择要分流的程序", Filters: []mygo.FileFilter{{Name: "Windows 可执行程序", Extensions: []string{"exe"}}}})
-		a.win.Update(func() {
+		finish := func() {
 			a.busy = false
 			if err != nil {
 				a.status = "选择程序失败：" + err.Error()
@@ -76,7 +76,12 @@ func (a *App) selectProgramFile() {
 				return
 			}
 			a.setProgramSelection(WindowProgram{Process: filepath.Base(paths[0]), Path: paths[0]})
-		})
+		}
+		if a.win != nil {
+			a.win.Update(finish)
+		} else {
+			finish()
+		}
 	}()
 }
 

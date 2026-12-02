@@ -1,6 +1,7 @@
 package app
 
 import (
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -45,19 +46,46 @@ func installDisplayAdaptation(win *mygo.Window) {
 	}
 	// Moving across displays can change the DPI and therefore the work area in
 	// DIPs. Debounce so dragging does not enumerate monitors for every event.
+	var moveMu sync.Mutex
 	var moveTimer *time.Timer
+	var closed bool
 	offMove := win.OnMove(func() {
+		moveMu.Lock()
+		defer moveMu.Unlock()
+		if closed {
+			return
+		}
 		if moveTimer != nil {
 			moveTimer.Stop()
 		}
 		moveTimer = time.AfterFunc(180*time.Millisecond, func() {
-			win.Update(updateMinimum)
+			moveMu.Lock()
+			isClosed := closed
+			moveMu.Unlock()
+			if isClosed {
+				return
+			}
+			win.Update(func() {
+				moveMu.Lock()
+				isClosed := closed
+				moveMu.Unlock()
+				if isClosed {
+					return
+				}
+				updateMinimum()
+			})
 		})
 	})
 	offDisplays := mygo.Screen.OnDisplaysChanged(func() {
+		moveMu.Lock()
+		if closed {
+			moveMu.Unlock()
+			return
+		}
 		if moveTimer != nil {
 			moveTimer.Stop()
 		}
+		moveMu.Unlock()
 		updateMinimum()
 		if win.IsMaximized() || win.IsFullScreen() {
 			return
@@ -69,9 +97,13 @@ func installDisplayAdaptation(win *mygo.Window) {
 		}
 	})
 	win.OnClosed(func() {
+		moveMu.Lock()
+		closed = true
 		if moveTimer != nil {
 			moveTimer.Stop()
+			moveTimer = nil
 		}
+		moveMu.Unlock()
 		offMove()
 		offDisplays()
 	})

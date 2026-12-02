@@ -142,3 +142,51 @@ func TestSettingsNameLimitsCountCharactersNotBytes(t *testing.T) {
 		t.Fatal("81-character SSID accepted")
 	}
 }
+
+func TestSettingsValidationChecksProfileOverridesYAML(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	a.applyAppSettings(testSettingsBaseline())
+
+	a.profileOverrides = "dns:\n  [broken"
+	if msg := settingsIssueFor(a.settingsValidation(), "profileOverrides"); msg == "" {
+		t.Fatal("malformed YAML override should produce a validation issue")
+	}
+	s := testSettingsBaseline()
+	s.ProfileOverrides = a.profileOverrides
+	if _, err := normalizeAppSettings(s); err == nil {
+		t.Fatal("normalizeAppSettings should reject malformed YAML override")
+	}
+
+	a.profileOverrides = "- not\n- a\n- mapping"
+	if msg := settingsIssueFor(a.settingsValidation(), "profileOverrides"); msg == "" {
+		t.Fatal("non-mapping YAML override should produce a validation issue")
+	}
+	s.ProfileOverrides = a.profileOverrides
+	if _, err := normalizeAppSettings(s); err == nil {
+		t.Fatal("normalizeAppSettings should reject non-mapping YAML override")
+	}
+
+	a.profileOverrides = "dns:\n  ipv6: false"
+	if msg := settingsIssueFor(a.settingsValidation(), "profileOverrides"); msg != "" {
+		t.Fatalf("valid YAML override rejected: %q", msg)
+	}
+	s.ProfileOverrides = a.profileOverrides
+	if _, err := normalizeAppSettings(s); err != nil {
+		t.Fatalf("normalizeAppSettings rejected valid YAML override: %v", err)
+	}
+}
+
+func TestSettingsValidationDoesNotLockOutFromDiagnosticsInputs(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	a.applyAppSettings(testSettingsBaseline())
+	a.mtuHost = "https://bad host/path"
+	a.speedURL = "not-a-valid-url"
+
+	if issues := a.settingsValidation(); len(issues) != 0 {
+		t.Fatalf("diagnostics-page inputs must not block settings save, got %#v", issues)
+	}
+	a.controllerURL = "http://127.0.0.1:9091"
+	if _, err := normalizeAppSettings(a.settingsDraft()); err != nil {
+		t.Fatalf("settingsDraft should remain saveable despite invalid diagnostics inputs: %v", err)
+	}
+}

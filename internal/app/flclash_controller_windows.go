@@ -58,6 +58,7 @@ type flClashFlutterConfig struct {
 
 type flClashExpectedRuntime struct {
 	managedDNSRoot  string
+	InterfaceName   string   `yaml:"interface-name"`
 	FindProcessMode string   `yaml:"find-process-mode"`
 	DomainRules     []string `yaml:"x-net-router-domain-rules"`
 	Proxies         []struct {
@@ -93,6 +94,7 @@ type flClashControllerRules struct {
 }
 
 type flClashControllerConfig struct {
+	InterfaceName   string `json:"interface-name"`
 	FindProcessMode string `json:"find-process-mode"`
 	Tun             struct {
 		Enable              bool     `json:"enable"`
@@ -170,12 +172,19 @@ func applyFlClashRuntimeWithDNSMode(runtimeProfile string, forceReloadRequest, d
 	}
 	// A timed-out mutation may already be executing. Never replay the full
 	// reload automatically; inspect the runtime before the next user apply.
+	forceReload := settings.ForceReloadUnchanged && forceReloadRequest
 	err = applyFlClashRuntimeWithStateDNSMode(client, controller, raw,
 		filepath.Join(dataRoot, flClashAppliedRuntimeFileName),
-		filepath.Base(runtimeProfile), settings.ForceReloadUnchanged && forceReloadRequest, deferSystemDNS)
+		filepath.Base(runtimeProfile), forceReload, deferSystemDNS)
 	if err != nil {
 		flClashCircuitBreaker.failure(err)
 		return err
+	}
+	if forceReloadRequest && !forceReload {
+		// An explicit user apply with ForceReloadUnchanged disabled may skip
+		// PUT when the active runtime already matches; still drop stale sockets
+		// so applications recover cleanly after a network outage.
+		_ = closeFlClashConnections(client, controller)
 	}
 	flClashCircuitBreaker.success()
 	return nil
@@ -186,12 +195,14 @@ func configuredFlClashController(dataRoot string) (flClashController, error) {
 	if settingsErr != nil {
 		return flClashController{}, settingsErr
 	}
+	trimmedURL := strings.TrimSpace(settings.ControllerURL)
+	trimmedSecret := strings.TrimSpace(settings.ControllerSecret)
 	var discovered flClashController
 	var discoverErr error
-	if settings.ControllerSecret == "" || !isLoopbackControllerURL(settings.ControllerURL) {
+	if trimmedURL == "" || (trimmedSecret == "" && isLoopbackControllerURL(trimmedURL)) {
 		discovered, discoverErr = discoverFlClashController(settings.ProxyDataDirectory)
 	}
-	baseURL := settings.ControllerURL
+	baseURL := trimmedURL
 	if baseURL == "" {
 		if discoverErr != nil {
 			return flClashController{}, discoverErr
@@ -204,8 +215,8 @@ func configuredFlClashController(dataRoot string) (flClashController, error) {
 			return flClashController{}, err
 		}
 	}
-	secret := settings.ControllerSecret
-	if secret == "" && discoverErr == nil {
+	secret := trimmedSecret
+	if secret == "" && discoverErr == nil && isLoopbackControllerURL(baseURL) {
 		secret = discovered.secret
 	}
 	logging.RememberSecret(secret)
@@ -397,7 +408,10 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 	}
 	canSkip := matchErr == nil && matched && !forceReload
 	if statePath != "" && runtimeKey != "" {
-		canSkip = canSkip && appliedHash != "" && appliedHash == runtimeHash
+		// Switching between runtimes (for example split <-> wifi) must never
+		// skip PUT just because the target runtime was applied in an earlier
+		// session: interface-name and DNS policies differ across runtimes.
+		canSkip = canSkip && currentRuntime == runtimeKey && appliedHash != "" && appliedHash == runtimeHash
 	}
 	verifyDNS := func(includeSystem bool) error {
 		check := checkFlClashDomainDNS(client, controller, expected, fakeRanges, includeSystem)
@@ -427,9 +441,6 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 		}
 	}
 	if canSkip {
-		if !deferSystemDNS && statePath != "" && runtimeKey != "" && currentRuntime != runtimeKey {
-			return saveFlClashAppliedRuntime(statePath, runtimeKey, runtimeHash)
-		}
 		return nil
 	}
 
@@ -451,7 +462,7 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 	if err != nil {
 		return fmt.Errorf("连接 FlClash 控制器失败：%w", err)
 	}
-	defer response.Body.Close()
+	defer drainAndCloseBody(response.Body)
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		// PUT reloads the rules asynchronously. Reloading again while the core is
 		// still applying the first request can keep the runtime permanently stale.
@@ -478,6 +489,11 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 		}
 		if !matched {
 			return errors.New("FlClash 已返回成功，但 TUN 或排除项未实际生效")
+		}
+		// Close existing connections so long-lived direct/proxy sockets bound
+		// to the previous interface reconnect immediately over the new egress.
+		if closeErr := closeFlClashConnections(client, controller); closeErr != nil && statePath != "" {
+			logging.AppendRuntimeLog(filepath.Dir(statePath), "清理 FlClash 旧连接警告："+closeErr.Error())
 		}
 		if len(expected.DomainRules) > 0 {
 			// A reload replaces the profile but not the core cache. Clear the
@@ -506,6 +522,78 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 		return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d", response.StatusCode)
 	}
 	return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d，%s", response.StatusCode, detail)
+}
+
+// applyFlClashRuntimeRollback restores a previously active runtime during
+// transaction rollback. Unlike a forward apply, it does not fail the rollback
+// over transient rule-domain SERVFAIL (which is often why the forward apply
+// failed in the first place), so rollback leaves the core and applied state
+// consistent for the watcher to heal once DNS stabilizes.
+func applyFlClashRuntimeRollback(client *http.Client, controller flClashController, raw []byte, statePath, runtimeKey string) error {
+	flClashApplyMu.Lock()
+	defer flClashApplyMu.Unlock()
+	sum := sha256.Sum256(raw)
+	runtimeHash := hex.EncodeToString(sum[:])
+	expected, err := parseFlClashExpectedRuntime(raw)
+	if err != nil {
+		return err
+	}
+	body, err := compactFlClashRuntime(raw)
+	if err != nil {
+		return err
+	}
+	endpoint := controller.baseURL + "/configs?force=true"
+	request, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("创建 FlClash 控制器请求失败：%w", err)
+	}
+	request.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if controller.secret != "" {
+		request.Header.Set("Authorization", "Bearer "+controller.secret)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return fmt.Errorf("连接 FlClash 控制器失败：%w", err)
+	}
+	defer drainAndCloseBody(response.Body)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		message, _ := io.ReadAll(io.LimitReader(response.Body, flClashControllerDetailRead))
+		detail := sanitizeFlClashControllerDetail(string(message), controller.secret)
+		if detail == "" {
+			return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d", response.StatusCode)
+		}
+		return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d，%s", response.StatusCode, detail)
+	}
+	matched, verifyErr := waitForFlClashRuleState(client, controller, expected)
+	if verifyErr != nil {
+		return fmt.Errorf("FlClash 已接受配置，但无法核验运行状态：%w", verifyErr)
+	}
+	if !matched {
+		return errors.New("FlClash 已返回成功，但运行规则未实际生效")
+	}
+	alreadyApplied, readErr := controllerRuntimeMatches(client, controller, expected)
+	if readErr != nil || !alreadyApplied {
+		if patchErr := patchFlClashTunConfig(client, controller, raw); patchErr != nil {
+			if verified, vErr := waitForFlClashRuntime(client, controller, expected); vErr != nil || !verified {
+				return fmt.Errorf("FlClash 配置应用未确认，请等待内核恢复后重试：%w", patchErr)
+			}
+		}
+	}
+	matched, verifyErr = waitForFlClashRuntime(client, controller, expected)
+	if verifyErr != nil {
+		return fmt.Errorf("FlClash 已接受配置，但无法核验运行状态：%w", verifyErr)
+	}
+	if !matched {
+		return errors.New("FlClash 已返回成功，但 TUN 或排除项未实际生效")
+	}
+	_ = closeFlClashConnections(client, controller)
+	_ = flushFlClashDNSCache(client, controller)
+	if statePath != "" && runtimeKey != "" {
+		if err = saveFlClashAppliedRuntime(statePath, runtimeKey, runtimeHash); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func parseFlClashExpectedRuntime(raw []byte) (flClashExpectedRuntime, error) {
@@ -635,6 +723,9 @@ func controllerRuntimeMatches(client *http.Client, controller flClashController,
 	if err := getFlClashControllerJSON(client, controller, "/configs", &actualConfig); err != nil {
 		return false, err
 	}
+	if expected.InterfaceName != "" && !strings.EqualFold(strings.TrimSpace(expected.InterfaceName), strings.TrimSpace(actualConfig.InterfaceName)) {
+		return false, nil
+	}
 	if expected.Tun.Enable != nil && *expected.Tun.Enable != actualConfig.Tun.Enable {
 		return false, nil
 	}
@@ -720,7 +811,7 @@ func patchFlClashTunConfig(client *http.Client, controller flClashController, ra
 	if err != nil {
 		return fmt.Errorf("连接 FlClash 控制器失败：%w", err)
 	}
-	defer response.Body.Close()
+	defer drainAndCloseBody(response.Body)
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		return nil
 	}
@@ -818,7 +909,7 @@ func getFlClashControllerJSON(client *http.Client, controller flClashController,
 	if err != nil {
 		return fmt.Errorf("读取 FlClash 运行状态失败：%w", err)
 	}
-	defer response.Body.Close()
+	defer drainAndCloseBody(response.Body)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, flClashControllerDetailRead))
 		return &flClashControllerStatusError{
@@ -996,7 +1087,7 @@ func managedDNSDomainFailure(client *http.Client, controller flClashController, 
 	covered := false
 	for i := 0; i+1 < len(policy.Content); i += 2 {
 		key := policy.Content[i].Value
-		if key == pattern {
+		if strings.EqualFold(key, pattern) {
 			var servers []string
 			if err := policy.Content[i+1].Decode(&servers); err != nil || len(servers) != 1 || servers[0] != settings.ManagedDNS.ListenAddress+"#DIRECT" {
 				return false
@@ -1004,7 +1095,8 @@ func managedDNSDomainFailure(client *http.Client, controller flClashController, 
 			covered = true
 			continue
 		}
-		if strings.HasPrefix(key, "geosite:") || strings.HasPrefix(key, "rule-set:") {
+		lowerKey := strings.ToLower(key)
+		if strings.HasPrefix(lowerKey, "geosite:") || strings.HasPrefix(lowerKey, "rule-set:") {
 			if !covered {
 				return false
 			}
@@ -1322,7 +1414,7 @@ func flushFlClashDNSCache(client *http.Client, controller flClashController) err
 			lastErr = err
 			continue
 		}
-		response.Body.Close()
+		drainAndCloseBody(response.Body)
 		// Older cores do not expose a cache endpoint; 404 means there is nothing
 		// to flush and must not fail the configuration reload.
 		if response.StatusCode >= 300 && response.StatusCode != http.StatusNotFound {
@@ -1330,6 +1422,33 @@ func flushFlClashDNSCache(client *http.Client, controller flClashController) err
 		}
 	}
 	return lastErr
+}
+
+func closeFlClashConnections(client *http.Client, controller flClashController) error {
+	request, err := http.NewRequest(http.MethodDelete, controller.baseURL+"/connections", nil)
+	if err != nil {
+		return err
+	}
+	if controller.secret != "" {
+		request.Header.Set("Authorization", "Bearer "+controller.secret)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	drainAndCloseBody(response.Body)
+	if response.StatusCode >= 300 && response.StatusCode != http.StatusNotFound {
+		return fmt.Errorf("关闭 FlClash 旧连接失败：HTTP %d", response.StatusCode)
+	}
+	return nil
+}
+
+func drainAndCloseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4*1024))
+	_ = body.Close()
 }
 
 // flClashQueryDomain asks the running core's own DNS server. This is the only

@@ -80,6 +80,95 @@ func awaitManagedDNSPublicationGate(ctx context.Context) (func(), bool) {
 	}
 }
 
+const (
+	managedDNSPublicationMinTTL     = 60 * time.Second
+	managedDNSPublicationMaxTTL     = 24 * time.Hour
+	managedDNSPublicationDefaultTTL = time.Hour
+)
+
+var managedDNSNow = time.Now
+
+type managedDNSTTLContextKey struct{}
+
+func clampManagedDNSPublicationTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return managedDNSPublicationDefaultTTL
+	}
+	if ttl < managedDNSPublicationMinTTL {
+		return managedDNSPublicationMinTTL
+	}
+	if ttl > managedDNSPublicationMaxTTL {
+		return managedDNSPublicationMaxTTL
+	}
+	return ttl
+}
+
+func managedDNSPublicationExpired(entry managedDNSPublication, now time.Time) bool {
+	if strings.TrimSpace(entry.ExpiresAt) == "" {
+		return false
+	}
+	expiresAt, err := time.Parse(time.RFC3339, entry.ExpiresAt)
+	if err != nil {
+		return false
+	}
+	return !now.Before(expiresAt)
+}
+
+func snapshotHasLUID(snapshot network.Snapshot, luid uint64) bool {
+	if luid == 0 {
+		return false
+	}
+	for _, a := range snapshot.Adapters {
+		if a.LUID == luid {
+			return true
+		}
+	}
+	return false
+}
+
+func pruneManagedDNSPublicationEntries(entries []managedDNSPublication, rules []RouteRule, now time.Time) ([]managedDNSPublication, bool) {
+	if len(entries) == 0 {
+		return entries, false
+	}
+	var enabledRules map[string]bool
+	if rules != nil {
+		enabledRules = make(map[string]bool, len(rules))
+		for _, r := range rules {
+			if r.Enabled && r.Kind == "domain" {
+				enabledRules[r.ID] = true
+			}
+		}
+	}
+	kept := make([]managedDNSPublication, 0, len(entries))
+	for _, e := range entries {
+		if managedDNSPublicationExpired(e, now) {
+			continue
+		}
+		if enabledRules != nil && !enabledRules[e.RuleID] {
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept, len(kept) != len(entries)
+}
+
+// pruneManagedDNSPublications removes expired entries and entries whose RuleID
+// is no longer an enabled domain rule. Caller must hold managedDNSPublicationMu.
+func pruneManagedDNSPublications(root string, rules []RouteRule) error {
+	path := filepath.Join(root, managedDNSPublicationFileName)
+	state := managedDNSPublicationState{Version: stateFileVersion}
+	exists, err := peekVersionedState(path, stateFileVersion, &state)
+	if err != nil || !exists {
+		return err
+	}
+	kept, pruned := pruneManagedDNSPublicationEntries(state.Entries, rules, managedDNSNow())
+	if !pruned {
+		return nil
+	}
+	state.Entries = kept
+	return saveVersionedState(path, state)
+}
+
 type managedDNSPublication struct {
 	Domain     string
 	RuleID     string
@@ -88,6 +177,8 @@ type managedDNSPublication struct {
 	TargetLUID uint64
 	Route      ManagedNetworkRoute
 	Prepared   bool
+	UpdatedAt  string `json:"UpdatedAt,omitempty"`
+	ExpiresAt  string `json:"ExpiresAt,omitempty"`
 }
 type managedDNSPublicationState struct {
 	Version int
@@ -135,7 +226,7 @@ func matchingManagedDNSRule(rules []RouteRule, domain string) (RouteRule, error)
 	return chosen, nil
 }
 
-func planManagedDNSPublications(snapshot network.Snapshot, rules []RouteRule, domain string, addresses []netip.Addr, settings AppSettings) ([]managedDNSPublication, error) {
+func planManagedDNSPublications(snapshot network.Snapshot, rules []RouteRule, domain string, addresses []netip.Addr, settings AppSettings, extraFakeIPRanges ...string) ([]managedDNSPublication, error) {
 	domain = normalizeManagedDNSDomain(domain)
 	rule, err := matchingManagedDNSRule(rules, domain)
 	if err != nil {
@@ -144,7 +235,8 @@ func planManagedDNSPublications(snapshot network.Snapshot, rules []RouteRule, do
 	if _, err = normalizeFakeIPRanges(settings.FakeIPRanges); err != nil {
 		return nil, err
 	}
-	ranges, _ := effectiveFakeIPRanges(settings.FakeIPRanges)
+	mergedRanges := append(append([]string(nil), settings.FakeIPRanges...), extraFakeIPRanges...)
+	ranges, _ := effectiveFakeIPRanges(mergedRanges)
 	target, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
 	if err != nil {
 		return nil, err
@@ -223,16 +315,25 @@ func mergeManagedDNSGuardEntries(state managedDNSPublicationState, snapshot netw
 				return a.LUID
 			}
 		}
+		// 同一 TargetID 发生 LUID 变更且旧 LUID 已从快照消失时，允许迁移到
+		// 该网卡当前在线的 LUID，避免 VPN 重连后永久锁死。
+		if !snapshotHasLUID(snapshot, entry.TargetLUID) {
+			for _, a := range snapshot.Adapters {
+				if a.ID == entry.TargetID && a.Up && a.LUID != 0 {
+					return a.LUID
+				}
+			}
+		}
 		return 0
 	}
 	out := make([]targetGuardFilter, 0, len(desired)+len(state.Entries))
 	for _, f := range desired {
 		owned := false
 		for _, e := range state.Entries {
-			// 仅移除可按当前接口状态重新推导的旧保护：规则身份与主机前缀一致，
-			// 且该保护要么是零出口（目标当时不可用），要么就等于重新推导的结果。
-			// 接口身份变化（旧 LUID 不再可用）不被静默替换，仍按冲突失败关闭。
-			if f.RuleID == e.RuleID && f.Prefix.String() == e.Route.Prefix && (f.AllowedLUID == 0 || f.AllowedLUID == allowedLUID(e)) {
+			// 移除可按当前接口状态重新推导的旧保护：规则身份与主机前缀一致，
+			// 且该保护要么是零出口、等于重新推导的结果，要么指向已从快照消失的旧 LUID。
+			if f.RuleID == e.RuleID && f.Prefix.String() == e.Route.Prefix &&
+				(f.AllowedLUID == 0 || f.AllowedLUID == allowedLUID(e) || (f.AllowedLUID != 0 && !snapshotHasLUID(snapshot, f.AllowedLUID))) {
 				owned = true
 				break
 			}
@@ -293,7 +394,11 @@ func PublishManagedDNSAddresses(ctx context.Context, dataRoot string, snapshot n
 // SERVFAIL，而不是把未安装保护地址返回给客户端。批量发布（启动预热）则把
 // 全部跳过视为无可发布内容正常返回。
 func publishManagedDNSAddressesWithOperators(ctx context.Context, root string, snapshot network.Snapshot, rules []RouteRule, domain string, addresses []netip.Addr, settings AppSettings, routeOp managedRouteOperator, guardOp targetGuardOperator, snapshotProviders ...func() (network.Snapshot, error)) error {
-	result, err := publishManagedDNSBatchWithOperators(ctx, root, snapshot, rules, []managedDNSAnswer{{domain, addresses}}, settings, routeOp, guardOp, snapshotProviders...)
+	var ttl time.Duration
+	if v, ok := ctx.Value(managedDNSTTLContextKey{}).(time.Duration); ok {
+		ttl = v
+	}
+	result, err := publishManagedDNSBatchWithOperators(ctx, root, snapshot, rules, []managedDNSAnswer{{domain: domain, addresses: addresses, ttl: ttl}}, settings, routeOp, guardOp, snapshotProviders...)
 	if err != nil {
 		return err
 	}
@@ -321,30 +426,63 @@ var managedDNSAdapterIdentity = func(id string, wantLUID uint64) (bool, error) {
 	return row.OperStatus == winipcfg.IfOperStatusUp, nil
 }
 
+var managedDNSAdapterOnline = func(id string) bool {
+	luid, err := network.ResolveLUID(id)
+	if err != nil {
+		return false
+	}
+	row, err := luid.Interface()
+	return err == nil && row.OperStatus == winipcfg.IfOperStatusUp
+}
+
+// 快速路径未命中会转入慢路径，慢路径的快照、保护替换与路由对账可能耗尽
+// 查询预算；按 root 与阶段限流记录，突发 SERVFAIL 时可直接看到失效的那一层。
+func logManagedDNSFastPathMiss(root, domain, reason string) {
+	if root == "" || reason == "" {
+		return
+	}
+	now := time.Now()
+	key := root + "|fast-path-miss:" + reason
+	managedDNSFailureLogs.Lock()
+	last := managedDNSFailureLogs.last[key]
+	if now.Sub(last) < 10*time.Second {
+		managedDNSFailureLogs.Unlock()
+		return
+	}
+	managedDNSFailureLogs.last[key] = now
+	managedDNSFailureLogs.Unlock()
+	logging.AppendRuntimeLog(root, fmt.Sprintf("managed DNS fast path miss domain=%s reason=%s", normalizeManagedDNSDomain(domain), reason))
+}
+
 // managedDNSPublishedFastPath 在零快照前提下确认答案仍然受保护：命中的规则
 // 仍启用、台账已准备、持久化路由键一致、WFP 保护指向台账记录的出口。
 // 接口身份只对本次要返回的地址做一次点查（不枚举），重连后 LUID 或 Up 状态
 // 变化即判定未准备，转入慢路径重新规划或失败关闭。
-func managedDNSPublishedFastPath(root, domain string, addresses []netip.Addr, rules []RouteRule, guardOp targetGuardOperator) bool {
+// 返回未命中的阶段名，供调用方按 root 限流记录，便于定位突发 SERVFAIL。
+func managedDNSPublishedFastPath(ctx context.Context, root, domain string, addresses []netip.Addr, rules []RouteRule, guardOp targetGuardOperator) (bool, string) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, "context"
+	}
 	if len(addresses) == 0 {
-		return false
+		return false, "addresses"
 	}
 	rule, err := matchingManagedDNSRule(rules, domain)
 	if err != nil {
-		return false
+		return false, "rule"
 	}
 	state, err := loadManagedDNSPublications(root)
 	if err != nil || len(state.Entries) == 0 {
-		return false
+		return false, "ledger"
 	}
-	guards, err := guardOp.Snapshot()
+	guards, err := managedDNSGuardSnapshot(ctx, guardOp)
 	if err != nil {
-		return false
+		return false, "guard-snapshot"
 	}
-	routes := loadProxyRouteState(filepath.Join(root, proxyRoutesFileName)).Routes
+	routes := peekProxyRouteState(filepath.Join(root, proxyRoutesFileName)).Routes
+	now := managedDNSNow()
 	for _, address := range addresses {
 		if !address.Is4() {
-			return false
+			return false, "address-family"
 		}
 		prefix := netip.PrefixFrom(address, 32).String()
 		entry, ok := managedDNSPublication{}, false
@@ -354,16 +492,42 @@ func managedDNSPublishedFastPath(root, domain string, addresses []netip.Addr, ru
 				break
 			}
 		}
-		if !ok || !managedDNSRouteRecorded(routes, entry.Route) || !managedDNSGuardRecorded(guards, prefix, entry.TargetLUID) {
-			return false
+		if !ok {
+			return false, "ledger-entry"
+		}
+		if managedDNSPublicationExpired(entry, now) {
+			return false, "expired"
+		}
+		targetOK := entry.TargetID == rule.TargetID
+		if !targetOK && rule.OfflinePolicy == OfflineBackup && rule.FallbackID != "" && entry.TargetID == rule.FallbackID {
+			targetOK = !managedDNSAdapterOnline(rule.TargetID)
+		}
+		if !targetOK {
+			return false, "target"
+		}
+		if !managedDNSRouteRecorded(routes, entry.Route) {
+			return false, "route"
+		}
+		if !managedDNSGuardRecorded(guards, prefix, entry.TargetLUID) {
+			return false, "guard"
 		}
 		// 已发布过的地址仍要确认出口还是同一接口实例：单次点查，
 		// 失败或状态不一致都不再回答，避免应答照常返回却被旧保护拦住。
 		if same, err := managedDNSAdapterIdentity(entry.TargetID, entry.TargetLUID); err != nil || !same {
-			return false
+			return false, "adapter"
 		}
 	}
-	return true
+	if ctx != nil {
+		if ctx.Err() != nil {
+			return false, "context"
+		}
+		if check, ok := ctx.Value(managedDNSPolicyContextKey{}).(func() error); ok {
+			if check() != nil {
+				return false, "policy"
+			}
+		}
+	}
+	return true, ""
 }
 
 func managedDNSRouteRecorded(routes []ManagedNetworkRoute, want ManagedNetworkRoute) bool {
@@ -390,6 +554,7 @@ func managedDNSGuardRecorded(guards []targetGuardFilter, prefix string, luid uin
 type managedDNSAnswer struct {
 	domain    string
 	addresses []netip.Addr
+	ttl       time.Duration
 }
 
 // managedDNSBatchResult 报告批量计划中因目标网卡暂时离线而跳过的域名。
@@ -413,10 +578,11 @@ func (r *managedDNSBatchResult) skip(domain string) {
 // 离线的域名逐域跳过并记录日志，其余答案照常发布；其他计划错误仍整批失败。
 func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snapshot network.Snapshot, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings, routeOp managedRouteOperator, guardOp targetGuardOperator, snapshotProviders ...func() (network.Snapshot, error)) (managedDNSBatchResult, error) {
 	var result managedDNSBatchResult
-	plan := func(snapshot network.Snapshot) ([]managedDNSPublication, error) {
+	extraFakeRanges := mergedRuntimeFakeIPRanges(root, nil)
+	plan := func(snapshot network.Snapshot, now time.Time) ([]managedDNSPublication, error) {
 		var entries []managedDNSPublication
 		for _, answer := range answers {
-			part, err := planManagedDNSPublications(snapshot, rules, answer.domain, answer.addresses, settings)
+			part, err := planManagedDNSPublications(snapshot, rules, answer.domain, answer.addresses, settings, extraFakeRanges...)
 			if err != nil {
 				// 只降级“目标网卡不可用”这一逐域可恢复原因；地址安全、fake-IP、
 				// 策略代次、快照读取、保护与路由冲突等错误继续阻断整批并回滚。
@@ -426,6 +592,13 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 					continue
 				}
 				return nil, err
+			}
+			ttl := clampManagedDNSPublicationTTL(answer.ttl)
+			updatedAt := now.UTC().Format(time.RFC3339)
+			expiresAt := now.Add(ttl).UTC().Format(time.RFC3339)
+			for i := range part {
+				part[i].UpdatedAt = updatedAt
+				part[i].ExpiresAt = expiresAt
 			}
 			entries = append(entries, part...)
 		}
@@ -437,15 +610,18 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	// 稳态答案不读全量快照、也不排队等发布锁：实测单次 Snapshot 0.84–2.22s，
 	// 冷查询预算无法承担两次，因此已发布的地址只查台账、WFP 保护与本地路由状态。
 	published := len(answers) > 0
+	missReason, missDomain := "", ""
 	for _, answer := range answers {
-		if !managedDNSPublishedFastPath(root, answer.domain, answer.addresses, rules, guardOp) {
+		if ok, reason := managedDNSPublishedFastPath(ctx, root, answer.domain, answer.addresses, rules, guardOp); !ok {
 			published = false
+			missReason, missDomain = reason, answer.domain
 			break
 		}
 	}
 	if published {
 		return result, ctx.Err()
 	}
+	logManagedDNSFastPathMiss(root, missDomain, missReason)
 	// Something has to be installed, so take the gate for the mutation. Waiting
 	// is capped by the query deadline; a query that runs out of time fails
 	// closed rather than answering an unprotected address.
@@ -498,7 +674,8 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	if !snapshot.Elevated {
 		return result, ErrElevationRequired
 	}
-	candidates, err := plan(snapshot)
+	now := managedDNSNow()
+	candidates, err := plan(snapshot, now)
 	if err != nil {
 		return result, err
 	}
@@ -512,16 +689,56 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	if err != nil {
 		return result, err
 	}
-	if len(state.Entries) > 0 && managedDNSPrepared(snapshot, state, candidates, guardOp) == nil {
+	prunedEntries, pruned := pruneManagedDNSPublicationEntries(state.Entries, rules, now)
+	state.Entries = prunedEntries
+	if !pruned && len(state.Entries) > 0 && managedDNSPrepared(snapshot, state, candidates, guardOp) == nil {
 		return result, ctx.Err()
+	}
+	migratedPrefixes := map[string]string{}
+	// 同一 TargetID 发生 LUID 变更且旧 LUID 已从快照消失时，先迁移台账中的存量条目。
+	for i := range state.Entries {
+		e := state.Entries[i]
+		if snapshotHasLUID(snapshot, e.TargetLUID) {
+			continue
+		}
+		adapter, adapterErr := snapshot.Adapter(e.TargetID)
+		if adapterErr != nil || !adapter.Up || adapter.LUID == 0 || adapter.LUID == e.TargetLUID {
+			continue
+		}
+		migratedRoutes, routeErr := desiredRoutesForAdapter(snapshot, adapter.ID, adapter.Name, e.Route.Scope, []string{e.Route.Prefix}, true)
+		if routeErr != nil || len(migratedRoutes) != 1 {
+			continue
+		}
+		state.Entries[i].TargetLUID = adapter.LUID
+		state.Entries[i].Route = migratedRoutes[0]
+		state.Entries[i].Prepared = false
+		migratedPrefixes[e.Route.Prefix] = e.TargetID
 	}
 	for _, c := range candidates {
 		found := false
-		for _, e := range state.Entries {
-			if e.Route.Prefix == c.Route.Prefix && (e.TargetID != c.TargetID || e.TargetLUID != c.TargetLUID || managedPhysicalKey(e.Route) != managedPhysicalKey(c.Route)) {
-				return result, errors.New("managed DNS address already belongs to another egress")
+		for i := range state.Entries {
+			e := state.Entries[i]
+			if e.Route.Prefix == c.Route.Prefix {
+				if e.TargetID == c.TargetID && !snapshotHasLUID(snapshot, e.TargetLUID) {
+					state.Entries[i].Domain = c.Domain
+					state.Entries[i].RuleID = c.RuleID
+					state.Entries[i].Match = c.Match
+					state.Entries[i].TargetLUID = c.TargetLUID
+					state.Entries[i].Route = c.Route
+					state.Entries[i].UpdatedAt = c.UpdatedAt
+					state.Entries[i].ExpiresAt = c.ExpiresAt
+					state.Entries[i].Prepared = false
+					migratedPrefixes[c.Route.Prefix] = c.TargetID
+					found = true
+					break
+				}
+				if e.TargetID != c.TargetID || e.TargetLUID != c.TargetLUID || managedPhysicalKey(e.Route) != managedPhysicalKey(c.Route) {
+					return result, errors.New("managed DNS address already belongs to another egress")
+				}
 			}
 			if sameManagedDNSPublication(e, c) {
+				state.Entries[i].UpdatedAt = c.UpdatedAt
+				state.Entries[i].ExpiresAt = c.ExpiresAt
 				found = true
 			}
 		}
@@ -542,7 +759,7 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	if settings.ManagedDNS.MaxPublishedAddresses <= 0 || len(used) > settings.ManagedDNS.MaxPublishedAddresses {
 		return result, errors.New("managed DNS publication limit reached")
 	}
-	previousGuards, err := guardOp.Snapshot()
+	previousGuards, err := managedDNSGuardSnapshot(ctx, guardOp)
 	if err != nil {
 		return result, err
 	}
@@ -550,11 +767,20 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	if err != nil {
 		return result, err
 	}
+	normalizedPrevGuards, _ := normalizeTargetGuardFilters(previousGuards)
+	guardsUnchanged := targetGuardFiltersEqual(normalizedPrevGuards, guards)
 	mark("guards")
 	routePath := filepath.Join(root, proxyRoutesFileName)
 	previous := loadProxyRouteState(routePath)
+	baseRoutes := make([]ManagedNetworkRoute, 0, len(previous.Routes))
+	for _, r := range previous.Routes {
+		if migratedTarget, ok := migratedPrefixes[r.Prefix]; ok && r.InterfaceID == migratedTarget {
+			continue
+		}
+		baseRoutes = append(baseRoutes, r)
+	}
 	for _, entry := range state.Entries {
-		for _, r := range previous.Routes {
+		for _, r := range baseRoutes {
 			if r.Prefix == entry.Route.Prefix && managedPhysicalKey(r) != managedPhysicalKey(entry.Route) {
 				return result, errors.New("managed DNS route conflicts with existing egress")
 			}
@@ -571,13 +797,15 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	if err = recheck(); err != nil {
 		return result, err
 	}
-	if err = guardOp.Replace(guards); err != nil {
-		return result, err
+	if !guardsUnchanged {
+		if err = guardOp.Replace(guards); err != nil {
+			return result, err
+		}
 	}
 	if err = recheck(); err != nil {
 		return result, err
 	}
-	desired, err := mergeManagedDNSRoutes(root, previous.Routes)
+	desired, err := mergeManagedDNSRoutes(root, baseRoutes)
 	if err != nil {
 		return result, err
 	}
@@ -597,6 +825,9 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 		return result, err
 	}
 	for i := range state.Entries {
+		if _, migrated := migratedPrefixes[state.Entries[i].Route.Prefix]; migrated {
+			state.Entries[i].Prepared = true
+		}
 		for _, c := range candidates {
 			if sameManagedDNSPublication(state.Entries[i], c) {
 				state.Entries[i].Prepared = true
@@ -624,4 +855,16 @@ func (o managedDNSGuardOperator) Replace(plan []targetGuardFilter) error {
 		return err
 	}
 	return o.base.Replace(merged)
+}
+
+func targetGuardFiltersEqual(a, b []targetGuardFilter) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

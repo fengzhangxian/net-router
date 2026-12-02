@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -205,11 +206,11 @@ func fieldValue(node *yaml.Node, key string) string {
 
 func fetchProviderURL(rawURL string) ([]byte, error) {
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Host == "" {
+	if err != nil {
 		return nil, errors.New("proxy-provider 地址格式错误")
 	}
-	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname())) {
-		return nil, errors.New("proxy-provider 必须使用 HTTPS（本机调试地址除外）")
+	if err := validateSecureRemoteURL(parsed, "proxy-provider "); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -218,12 +219,14 @@ func fetchProviderURL(rawURL string) ([]byte, error) {
 		return nil, err
 	}
 	request.Header.Set("User-Agent", "clash.meta/NetRouter")
-	response, err := http.DefaultClient.Do(request)
+	client := secureHTTPClient(10*time.Second, "proxy-provider ")
+	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4*1024))
 		return nil, fmt.Errorf("proxy-provider 返回 HTTP %d", response.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxProviderBytes+1))
@@ -237,6 +240,25 @@ func fetchProviderURL(rawURL string) ([]byte, error) {
 }
 
 func proxyServersFromDocument(raw []byte) []string {
+	normalized := normalizeProfileYAML(raw)
+	if servers := extractProxyServersFromYAML(normalized); len(servers) > 0 {
+		return servers
+	}
+	trimmed := strings.TrimSpace(string(normalized))
+	if trimmed == "" {
+		return nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(trimmed)
+	}
+	if err != nil {
+		return nil
+	}
+	return extractProxyServersFromYAML(normalizeProfileYAML(decoded))
+}
+
+func extractProxyServersFromYAML(raw []byte) []string {
 	var doc yaml.Node
 	if err := yaml.NewDecoder(bytes.NewReader(raw)).Decode(&doc); err != nil || len(doc.Content) == 0 {
 		return nil

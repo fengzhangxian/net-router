@@ -141,7 +141,7 @@ func (a *App) saveConfigurationHistoryBeforeApplyLocked(reason string) error {
 // ApplyRuleDraft applies the current draft as one serialized transaction. A
 // failed apply keeps the draft and marks RetryAvailable.
 func (a *App) ApplyRuleDraft() {
-	if a.ruleEditStatus.Applying {
+	if a.RuleEditorSnapshot().Status.Applying {
 		a.status = "规则变更正在应用，请稍候"
 		return
 	}
@@ -154,6 +154,11 @@ func (a *App) ApplyRuleDraft() {
 		return
 	}
 	a.ruleEditMu.Lock()
+	if a.ruleEditStatus.Applying {
+		a.ruleEditMu.Unlock()
+		a.status = "规则变更正在应用，请稍候"
+		return
+	}
 	if a.ruleEditSession.BaseStale {
 		a.ruleEditMu.Unlock()
 		a.status = errRuleDraftBaseStale.Error()
@@ -238,10 +243,9 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 
 	finish := func() {
 		a.busy = false
-		a.ruleEditStatus.Applying = false
-		a.ruleEditStatus.LastAttemptAt = attemptAt
+		var runnerStatus serialStatus
 		if a.networkRunner != nil {
-			a.ruleEditStatus.Runner = a.networkRunner.status()
+			runnerStatus = a.networkRunner.status()
 		}
 		if applyErr != nil {
 			stale := errors.Is(applyErr, errRuleDraftBaseStale)
@@ -250,10 +254,15 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 			// instead of offering a misleading retry.
 			cleanupAfterApply := applied
 			retryable := !stale && !cleanupAfterApply
+			a.ruleEditMu.Lock()
+			a.ruleEditStatus.Applying = false
+			a.ruleEditStatus.LastAttemptAt = attemptAt
+			if a.networkRunner != nil {
+				a.ruleEditStatus.Runner = runnerStatus
+			}
 			a.ruleEditStatus.RetryAvailable = retryable
 			a.ruleEditStatus.LastError = applyErr.Error()
 			a.ruleEditStatus.LastResult = "failed"
-			a.ruleEditMu.Lock()
 			if stale || cleanupAfterApply {
 				a.ruleEditSession.BaseStale = true
 			}
@@ -284,6 +293,11 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 		session.BaseStale = false
 		session.UpdatedAt = ""
 		a.ruleEditSession = session
+		a.ruleEditStatus.Applying = false
+		a.ruleEditStatus.LastAttemptAt = attemptAt
+		if a.networkRunner != nil {
+			a.ruleEditStatus.Runner = runnerStatus
+		}
 		a.ruleEditStatus.RetryAvailable = false
 		a.ruleEditStatus.LastError = ""
 		if applied {
@@ -440,7 +454,7 @@ func (a *App) applyRuleChanges() {
 		a.status = "读取规则草稿失败：" + err.Error()
 		return
 	}
-	if a.ruleEdit.PendingCount > 0 {
+	if a.RulePendingChanges() > 0 {
 		a.ApplyRuleDraft()
 		return
 	}

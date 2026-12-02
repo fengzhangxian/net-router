@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"net-router/internal/storage"
 )
 
 const instanceRequestFileName = "instance.request"
@@ -252,7 +253,7 @@ func writeInstanceMessage(dataRoot string, message instanceMessage) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dataRoot, instanceRequestFileName), body, 0600)
+	return storage.WritePrivateFileAtomic(filepath.Join(dataRoot, instanceRequestFileName), body)
 }
 
 func readInstanceMessage(dataRoot, name string) (instanceMessage, error) {
@@ -302,7 +303,7 @@ func (a *App) startInstanceSignalMonitor() {
 			_ = os.Remove(requestPath)
 			response := instanceMessage{Version: Version, PID: os.Getpid(), Command: request.Command, At: time.Now().Format(time.RFC3339)}
 			if body, marshalErr := json.Marshal(response); marshalErr == nil {
-				_ = os.WriteFile(filepath.Join(a.engine.Store.Root, instanceResponseFileName), body, 0600)
+				_ = storage.WritePrivateFileAtomic(filepath.Join(a.engine.Store.Root, instanceResponseFileName), body)
 			}
 			if request.Command == "show" {
 				a.showWindow()

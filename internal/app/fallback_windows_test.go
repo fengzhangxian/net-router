@@ -337,23 +337,23 @@ func TestModeDisplayNamesWifiTemporaryMode(t *testing.T) {
 	}
 }
 
-func TestForwardingGuardSettingsSkipsMissingWiredInWifiMode(t *testing.T) {
+func TestForwardingGuardSettingsSkipsMissingWifiInWifiMode(t *testing.T) {
 	snapshot := fixture()
-	snapshot.Adapters = snapshot.Adapters[1:]
+	snapshot.Adapters = snapshot.Adapters[:1]
 	scheme := DesktopScheme{WiredID: "wired", WifiID: "wifi"}
 	got, skip := forwardingGuardSettings(AppSettings{ProtectProxyEgress: true}, scheme, snapshot, "wifi")
 	if !skip || !got.ProtectProxyEgress {
-		t.Fatalf("missing wired adapter should preserve guard state: skip=%t protect=%t", skip, got.ProtectProxyEgress)
+		t.Fatalf("missing wifi adapter should preserve guard state: skip=%t protect=%t", skip, got.ProtectProxyEgress)
 	}
 }
 
-func TestForwardingGuardSettingsDisablesProtectionForPresentWired(t *testing.T) {
+func TestForwardingGuardSettingsKeepsProtectionForPresentWifi(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters[0].Up = false
 	scheme := DesktopScheme{WiredID: "wired", WifiID: "wifi"}
 	got, skip := forwardingGuardSettings(AppSettings{ProtectProxyEgress: true}, scheme, snapshot, "wifi")
-	if skip || got.ProtectProxyEgress {
-		t.Fatalf("wifi mode should disable the wired guard: skip=%t protect=%t", skip, got.ProtectProxyEgress)
+	if skip || !got.ProtectProxyEgress {
+		t.Fatalf("wifi mode should keep egress guard enabled for WLAN: skip=%t protect=%t", skip, got.ProtectProxyEgress)
 	}
 }
 

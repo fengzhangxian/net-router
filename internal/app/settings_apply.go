@@ -47,11 +47,16 @@ func (a *App) saveDNSSettings() {
 		if err != nil {
 			return err
 		}
-		a.win.Update(func() {
+		finish := func() {
 			a.appSettings.DNS = &dns
 			a.settingsBaseline.DNS = &dns
 			a.profileOverrides = settings.ProfileOverrides
-		})
+		}
+		if a.win != nil {
+			a.win.Update(finish)
+		} else {
+			finish()
+		}
 		scheme, err := a.schemeStore.Load()
 		if err != nil {
 			return err

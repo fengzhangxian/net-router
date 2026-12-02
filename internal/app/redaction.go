@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"net-router/internal/logging"
@@ -33,7 +34,15 @@ func sanitizeConfigurationFile(name string, raw []byte) []byte {
 		// The key stays so the settings schema is intact; the value is blank and
 		// the user re-enters it after a restore.
 		settings.ControllerSecret = ""
+		settings.ControllerURL = logging.RedactSecrets(settings.ControllerURL)
 		settings.ProfileOverrides = logging.RedactSecrets(settings.ProfileOverrides)
+		settings.DiagnosticsDelayURL = logging.RedactSecrets(settings.DiagnosticsDelayURL)
+		settings.DiagnosticsSpeedURL = logging.RedactSecrets(settings.DiagnosticsSpeedURL)
+		if settings.DNS != nil {
+			settings.DNS.DirectServers = logging.RedactSecrets(settings.DNS.DirectServers)
+			settings.DNS.NodeServers = logging.RedactSecrets(settings.DNS.NodeServers)
+			settings.DNS.HostOverrides = logging.RedactSecrets(settings.DNS.HostOverrides)
+		}
 		return marshalSanitizedConfiguration(settings, raw)
 	case schemeFileName:
 		var scheme DesktopScheme
@@ -47,17 +56,29 @@ func sanitizeConfigurationFile(name string, raw []byte) []byte {
 			scheme.Subscriptions[index].URL = logging.RedactSecrets(scheme.Subscriptions[index].URL)
 		}
 		return marshalSanitizedConfiguration(scheme, raw)
+	case routeRulesFileName:
+		var state RouteRulesState
+		if err := json.Unmarshal(raw, &state); err != nil {
+			return []byte(logging.RedactSecrets(string(raw)))
+		}
+		for index := range state.Rules {
+			state.Rules[index].DNS = logging.RedactSecrets(state.Rules[index].DNS)
+		}
+		return marshalSanitizedConfiguration(state, raw)
 	default:
 		return raw
 	}
 }
 
 func marshalSanitizedConfiguration(value any, original []byte) []byte {
-	encoded, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(value); err != nil {
 		return []byte(logging.RedactSecrets(string(original)))
 	}
-	return encoded
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
 
 // rememberControllerSecret registers the stored controller secret with the

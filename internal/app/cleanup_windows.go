@@ -38,22 +38,35 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 		return report, lockErr
 	}
 	defer release()
+	// Stop any active in-process managed DNS listener first so live queries
+	// cannot republish guards or routes while cleanup tears them down.
+	if stopErr := stopManagedDNSRuntime(dataRoot); stopErr != nil {
+		report.Errors = append(report.Errors, "停止受管 DNS 监听失败："+stopErr.Error())
+		errs = append(errs, stopErr)
+	}
 	// Target guards are persistent firewall filters; removing the application
-	// must release them or the protected targets stay unreachable. Explicit
-	// cleanup releases every filter, including the ones retained for published
-	// managed DNS answers, because their dedicated routes are removed below.
-	if err := func() error {
-		unlock, ok := TryLockManagedDNSPublication()
-		if !ok {
-			return errors.New("受管 DNS 正在准备地址，稍后重试")
-		}
-		defer unlock()
-		return releaseTargetGuards(dataRoot, guardOp)
-	}(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		report.Errors = append(report.Errors, "移除目标断线保护失败："+err.Error())
-		errs = append(errs, err)
+	// must release them before removing dedicated routes, under the same
+	// publication gate. If releasing guards fails, keep the routes so targets
+	// are not blackholed by orphaned WFP blocks.
+	if unlockPub, pubErr := LockManagedDNSPublication(10 * time.Second); pubErr != nil {
+		report.Errors = append(report.Errors, "移除目标断线保护失败："+pubErr.Error())
+		errs = append(errs, pubErr)
 	} else {
-		report.TargetGuardsRemoved = true
+		func() {
+			defer unlockPub()
+			if err := releaseTargetGuards(dataRoot, guardOp); err != nil && !errors.Is(err, os.ErrNotExist) {
+				report.Errors = append(report.Errors, "移除目标断线保护失败："+err.Error())
+				errs = append(errs, err)
+				return
+			}
+			report.TargetGuardsRemoved = true
+			removed, routeErr := removeManagedRoutes(dataRoot, snapshot)
+			report.RoutesRemoved = removed
+			if routeErr != nil {
+				report.Errors = append(report.Errors, routeErr.Error())
+				errs = append(errs, routeErr)
+			}
+		}()
 	}
 	if err := reconcileIPv6EgressGuard(dataRoot, false, nil, windowsIPv6EgressOps()); err != nil {
 		report.Errors = append(report.Errors, err.Error())
@@ -61,17 +74,16 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 	} else {
 		report.IPv6GuardRestored = true
 	}
-	forwarding, exists, err := loadForwardingGuardState(filepath.Join(dataRoot, forwardingGuardFileName))
+	_, exists, err := loadForwardingGuardState(filepath.Join(dataRoot, forwardingGuardFileName))
 	if err != nil && !errors.Is(err, errStateQuarantined) {
 		report.Errors = append(report.Errors, err.Error())
 		errs = append(errs, err)
 	}
 	if exists {
-		if _, err = physicalForwarding(forwarding.AdapterID, &forwarding.Original); err != nil {
+		if err = reconcileForwardingGuard(dataRoot, false, network.Adapter{}, physicalForwarding); err != nil {
 			report.Errors = append(report.Errors, err.Error())
 			errs = append(errs, err)
 		} else {
-			_ = os.Remove(filepath.Join(dataRoot, forwardingGuardFileName))
 			report.ForwardingRestored = true
 		}
 	}
@@ -84,12 +96,6 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 		}
 	} else {
 		report.MetricRestored = restored
-	}
-	removed, err := removeManagedRoutes(dataRoot, snapshot)
-	report.RoutesRemoved = removed
-	if err != nil {
-		report.Errors = append(report.Errors, err.Error())
-		errs = append(errs, err)
 	}
 	if executable != "" {
 		startup := WindowsStartup{Executable: executable, DataDir: dataRoot}
@@ -247,21 +253,28 @@ func writeCleanupMarker(path, text string) {
 }
 
 func removeManagedRoutes(dataRoot string, snapshot network.Snapshot) (int, error) {
+	return removeManagedRoutesWithOperator(dataRoot, snapshot, windowsManagedRouteOperator{})
+}
+
+func removeManagedRoutesWithOperator(dataRoot string, snapshot network.Snapshot, operator managedRouteForceDeleter) (int, error) {
 	path := filepath.Join(dataRoot, proxyRoutesFileName)
 	state := loadProxyRouteState(path)
-	operator := windowsManagedRouteOperator{}
 	removed := 0
+	var failed []ManagedNetworkRoute
+	var errs []error
 	for _, route := range state.Routes {
 		if !routeInSnapshot(snapshot, route) {
 			continue
 		}
 		if err := operator.ForceDelete(snapshot, route); err != nil {
-			return removed, fmt.Errorf("删除路由 %s 失败：%w", route.Prefix, err)
+			failed = append(failed, route)
+			errs = append(errs, fmt.Errorf("删除路由 %s 失败：%w", route.Prefix, err))
+			continue
 		}
 		removed++
 	}
-	if err := saveProxyRouteState(path, nil); err != nil {
-		return removed, err
+	if err := saveProxyRouteState(path, failed); err != nil {
+		errs = append(errs, err)
 	}
-	return removed, nil
+	return removed, errors.Join(errs...)
 }

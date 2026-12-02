@@ -55,11 +55,17 @@ func locationConsentEnabled() bool {
 	if !locationServiceEnabled() {
 		return false
 	}
-	if value, ok := readLocationConsentForInteractiveUser(); ok {
-		return locationConsentValueAllows(value)
+	if allowed, ok := readLocationConsentPairForInteractiveUser(); ok {
+		if !allowed {
+			return false
+		}
+		if machineAllowed, machineOK := readLocationConsentPair(registry.LOCAL_MACHINE, desktopLocationConsentKey); machineOK && !machineAllowed {
+			return false
+		}
+		return true
 	}
-	if value, ok := readLocationConsent(registry.LOCAL_MACHINE, desktopLocationConsentKey); ok {
-		return locationConsentValueAllows(value)
+	if allowed, ok := readLocationConsentPair(registry.LOCAL_MACHINE, desktopLocationConsentKey); ok {
+		return allowed
 	}
 	return false
 }
@@ -68,28 +74,36 @@ func locationConsentValueAllows(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), "Allow")
 }
 
-// readLocationConsentForInteractiveUser returns the desktop consent value for
-// the account that signed in, not necessarily the elevation account.
-func readLocationConsentForInteractiveUser() (string, bool) {
+// readLocationConsentPair checks both ...\ConsentStore\location and
+// ...\ConsentStore\location\NonPackaged under root. A "Deny" in either key
+// blocks desktop wireless access.
+func readLocationConsentPair(root registry.Key, basePath string) (allowed bool, found bool) {
+	parentVal, parentOK := readLocationConsent(root, basePath)
+	nonPkgVal, nonPkgOK := readLocationConsent(root, basePath+`\`+desktopLocationUserKeyName)
+	if !parentOK && !nonPkgOK {
+		return false, false
+	}
+	if parentOK && !locationConsentValueAllows(parentVal) {
+		return false, true
+	}
+	if nonPkgOK && !locationConsentValueAllows(nonPkgVal) {
+		return false, true
+	}
+	return true, true
+}
+
+// readLocationConsentPairForInteractiveUser returns the desktop consent state
+// for the account that signed in, not necessarily the elevation account.
+func readLocationConsentPairForInteractiveUser() (bool, bool) {
 	sid := interactiveUserSID()
 	current, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if sid != nil && err == nil && current.User.Sid != nil && sid.Equals(current.User.Sid) {
-		return readLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey)
+		return readLocationConsentPair(registry.CURRENT_USER, desktopLocationConsentKey)
 	}
 	if sid == nil {
-		return "", false
+		return false, false
 	}
-	path := sid.String() + `\` + desktopLocationConsentKey + `\` + desktopLocationUserKeyName
-	key, err := registry.OpenKey(registry.USERS, path, registry.QUERY_VALUE)
-	if err != nil {
-		return "", false
-	}
-	defer key.Close()
-	value, _, err := key.GetStringValue("Value")
-	if err != nil {
-		return "", false
-	}
-	return value, true
+	return readLocationConsentPair(registry.USERS, sid.String()+`\`+desktopLocationConsentKey)
 }
 
 // locationServiceEnabled reports the master switch of the Windows location
@@ -139,8 +153,9 @@ func enableDesktopLocationAccess(dataRoot string) error {
 	// machines too, so the blocking value is cleared and the change recorded.
 	clearLocationPolicy(dataRoot)
 	// The machine-wide consent is written first so the repair still has an
-	// effect when the signed-in user's hive cannot be updated.
-	if err := writeLocationConsent(registry.LOCAL_MACHINE, desktopLocationConsentKey, desktopLocationUserKeyName); err != nil {
+	// effect when the signed-in user's hive cannot be updated. Both the parent
+	// location key and its NonPackaged child must allow access.
+	if err := writeLocationConsentPair(registry.LOCAL_MACHINE, desktopLocationConsentKey); err != nil {
 		return err
 	}
 	if err := writeInteractiveUserConsent(); err != nil {
@@ -165,12 +180,11 @@ func enableLocationService() error {
 	return nil
 }
 
-func writeLocationConsent(root registry.Key, basePath, child string) error {
-	path := basePath
-	if child != "" {
-		path = basePath + `\` + child
+func writeLocationConsentPair(root registry.Key, basePath string) error {
+	if err := writeLocationConsentKey(root, basePath); err != nil {
+		return err
 	}
-	return writeLocationConsentKey(root, path)
+	return writeLocationConsentKey(root, basePath+`\`+desktopLocationUserKeyName)
 }
 
 func writeLocationConsentKey(root registry.Key, path string) error {
@@ -193,16 +207,16 @@ func writeInteractiveUserConsent() error {
 	token := windows.GetCurrentProcessToken()
 	current, err := token.GetTokenUser()
 	if err != nil || sid == nil || current.User.Sid == nil || sid.Equals(current.User.Sid) {
-		return writeLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey, desktopLocationUserKeyName)
+		return writeLocationConsentPair(registry.CURRENT_USER, desktopLocationConsentKey)
 	}
 	// The signed-in user's hive holds the value Windows reads for them. The
 	// elevation account's own store is updated too, so the check that follows
 	// sees the permission this process just reported.
-	path := sid.String() + `\` + desktopLocationConsentKey + `\` + desktopLocationUserKeyName
-	userErr := writeLocationConsentKey(registry.USERS, path)
+	userBase := sid.String() + `\` + desktopLocationConsentKey
+	userErr := writeLocationConsentPair(registry.USERS, userBase)
 	// The elevation account's own store is only a mirror; the signed-in user's
 	// value is the one Windows reads for them, so its result decides.
-	_ = writeLocationConsent(registry.CURRENT_USER, desktopLocationConsentKey, desktopLocationUserKeyName)
+	_ = writeLocationConsentPair(registry.CURRENT_USER, desktopLocationConsentKey)
 	return userErr
 }
 

@@ -83,6 +83,12 @@ type ProfileOptions struct {
 	// DirectOnly keeps the persisted "wired" policy when the wireless line
 	// temporarily carries traffic: all ordinary traffic stays direct.
 	DirectOnly bool
+	// DefaultRuleDoH overrides the fallback DoH resolver used when neither the
+	// rule nor CompanyDNS specifies a resolver. Empty uses defaultRuleDoH.
+	DefaultRuleDoH string
+	// LocalDomainSuffixes overrides the local suffixes bound to CompanyDNS.
+	// Nil defaults to []string{"+.lan"}; an empty non-nil slice disables them.
+	LocalDomainSuffixes []string
 }
 
 // ruleDNSHosts lists /32 (or /128) prefixes for every plain DNS server the
@@ -175,6 +181,10 @@ func ruleDNSHosts(rules []RouteRule, companyDNS string) []string {
 const defaultRuleDoH = "https://dns.alidns.com/dns-query"
 
 func ruleDNSResolvers(server, companyDNS string) []string {
+	return ruleDNSResolversWithDefault(server, companyDNS, "")
+}
+
+func ruleDNSResolversWithDefault(server, companyDNS, defaultDoH string) []string {
 	server = strings.TrimSpace(server)
 	if server == "" {
 		// A rule without an explicit resolver must not fall back to the source
@@ -184,7 +194,11 @@ func ruleDNSResolvers(server, companyDNS string) []string {
 		// needs the public DoH fallback.
 		server = strings.TrimSpace(companyDNS)
 		if server == "" {
-			return []string{defaultRuleDoH + "#DIRECT"}
+			fallback := strings.TrimSpace(defaultDoH)
+			if fallback == "" {
+				fallback = defaultRuleDoH
+			}
+			return []string{fallback + "#DIRECT"}
 		}
 	}
 	if strings.Contains(server, "://") {
@@ -228,6 +242,31 @@ func put(n *yaml.Node, key string, value any) {
 	n.Content = append(n.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, &next)
 }
 
+// putFold updates or inserts a YAML mapping entry matching keys
+// case-insensitively so domain policies and hosts never keep duplicate
+// uppercase/lowercase variants.
+func putFold(n *yaml.Node, key string, value any) {
+	var next yaml.Node
+	_ = next.Encode(value)
+	matched := false
+	out := make([]*yaml.Node, 0, len(n.Content)+2)
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if strings.EqualFold(n.Content[i].Value, key) {
+			if !matched {
+				n.Content[i].Value = key
+				out = append(out, n.Content[i], &next)
+				matched = true
+			}
+			continue
+		}
+		out = append(out, n.Content[i], n.Content[i+1])
+	}
+	if !matched {
+		out = append(out, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, &next)
+	}
+	n.Content = out
+}
+
 // orderCategoryPoliciesLast moves category entries (geosite:, rule-set:) behind
 // explicit names, keeping the relative order inside each group.
 func orderCategoryPoliciesLast(policy *yaml.Node) {
@@ -238,7 +277,7 @@ func orderCategoryPoliciesLast(policy *yaml.Node) {
 	category := make([]*yaml.Node, 0, len(policy.Content))
 	for i := 0; i+1 < len(policy.Content); i += 2 {
 		key, value := policy.Content[i], policy.Content[i+1]
-		name := key.Value
+		name := strings.ToLower(key.Value)
 		if strings.HasPrefix(name, "geosite:") || strings.HasPrefix(name, "rule-set:") {
 			category = append(category, key, value)
 			continue
@@ -373,7 +412,7 @@ func applyManagedDNSProfile(root, dns, policy *yaml.Node, settings ManagedDNSSet
 		// #DIRECT pins the built-in direct outbound. Without it, a source
 		// profile with dns.respect-rules=true turns this loopback resolver into
 		// "RULES" and may send it through a proxy or a bound interface.
-		put(managedPolicy, "+."+domain, []string{address.String() + "#DIRECT"})
+		putFold(managedPolicy, "+."+domain, []string{address.String() + "#DIRECT"})
 		if !containsString(fakeFilter, "+."+domain) {
 			fakeFilter = append(fakeFilter, "+."+domain)
 		}
@@ -699,7 +738,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			// whole dns.nameserver-policy map; relying only on non-empty rule.DNS
 			// would leave those domains on the source resolver and reintroduce
 			// fake-IP or a proxy-group DoH that answers HTTP 500.
-			if domain := strings.TrimSpace(rule.Match); domain != "" {
+			if domain := strings.ToLower(strings.TrimSpace(rule.Match)); domain != "" {
 				domainPolicies[domain] = strings.TrimSpace(rule.DNS)
 			}
 		}
@@ -735,13 +774,28 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		return nil, summary, errors.New("此版本仅支持 blacklist 模式的 fake-ip-filter，请先核对源配置")
 	}
 	if companyDNS.IsValid() {
-		put(policy, "+.lan", []string{options.CompanyDNS + "#DIRECT"})
+		localSuffixes := options.LocalDomainSuffixes
+		if localSuffixes == nil {
+			localSuffixes = []string{"+.lan"}
+		}
+		for _, suffix := range localSuffixes {
+			suffix = strings.ToLower(strings.TrimSpace(suffix))
+			if suffix == "" {
+				continue
+			}
+			putFold(policy, suffix, []string{options.CompanyDNS + "#DIRECT"})
+		}
 		for _, domain := range directDomainSuffixes {
-			put(policy, "+."+domain, []string{options.CompanyDNS + "#DIRECT"})
+			putFold(policy, "+."+domain, []string{options.CompanyDNS + "#DIRECT"})
 		}
 	}
-	for domain, dns := range domainPolicies {
-		put(policy, "+."+domain, ruleDNSResolvers(dns, options.CompanyDNS))
+	policyDomains := make([]string, 0, len(domainPolicies))
+	for domain := range domainPolicies {
+		policyDomains = append(policyDomains, domain)
+	}
+	sort.Strings(policyDomains)
+	for _, domain := range policyDomains {
+		putFold(policy, "+."+domain, ruleDNSResolversWithDefault(domainPolicies[domain], options.CompanyDNS, options.DefaultRuleDoH))
 	}
 	filter := []string{}
 	if node := field(dns, "fake-ip-filter"); node != nil {
@@ -779,7 +833,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			put(hostsNode, name, pinned[name])
+			putFold(hostsNode, name, pinned[name])
 		}
 		// Mihomo only consults hosts when use-hosts is on. A subscription that
 		// disabled it would otherwise turn every pinned address into a silent

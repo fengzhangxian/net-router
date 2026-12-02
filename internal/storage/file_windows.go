@@ -1,9 +1,16 @@
 package storage
 
 import (
+	"errors"
 	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
+	"time"
+)
+
+const (
+	replaceFileAttempts = 6
+	replaceFileBackoff  = 15 * time.Millisecond
 )
 
 func ReplaceFile(source, target string) error {
@@ -15,7 +22,19 @@ func ReplaceFile(source, target string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	for attempt := 0; attempt < replaceFileAttempts; attempt++ {
+		err = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return err
+		}
+		if attempt+1 < replaceFileAttempts {
+			time.Sleep(replaceFileBackoff)
+		}
+	}
+	return err
 }
 
 func WritePrivateFileAtomic(path string, raw []byte) error {

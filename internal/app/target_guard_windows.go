@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -38,7 +39,16 @@ func ReconcileTargetGuards(snapshot network.Snapshot, rules []RouteRule, resolve
 	if err := requireNetworkResourceWriter(); err != nil {
 		return nil, err
 	}
-	planned, err := targetGuardRulesFromSnapshot(snapshot, rules, resolved)
+	var fakeRanges []string
+	for _, root := range roots {
+		settings, loadErr := (AppSettingsStore{Root: root}).Load()
+		if loadErr == nil {
+			fakeRanges = append(fakeRanges, mergedRuntimeFakeIPRanges(root, settings.FakeIPRanges)...)
+		} else {
+			fakeRanges = append(fakeRanges, mergedRuntimeFakeIPRanges(root, nil)...)
+		}
+	}
+	planned, err := targetGuardRulesFromSnapshot(snapshot, rules, resolved, fakeRanges...)
 	if err != nil {
 		return nil, err
 	}
@@ -47,6 +57,48 @@ func ReconcileTargetGuards(snapshot network.Snapshot, rules []RouteRule, resolve
 		operator = managedDNSGuardOperator{base: operator, root: root, snapshot: snapshot}
 	}
 	return reconcileTargetGuards(planned, operator, snapshot)
+}
+
+// captureTargetGuardUndo snapshots the current WFP guard filters before a
+// transaction mutates them (whether enabling, updating, or disabling guards)
+// so a single rollback undo can restore the pre-apply filter set.
+func captureTargetGuardUndo(snapshot network.Snapshot, rules []RouteRule, resolved []ResolvedRouteRule, roots ...string) (func() error, error) {
+	if !snapshot.Elevated {
+		return nil, ErrElevationRequired
+	}
+	if err := requireNetworkResourceWriter(); err != nil {
+		return nil, err
+	}
+	var fakeRanges []string
+	for _, root := range roots {
+		settings, loadErr := (AppSettingsStore{Root: root}).Load()
+		if loadErr == nil {
+			fakeRanges = append(fakeRanges, mergedRuntimeFakeIPRanges(root, settings.FakeIPRanges)...)
+		} else {
+			fakeRanges = append(fakeRanges, mergedRuntimeFakeIPRanges(root, nil)...)
+		}
+	}
+	planned, err := targetGuardRulesFromSnapshot(snapshot, rules, resolved, fakeRanges...)
+	if err != nil {
+		return nil, err
+	}
+	var operator targetGuardOperator = windowsTargetGuardOperator{}
+	for _, root := range roots {
+		operator = managedDNSGuardOperator{base: operator, root: root, snapshot: snapshot}
+	}
+	previous, err := operator.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	rollback := filterTargetGuardRollback(previous, planned, snapshot)
+	return func() error {
+		unlock, lockErr := LockManagedDNSPublication(10 * time.Second)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer unlock()
+		return operator.Replace(rollback)
+	}, nil
 }
 
 // CleanupTargetGuards releases this application's filters/provider/sublayer only.
@@ -72,7 +124,8 @@ func CleanupTargetGuards(roots ...string) error {
 	return (windowsTargetGuardOperator{}).Replace(retained)
 }
 
-func targetGuardRulesFromSnapshot(snapshot network.Snapshot, rules []RouteRule, resolved []ResolvedRouteRule) ([]targetGuardRule, error) {
+func targetGuardRulesFromSnapshot(snapshot network.Snapshot, rules []RouteRule, resolved []ResolvedRouteRule, fakeIPRanges ...string) ([]targetGuardRule, error) {
+	ranges, _ := effectiveFakeIPRanges(fakeIPRanges)
 	adapter := func(id, name string) targetGuardAdapter {
 		if id == "" && name == "" {
 			return targetGuardAdapter{}
@@ -104,7 +157,6 @@ func targetGuardRulesFromSnapshot(snapshot network.Snapshot, rules []RouteRule, 
 		if rule.Enabled {
 			addresses := append([]string(nil), rule.LastAddress...)
 			if domainGenerationMatches(snapshot, rule) {
-				ranges, _ := effectiveFakeIPRanges(nil)
 				retained, _ := sanitizeCachedPrefixes(rule.RetainedAddresses, ranges)
 				addresses = uniqueSortedPrefixes(append(addresses, retained...))
 			}
@@ -333,6 +385,25 @@ type targetGuardOperator interface {
 	Replace([]targetGuardFilter) error
 }
 
+func filterTargetGuardRollback(previous []targetGuardFilter, rules []targetGuardRule, snapshot network.Snapshot) []targetGuardFilter {
+	luids := make(map[uint64]bool, len(snapshot.Adapters))
+	for _, a := range snapshot.Adapters {
+		luids[a.LUID] = true
+	}
+	missing := make(map[string]bool, len(rules))
+	for _, r := range rules {
+		missing[r.ID] = r.TargetMissing
+	}
+	rollback := make([]targetGuardFilter, 0, len(previous))
+	for _, f := range previous {
+		if missing[f.RuleID] || (f.AllowedLUID != 0 && !luids[f.AllowedLUID]) {
+			continue // Undo must not resurrect a deleted adapter's persistent block.
+		}
+		rollback = append(rollback, f)
+	}
+	return rollback
+}
+
 // reconcileTargetGuards installs the planner's current and one-cycle retained
 // addresses. Failed resolution supplies the rule's last-known addresses;
 // persisted filters alone cannot establish which target owned a cached address.
@@ -354,21 +425,7 @@ func reconcileTargetGuards(rules []targetGuardRule, op targetGuardOperator, snap
 	}
 	rollback := append([]targetGuardFilter(nil), previous...)
 	if len(snapshots) > 0 {
-		luids := make(map[uint64]bool)
-		for _, a := range snapshots[0].Adapters {
-			luids[a.LUID] = true
-		}
-		missing := make(map[string]bool)
-		for _, r := range rules {
-			missing[r.ID] = r.TargetMissing
-		}
-		rollback = rollback[:0]
-		for _, f := range previous {
-			if missing[f.RuleID] || (f.AllowedLUID != 0 && !luids[f.AllowedLUID]) {
-				continue // Undo must not resurrect a deleted adapter's persistent block.
-			}
-			rollback = append(rollback, f)
-		}
+		rollback = filterTargetGuardRollback(previous, rules, snapshots[0])
 	}
 	return func() error { return op.Replace(rollback) }, nil
 }
@@ -661,6 +718,9 @@ func (dllTargetGuardAPI) AddSublayer(h uintptr, name string) error {
 func (dllTargetGuardAPI) AddFilter(h uintptr, f targetGuardFilter) error { return tgAdd(h, f) }
 
 func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error) {
+	// 保护集已变化：无论替换成功与否都让托管 DNS 快速路径的缓存失效，
+	// 下一次查询重新枚举，避免继续按旧保护回答。
+	defer invalidateTargetGuardSnapshot()
 	// The production operator rewrites the shared provider/sublayer, which every
 	// data directory sees. Fakes used by tests bypass this check so they can
 	// exercise the replace flow without owning the real machine resources.
@@ -727,6 +787,9 @@ func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error
 			}
 		}
 	}
+	// Commit 开始前先失效一次：阻止并发快速路径在提交瞬间读到旧缓存；
+	// 顶部的 defer 在提交完成后再次失效，确保提交期间启动的枚举也不缓存旧态。
+	invalidateTargetGuardSnapshot()
 	if err = api.Commit(h); err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -209,5 +210,24 @@ func TestMixedProxiesAndProvidersKeepsBothServerSets(t *testing.T) {
 	servers := mergeServerLists(inline, providerServerCandidates(raw, t.TempDir(), ""))
 	if len(servers) != 2 || servers[0] != "192.0.2.1" || servers[1] != "203.0.113.30" {
 		t.Fatalf("merged servers = %v", servers)
+	}
+}
+
+func TestProxyServersFromDocumentSupportsBase64(t *testing.T) {
+	yamlDoc := "proxies:\n  - name: b64-node\n    type: vmess\n    server: 203.0.113.77\n"
+	encoded := base64.StdEncoding.EncodeToString([]byte(yamlDoc))
+	servers := proxyServersFromDocument([]byte(encoded))
+	if len(servers) != 1 || servers[0] != "203.0.113.77" {
+		t.Fatalf("base64 provider servers = %v", servers)
+	}
+}
+
+func TestFetchProviderURLRejectsRedirectDowngrade(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://example.invalid/provider.yaml", http.StatusFound)
+	}))
+	defer server.Close()
+	if _, err := fetchProviderURL(server.URL); err == nil {
+		t.Fatal("expected redirect to non-loopback HTTP to be rejected")
 	}
 }

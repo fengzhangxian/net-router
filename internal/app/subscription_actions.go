@@ -203,7 +203,7 @@ func (a *App) rollbackSubscription() {
 				return settingsErr
 			}
 			preferredMode := scheme.Mode
-			scheme.Mode, _ = resolveEffectiveMode(a.engine.Store.Root, scheme, snapshot, settings)
+			scheme.Mode, _ = a.resolveEffectiveMode(scheme, snapshot, settings)
 			result, syncErr := a.syncConfigurationLocked(scheme, snapshot, false, preferredMode, true)
 			if syncErr != nil {
 				return syncErr

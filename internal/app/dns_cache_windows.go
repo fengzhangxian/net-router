@@ -12,6 +12,9 @@ import (
 func flushWindowsDNSCache() error {
 	dnsapi := windows.NewLazySystemDLL("dnsapi.dll")
 	flush := dnsapi.NewProc("DnsFlushResolverCache")
+	if err := flush.Find(); err != nil {
+		return fmt.Errorf("刷新 Windows DNS 缓存失败：%w", err)
+	}
 	result, _, callErr := flush.Call()
 	if result == 0 {
 		if callErr != nil {

@@ -37,18 +37,27 @@ func (a *App) previewApplyPlan() {
 			mode := scheme.Mode
 			if settings, settingsErr := a.appSettingsStore.Load(); settingsErr == nil {
 				// 预览与真正应用使用同一套生效模式判断：有线不可用时会切到仅无线临时模式。
-				if resolved, _ := resolveEffectiveMode(a.engine.Store.Root, scheme, snapshot, settings); resolved != "" {
+				if resolved, _ := a.resolveEffectiveMode(scheme, snapshot, settings); resolved != "" {
 					mode = resolved
 				}
 			}
 			plan, err = BuildApplyPlan(a.engine.Store.Root, scheme, snapshot, mode)
+			if err == nil && mode == "wifi" {
+				_, plan.DesiredMetric, err = a.plannedWifiGatewayMetric(scheme, snapshot)
+				plan.MetricChanged = plan.DesiredMetric != 0
+			}
 		}
-		a.win.Update(func() {
+		finish := func() {
 			a.applyPreview = applyPreviewState{plan: plan, ready: true, dismissed: a.applyPreview.dismissed}
 			if err != nil {
 				a.applyPreview.err = err.Error()
 			}
-		})
+		}
+		if a.win != nil {
+			a.win.Update(finish)
+		} else {
+			finish()
+		}
 	}()
 }
 
@@ -102,7 +111,8 @@ func (a *App) renderApplyPlan(c *ui.Context) {
 		ui.Text(c, plan.Wired+" / "+plan.Wifi).FontSize(12).TextColor(muted).Tooltip("生成时间：" + plan.GeneratedAt)
 		if plan.EffectiveMode == "wifi" {
 			ui.Text(c, "仅无线 · 出口 "+fallbackText(plan.Wifi, "无线网卡")).FontSize(12).TextColor(blue).Tooltip("主有线不可用，直连与代理流量全部通过无线；应用会清除旧专用路由并继续保护 IPv6 出口。")
-		} else {
+		}
+		if plan.EffectiveMode != "wifi" || plan.MetricChanged {
 			metricStatus := "保持现状"
 			if plan.MetricChanged {
 				metricStatus = "将调整"

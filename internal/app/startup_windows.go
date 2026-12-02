@@ -88,8 +88,8 @@ func startupTaskStateXML(raw []byte, startup WindowsStartup) (bool, bool, error)
 }
 
 // decodeTaskXML turns schtasks output into UTF-8 text that encoding/xml can
-// read. Only XML structure and ASCII values are used, so invalid metadata bytes
-// are replaced instead of guessing a process-dependent code page.
+// read. Non-UTF-16 bytes are decoded through decodeWindowsConsoleText so local
+// code-page paths (for example Chinese usernames) survive without U+FFFD.
 func decodeTaskXML(raw []byte) ([]byte, error) {
 	if bytes.HasPrefix(raw, []byte{0xff, 0xfe}) || (len(raw) > 1 && raw[1] == 0) {
 		raw = bytes.TrimPrefix(raw, []byte{0xff, 0xfe})
@@ -101,8 +101,9 @@ func decodeTaskXML(raw []byte) ([]byte, error) {
 			units[i] = binary.LittleEndian.Uint16(raw[i*2:])
 		}
 		raw = []byte(string(utf16.Decode(units)))
+	} else {
+		raw = []byte(decodeWindowsConsoleText(raw))
 	}
-	raw = bytes.ToValidUTF8(raw, []byte{0xef, 0xbf, 0xbd})
 	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 	return bytes.ReplaceAll(raw, []byte("UTF-16"), []byte("UTF-8")), nil
 }

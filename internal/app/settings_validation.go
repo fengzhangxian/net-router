@@ -137,6 +137,39 @@ func normalizeDiagnosticsSettings(settings AppSettings) (AppSettings, error) {
 	return settings, nil
 }
 
+// normalizeLineProbeSettings validates optional IPv4 host:port endpoints used
+// to verify that a physical line can actually reach upstream beyond its gateway.
+func normalizeLineProbeSettings(settings AppSettings) (AppSettings, error) {
+	if len(settings.LineProbeTargets) == 0 {
+		settings.LineProbeTargets = nil
+		return settings, nil
+	}
+	out := make([]string, 0, len(settings.LineProbeTargets))
+	seen := make(map[string]bool, len(settings.LineProbeTargets))
+	for _, raw := range settings.LineProbeTargets {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		addrPort, err := netip.ParseAddrPort(entry)
+		if err != nil || !addrPort.Addr().Is4() || addrPort.Addr().IsLoopback() ||
+			addrPort.Addr().IsUnspecified() || addrPort.Addr().IsMulticast() || addrPort.Port() == 0 {
+			return AppSettings{}, fmt.Errorf("线路外网探测目标无效：%s（请填写 IPv4:端口）", entry)
+		}
+		canonical := addrPort.String()
+		if !seen[canonical] {
+			seen[canonical] = true
+			out = append(out, canonical)
+		}
+	}
+	if len(out) == 0 {
+		settings.LineProbeTargets = nil
+	} else {
+		settings.LineProbeTargets = out
+	}
+	return settings, nil
+}
+
 // settingsIssue is one inline validation problem on the settings page.
 type settingsIssue struct {
 	Key     string
@@ -219,8 +252,12 @@ func (a *App) settingsDraft() AppSettings {
 	draft.ProxyDataDirectory = strings.TrimSpace(a.proxyDataDirectory)
 	draft.DiagnosticsDNSHost = strings.TrimSpace(a.diagnosticsDNSHost)
 	draft.DiagnosticsDelayURL = strings.TrimSpace(a.diagnosticsDelayURL)
-	draft.DiagnosticsMTUHost = strings.TrimSpace(a.mtuHost)
-	draft.DiagnosticsSpeedURL = strings.TrimSpace(a.speedURL)
+	if _, err := normalizeDiagnosticsSettings(AppSettings{DiagnosticsMTUHost: a.mtuHost}); err == nil {
+		draft.DiagnosticsMTUHost = strings.TrimSpace(a.mtuHost)
+	}
+	if _, err := normalizeDiagnosticsSettings(AppSettings{DiagnosticsSpeedURL: a.speedURL}); err == nil {
+		draft.DiagnosticsSpeedURL = strings.TrimSpace(a.speedURL)
+	}
 	draft.TunMTU = 0
 	if raw := strings.TrimSpace(a.tunMTU); raw != "" {
 		if mtu, err := strconv.Atoi(raw); err == nil {
@@ -266,7 +303,7 @@ func (a *App) settingsValidation() []settingsIssue {
 	}); err != nil {
 		add("proxyDiscovery", "代理隧道与程序", err.Error())
 	} else if path := strings.TrimSpace(a.proxyExecutablePath); path != "" {
-		if info, statErr := os.Stat(path); statErr != nil || info.IsDir() {
+		if !proxyExecutableExists(path) {
 			add("proxyDiscovery", "代理隧道与程序", "指定的代理程序不存在："+filepath.Base(path))
 		}
 	}
@@ -296,12 +333,12 @@ func (a *App) settingsValidation() []settingsIssue {
 	}
 	if len(a.profileOverrides) > 1<<20 {
 		add("profileOverrides", "配置覆盖 YAML", "不能超过 1 MiB")
+	} else if err := validateProfileOverridesYAML(a.profileOverrides); err != nil {
+		add("profileOverrides", "配置覆盖 YAML", err.Error())
 	}
 	if _, err := normalizeDiagnosticsSettings(AppSettings{
 		DiagnosticsDNSHost:  a.diagnosticsDNSHost,
 		DiagnosticsDelayURL: a.diagnosticsDelayURL,
-		DiagnosticsMTUHost:  a.mtuHost,
-		DiagnosticsSpeedURL: a.speedURL,
 	}); err != nil {
 		add("diagnosticsTargets", "诊断目标", err.Error())
 	}
@@ -546,6 +583,33 @@ func probeManagedDNSPort(address string) bool {
 	}
 	udp.Close()
 	return false
+}
+
+const proxyExeStatTTL = 2 * time.Second
+
+var proxyExeStatCache = struct {
+	sync.Mutex
+	at     time.Time
+	path   string
+	exists bool
+}{}
+
+func proxyExecutableExists(path string) bool {
+	proxyExeStatCache.Lock()
+	if proxyExeStatCache.path == path && time.Since(proxyExeStatCache.at) < proxyExeStatTTL {
+		exists := proxyExeStatCache.exists
+		proxyExeStatCache.Unlock()
+		return exists
+	}
+	proxyExeStatCache.Unlock()
+	info, err := os.Stat(path)
+	exists := err == nil && !info.IsDir()
+	proxyExeStatCache.Lock()
+	proxyExeStatCache.at = time.Now()
+	proxyExeStatCache.path = path
+	proxyExeStatCache.exists = exists
+	proxyExeStatCache.Unlock()
+	return exists
 }
 
 func resetManagedDNSPortProbeCache() {

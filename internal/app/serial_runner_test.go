@@ -52,6 +52,30 @@ func TestSerialRunnerReportsFailure(t *testing.T) {
 	}
 }
 
+func TestSerialRunnerCloseStopsAndRejectsNewCommands(t *testing.T) {
+	runner := newSerialRunner()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	inFlightDone := make(chan error, 1)
+	go func() {
+		inFlightDone <- runner.Do("in-flight", func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	runner.Close()
+	runner.Close() // idempotent
+	close(release)
+	if err := <-inFlightDone; err != nil {
+		t.Fatalf("in-flight command failed: %v", err)
+	}
+	if err := runner.Do("after-close", func() error { return nil }); !errors.Is(err, errSerialRunnerClosed) {
+		t.Fatalf("Do after Close = %v; want %v", err, errSerialRunnerClosed)
+	}
+}
+
 func TestCircuitBreakerOpensAndRecovers(t *testing.T) {
 	breaker := newCircuitBreaker(2, 50*time.Millisecond)
 	if err := breaker.allow(); err != nil {

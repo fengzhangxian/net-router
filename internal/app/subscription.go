@@ -41,13 +41,41 @@ type SubscriptionResult struct {
 	UsedCache bool
 }
 
-func downloadSubscription(rawURL string) ([]byte, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Host == "" {
-		return nil, errors.New("订阅地址格式错误")
+func validateSecureRemoteURL(parsed *url.URL, subject string) error {
+	if parsed == nil || parsed.Host == "" {
+		return fmt.Errorf("%s格式错误", subject)
 	}
 	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname())) {
-		return nil, errors.New("订阅地址必须使用 HTTPS（本机调试地址除外）")
+		return fmt.Errorf("%s必须使用 HTTPS（本机调试地址除外）", subject)
+	}
+	return nil
+}
+
+func secureHTTPClient(timeout time.Duration, subject string) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("重定向次数过多")
+			}
+			if err := validateSecureRemoteURL(req.URL, subject); err != nil {
+				return err
+			}
+			if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("%s重定向不允许从 HTTPS 降级为 %s", subject, strings.ToUpper(req.URL.Scheme))
+			}
+			return nil
+		},
+	}
+}
+
+func downloadSubscription(rawURL string) ([]byte, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("订阅地址格式错误")
+	}
+	if err := validateSecureRemoteURL(parsed, "订阅地址"); err != nil {
+		return nil, err
 	}
 	request, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -55,7 +83,7 @@ func downloadSubscription(rawURL string) ([]byte, error) {
 	}
 	request.Header.Set("Accept", "application/yaml,text/yaml,text/plain,*/*")
 	request.Header.Set("User-Agent", "clash.meta/NetRouter")
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := secureHTTPClient(15*time.Second, "订阅地址")
 	var response *http.Response
 	policy := retryPolicy{Attempts: 3, Base: 500 * time.Millisecond, Max: 4 * time.Second}
 	err = policy.do(context.Background(), func() error {
@@ -71,6 +99,7 @@ func downloadSubscription(rawURL string) ([]byte, error) {
 			return requestErr
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4*1024))
 			resp.Body.Close()
 			return retryableError{fmt.Errorf("订阅服务器返回 HTTP %d", resp.StatusCode)}
 		}

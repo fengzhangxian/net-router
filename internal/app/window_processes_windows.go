@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"unsafe"
 
@@ -19,46 +18,11 @@ type WindowProgram struct {
 
 var (
 	user32DLL               = windows.NewLazySystemDLL("user32.dll")
-	procEnumWindows         = user32DLL.NewProc("EnumWindows")
 	procGetForegroundWindow = user32DLL.NewProc("GetForegroundWindow")
 	procGetWindowTextLength = user32DLL.NewProc("GetWindowTextLengthW")
 	procGetWindowText       = user32DLL.NewProc("GetWindowTextW")
 	procGetWindowThreadPID  = user32DLL.NewProc("GetWindowThreadProcessId")
-	procIsWindowVisible     = user32DLL.NewProc("IsWindowVisible")
 )
-
-func listWindowPrograms() ([]WindowProgram, error) {
-	programs := []WindowProgram{}
-	callback := windows.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		visible, _, _ := procIsWindowVisible.Call(hwnd)
-		if visible == 0 {
-			return 1
-		}
-		title := windowText(hwnd)
-		if title == "" {
-			return 1
-		}
-		var pid uint32
-		procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		process, err := processName(pid)
-		if err != nil || process == "" || strings.EqualFold(process, "Net Router.exe") {
-			return 1
-		}
-		programs = append(programs, WindowProgram{Title: title, Process: process})
-		return 1
-	})
-	result, _, callErr := procEnumWindows.Call(callback, 0)
-	if result == 0 && callErr != nil && callErr != windows.ERROR_SUCCESS {
-		return nil, callErr
-	}
-	sort.SliceStable(programs, func(i, j int) bool {
-		if strings.EqualFold(programs[i].Process, programs[j].Process) {
-			return programs[i].Title < programs[j].Title
-		}
-		return strings.ToLower(programs[i].Process) < strings.ToLower(programs[j].Process)
-	})
-	return programs, nil
-}
 
 func foregroundWindowProgram() (WindowProgram, error) {
 	hwnd, _, _ := procGetForegroundWindow.Call()

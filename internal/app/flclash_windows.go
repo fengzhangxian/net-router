@@ -147,26 +147,8 @@ func generateFlClashProfile(dataRoot, source string, options ProfileOptions) (Pr
 	if err != nil {
 		return built.Summary, built.Endpoints, err
 	}
-	if err = os.MkdirAll(dataRoot, 0700); err != nil {
-		return built.Summary, built.Endpoints, err
-	}
 	runtimeProfile := filepath.Join(dataRoot, built.RuntimeName)
-	f, err := os.CreateTemp(dataRoot, ".flclash-profile-*")
-	if err != nil {
-		return built.Summary, built.Endpoints, err
-	}
-	temp := f.Name()
-	defer os.Remove(temp)
-	if _, err = f.Write(built.Data); err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return built.Summary, built.Endpoints, err
-	}
-	if err = storage.ReplaceFile(temp, runtimeProfile); err != nil {
+	if err = storage.WritePrivateFileAtomic(runtimeProfile, built.Data); err != nil {
 		return built.Summary, built.Endpoints, err
 	}
 	return built.Summary, built.Endpoints, nil

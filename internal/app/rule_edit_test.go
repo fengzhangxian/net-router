@@ -702,3 +702,86 @@ func TestBatchOperationsRejectInvalidIDsAndModes(t *testing.T) {
 		t.Fatalf("missing adapter should fail, got %v", err)
 	}
 }
+
+func TestBatchSetAccessTargetRejectsSameFallbackAdapter(t *testing.T) {
+	a := newRuleEditTestApp(t)
+	a.snapshot = testNetworkSnapshot()
+	root := a.ruleEditRoot()
+	routes := []RouteRule{
+		{
+			ID: "r-backup", Match: "10.8.0.0/24", Kind: "ip",
+			TargetID: "nic-1", TargetName: "Ethernet", Enabled: true,
+			OfflinePolicy: OfflineBackup, FallbackID: "nic-2", FallbackName: "Wi-Fi",
+		},
+	}
+	seedRuleEditConfig(t, root, routes, NetworkPolicy{}, nil)
+	if err := a.LoadRuleDraft(); err != nil {
+		t.Fatalf("load draft: %v", err)
+	}
+	if _, err := a.BatchSetAccessTarget([]string{"r-backup"}, "Wi-Fi"); err == nil || !strings.Contains(err.Error(), "备用网卡") {
+		t.Fatalf("BatchSetAccessTarget should reject target == fallback, got %v", err)
+	}
+	if a.RuleEditorSnapshot().Draft.RouteRules[0].TargetID != "nic-1" {
+		t.Fatalf("rejected batch target mutated rule: %+v", a.RuleEditorSnapshot().Draft.RouteRules[0])
+	}
+
+	conflictSession := ruleEditSession{
+		Base: RuleEditSnapshot{},
+		Working: RuleEditSnapshot{
+			RouteRules: []RouteRule{{
+				ID: "r-same", Match: "10.9.0.0/24", Kind: "ip",
+				TargetID: "nic-1", TargetName: "Ethernet", Enabled: true,
+				OfflinePolicy: OfflineBackup, FallbackID: "nic-1", FallbackName: "Ethernet",
+			}},
+		},
+	}
+	preview := buildRuleEditPreview(conflictSession, testNetworkSnapshot())
+	if preview.CanApply {
+		t.Fatal("target == fallback conflict must block apply")
+	}
+	found := false
+	for _, c := range preview.Conflicts {
+		if c.Severity == "error" && strings.Contains(c.Detail, "备用网卡") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected error conflict for target == fallback, got %+v", preview.Conflicts)
+	}
+}
+
+func TestUndoAndDiscardRollbackOnPersistenceError(t *testing.T) {
+	a := newRuleEditTestApp(t)
+	root := a.ruleEditRoot()
+	if err := a.LoadRuleDraft(); err != nil {
+		t.Fatalf("load draft: %v", err)
+	}
+	if _, err := a.AddDomainRuleDraft(DomainRule{Target: "rollback.example.com", Mode: "direct", Enabled: true}); err != nil {
+		t.Fatalf("add draft: %v", err)
+	}
+	// Replace the draft file with a non-empty directory so both Save and Delete fail.
+	draftPath := (RuleDraftStore{Root: root}).Path()
+	if err := os.Remove(draftPath); err != nil {
+		t.Fatalf("remove draft file: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(draftPath, "blocker"), 0o700); err != nil {
+		t.Fatalf("create blocking directory: %v", err)
+	}
+
+	if err := a.UndoRuleEdit(); err == nil {
+		t.Fatal("UndoRuleEdit should fail when draft save fails")
+	}
+	view := a.RuleEditorSnapshot()
+	if !view.UndoAvailable || view.Draft.PendingCount != 1 || len(view.Draft.DomainRules) != 1 {
+		t.Fatalf("UndoRuleEdit did not roll back in-memory state: %+v", view)
+	}
+
+	if err := a.DiscardRuleDraft(); err == nil {
+		t.Fatal("DiscardRuleDraft should fail when draft delete fails")
+	}
+	view = a.RuleEditorSnapshot()
+	if !view.UndoAvailable || view.Draft.PendingCount != 1 || len(view.Draft.DomainRules) != 1 {
+		t.Fatalf("DiscardRuleDraft did not roll back in-memory state: %+v", view)
+	}
+}

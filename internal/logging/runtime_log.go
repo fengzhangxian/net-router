@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+var runtimeLogMu sync.Mutex
 
 func AppendRuntimeLog(dataRoot, message string) {
 	appendRuntimeLog(dataRoot, message, true)
@@ -34,6 +37,8 @@ func appendRuntimeLog(dataRoot, message string, singleLine bool) {
 	}
 	line := time.Now().Format(time.RFC3339) + " " + message + "\n"
 	path := filepath.Join(dataRoot, "net-router.log")
+	runtimeLogMu.Lock()
+	defer runtimeLogMu.Unlock()
 	file, err := openRuntimeLog(path)
 	if err != nil {
 		return

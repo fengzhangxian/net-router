@@ -303,8 +303,20 @@ func applyTransactionFiles() []string {
 	)
 }
 
+// mergedRuntimeFakeIPRanges merges extra fake-IP ranges with the active FlClash
+// runtime's fake-ip-range when a persisted runtime exists in dataRoot.
+func mergedRuntimeFakeIPRanges(dataRoot string, extra []string) []string {
+	if dataRoot == "" {
+		return append([]string(nil), extra...)
+	}
+	return flClashRuntimeFakeIPRangeValues(dataRoot, persistedFlClashRuntimeName(dataRoot), extra)
+}
+
 func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, forceSubscription bool, persistedMode string, forceFlClashReload bool) (ConfigurationSyncResult, error) {
 	result := ConfigurationSyncResult{EffectiveMode: scheme.Mode, CompletedAt: time.Now().Format(time.RFC3339)}
+	if err := requireNetworkResourceWriter(); err != nil {
+		return result, err
+	}
 	if result.EffectiveMode == "" {
 		result.EffectiveMode = "split"
 	}
@@ -357,11 +369,29 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			}
 		}
 	}()
-	unlockPublication, publicationErr := LockManagedDNSPublication(20 * time.Second)
-	if publicationErr != nil {
-		return result, fmt.Errorf("%w，请稍后重试应用", publicationErr)
+	var pubUnlock func()
+	lockPublication := func() error {
+		if pubUnlock != nil {
+			return nil
+		}
+		u, lErr := LockManagedDNSPublication(20 * time.Second)
+		if lErr != nil {
+			return fmt.Errorf("%w，请稍后重试应用", lErr)
+		}
+		pubUnlock = u
+		return nil
+	}
+	unlockPublication := func() {
+		if pubUnlock != nil {
+			u := pubUnlock
+			pubUnlock = nil
+			u()
+		}
 	}
 	defer unlockPublication()
+	if err = lockPublication(); err != nil {
+		return result, err
+	}
 	if ctx.Settings.ManagedDNS.Enabled {
 		// Preflight installed resources, so the old input snapshot is stale.
 		fresh, snapshotErr := (network.WindowsNetwork{}).Snapshot()
@@ -369,7 +399,8 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			return result, snapshotErr
 		}
 		snapshot = fresh
-		ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, ctx.Rules, managedDNSCachedLookup(ctx.Rules), RouteResolutionOptions{FakeIPRanges: ctx.Settings.FakeIPRanges})
+		mergedFakeRanges := flClashRuntimeFakeIPRangeValues(dataRoot, flClashRuntimeName(result.EffectiveMode), ctx.Settings.FakeIPRanges)
+		ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, ctx.Rules, managedDNSCachedLookup(ctx.Rules), RouteResolutionOptions{FakeIPRanges: mergedFakeRanges})
 		ctx.Options.RulePrefixes = nil
 		for _, resolved := range ctx.Resolved {
 			ctx.Options.RulePrefixes = append(ctx.Options.RulePrefixes, resolved.Prefixes...)
@@ -392,24 +423,64 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		return result, fmt.Errorf("创建应用事务失败：%w", err)
 	}
 	fail := func(cause error) (ConfigurationSyncResult, error) {
+		unlockPublication()
 		result.FlClashApplied = false
 		return result, tx.Rollback(cause)
 	}
+	var initialGuardUndo func() error
+	if snapshot.Elevated {
+		if capturedUndo, captureErr := captureTargetGuardUndo(snapshot, ctx.Rules, ctx.Resolved, dataRoot); captureErr == nil {
+			initialGuardUndo = capturedUndo
+		}
+	}
+	guardUndoRegistered := false
+	registerGuardUndoOnce := func(undo func() error) {
+		if guardUndoRegistered {
+			return
+		}
+		if initialGuardUndo != nil {
+			tx.OnRestored(initialGuardUndo)
+			guardUndoRegistered = true
+			return
+		}
+		if undo != nil {
+			tx.OnRestored(func() error {
+				unlock, lockErr := LockManagedDNSPublication(10 * time.Second)
+				if lockErr != nil {
+					return lockErr
+				}
+				defer unlock()
+				return undo()
+			})
+			guardUndoRegistered = true
+		}
+	}
 	err = applyConfigurationWithTargetGuard(tx, settings.TargetGuardEnabled, targetGuardActions{
 		Reconcile: func() (func() error, error) {
-			return ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved, dataRoot)
+			undo, guardErr := ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved, dataRoot)
+			if guardErr != nil {
+				return nil, guardErr
+			}
+			registerGuardUndoOnce(undo)
+			return nil, nil
 		},
-		Cleanup: func() error { return CleanupTargetGuards(dataRoot) },
+		Cleanup: func() error {
+			if cleanupErr := CleanupTargetGuards(dataRoot); cleanupErr != nil {
+				return cleanupErr
+			}
+			registerGuardUndoOnce(nil)
+			return nil
+		},
 	}, func() error {
 		tx.OnRollback(func() error { rollbackContext.captureAppliedState(); return nil })
 		tx.OnRestore(func() error { return rollbackContext.restore() })
-		if err = tx.Step("有线出口保护", func() error {
+		if err = tx.Step("出口保护", func() error {
 			guardSettings, skip := forwardingGuardSettings(settings, scheme, snapshot, result.EffectiveMode)
 			if skip {
-				result.Warnings = append(result.Warnings, "有线网卡不可用，暂时保留原出口保护状态")
+				result.Warnings = append(result.Warnings, "当前模式所需物理网卡不可用，暂时保留原出口保护状态")
 				return nil
 			}
-			return protectConfiguredEgress(dataRoot, guardSettings, scheme, snapshot)
+			return protectConfiguredEgressForMode(dataRoot, guardSettings, scheme, snapshot, result.EffectiveMode)
 		}); err != nil {
 			return err
 		}
@@ -418,6 +489,10 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		}); err != nil {
 			return err
 		}
+		// Release the publication gate before subscription fetch, profile
+		// generation, FlClash reload, and live DNS verification so managed DNS
+		// queries issued during reload/verification never self-deadlock.
+		unlockPublication()
 		options := ctx.Options
 		subscription := SubscriptionResult{}
 		if profileConfigured(scheme) {
@@ -568,24 +643,34 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 				if guardErr != nil {
 					return guardErr
 				}
-				// Guards must exist before Windows may hand out the new answers:
-				// the undo therefore runs after routes are restored, never before.
-				tx.OnRestored(undo)
+				// The pre-apply guard snapshot was already registered once via
+				// registerGuardUndoOnce; only register here if none was captured.
+				registerGuardUndoOnce(undo)
 				return nil
 			}
 		}
+		if err = lockPublication(); err != nil {
+			return err
+		}
+		if pruneErr := pruneManagedDNSPublications(dataRoot, ctx.Rules); pruneErr != nil {
+			result.Warnings = append(result.Warnings, "清理过期受管 DNS 记录失败："+pruneErr.Error())
+		}
+		if err = publishConfigurationState(tx, publication); err != nil {
+			unlockPublication()
+			return err
+		}
+		unlockPublication()
 		if result.FlClashApplied {
-			publication.VerifySystemDNS = func() error {
+			if err = tx.Step("核验系统 DNS 路径", func() error {
 				warnings, verifyErr := completeDeferredFlClashDNS(dataRoot, flClashRuntimeName(result.EffectiveMode), ctx.Rules, settings.FakeIPRanges)
 				result.Warnings = uniqueStrings(append(result.Warnings, warnings...))
 				if verifyErr != nil {
 					result.FlClashApplied = false
 				}
 				return verifyErr
+			}); err != nil {
+				return err
 			}
-		}
-		if err = publishConfigurationState(tx, publication); err != nil {
-			return err
 		}
 		if err = tx.Step("保存目标解析地址", func() error {
 			commitDomainRouteGenerations(snapshot, ctx.Rules)
@@ -706,13 +791,24 @@ func verifySystemRuleDomains(rules []RouteRule, fakeRanges []string) ([]string, 
 					return
 				}
 			}
-			for _, address := range addresses {
-				address = address.Unmap()
-				if !address.Is4() || address.IsUnspecified() || address.IsLoopback() {
-					continue
+			if fakeAddr, isFake := firstFakeIPv4(addresses, ranges); isFake {
+				// A transient fake-IP answer right after reload can come from a
+				// stale OS resolver cache entry; flush and retry once before failing.
+				_ = flushWindowsDNSCache()
+				time.Sleep(flClashDNSRetryDelay)
+				addresses, err = lookupSystemDomain(domain)
+				if err != nil || len(addresses) == 0 {
+					results[index].warning = fmt.Sprintf("%s 暂时无法解析，保留上次已知地址", domain)
+					return
 				}
-				if isFakeIPAddress(address, ranges) {
-					results[index].err = fmt.Errorf("系统 DNS 仍返回 fake-IP：%s → %s", domain, address)
+				if invalid := invalidOnlyAddresses(addresses); len(invalid) > 0 {
+					detail := formatAddresses(invalid)
+					results[index].warning = fmt.Sprintf("域名 %s 暂时无法解析：系统 DNS 仅返回无效地址 %s", domain, detail)
+					results[index].err = fmt.Errorf("系统 DNS 返回无效地址：%s → %s", domain, detail)
+					return
+				}
+				if fakeAddr, isFake = firstFakeIPv4(addresses, ranges); isFake {
+					results[index].err = fmt.Errorf("系统 DNS 仍返回 fake-IP：%s → %s", domain, fakeAddr)
 					return
 				}
 			}
@@ -729,6 +825,19 @@ func verifySystemRuleDomains(rules []RouteRule, fakeRanges []string) ([]string, 
 		}
 	}
 	return warnings, firstErr
+}
+
+func firstFakeIPv4(addresses []netip.Addr, ranges []netip.Prefix) (netip.Addr, bool) {
+	for _, address := range addresses {
+		address = address.Unmap()
+		if !address.Is4() || address.IsUnspecified() || address.IsLoopback() {
+			continue
+		}
+		if isFakeIPAddress(address, ranges) {
+			return address, true
+		}
+	}
+	return netip.Addr{}, false
 }
 
 // completeDeferredFlClashDNS closes the transaction-only DNS gate after guards

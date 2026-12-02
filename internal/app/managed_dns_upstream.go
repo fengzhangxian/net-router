@@ -155,17 +155,35 @@ func exchangeManagedDNSConn(ctx context.Context, wire []byte, address, network s
 	return response[:n], err
 }
 
+var managedDoHTransport = &http.Transport{
+	Proxy:                 nil,
+	DialContext:           managedDoHDialContext,
+	MaxIdleConns:          16,
+	MaxIdleConnsPerHost:   4,
+	IdleConnTimeout:       60 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}
+
+var managedDoHClient = &http.Client{
+	Transport: managedDoHTransport,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("DNS-over-HTTPS redirects are not allowed")
+	},
+}
+
+// resetManagedDoHConnections evicts idle TCP/TLS sockets so a line switch or
+// outage recovery does not keep reusing dead connections bound to the old NIC.
+func resetManagedDoHConnections() {
+	managedDoHTransport.CloseIdleConnections()
+}
+
 func exchangeManagedDNSHTTPS(ctx context.Context, wire []byte, server string) ([]byte, error) {
 	endpoint, err := url.Parse(server)
 	if err != nil || endpoint.Scheme != "https" || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Fragment != "" {
 		return nil, errors.New("invalid DNS-over-HTTPS URL")
 	}
-	transport := &http.Transport{Proxy: nil, DialContext: managedDoHDialContext}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return errors.New("DNS-over-HTTPS redirects are not allowed")
-	}}
-	return exchangeManagedDNSHTTPClient(ctx, wire, server, client)
+	return exchangeManagedDNSHTTPClient(ctx, wire, server, managedDoHClient)
 }
 
 // managedDNSFakeIPRanges holds the ranges a DNS answer must never be dialed
@@ -175,13 +193,18 @@ func exchangeManagedDNSHTTPS(ctx context.Context, wire []byte, server string) ([
 var managedDNSFakeIPRanges atomic.Pointer[[]netip.Prefix]
 
 // setManagedDNSFakeIPRanges records the fake-IP ranges of the active settings.
-// Invalid entries are skipped: the built-in 198.18.0.0/15 stays in force
-// regardless, so a bad setting cannot make the guard permissive.
+// Invalid entries (including /0) are skipped: the built-in 198.18.0.0/15 stays
+// in force regardless, so a bad setting cannot make the guard permissive.
 func setManagedDNSFakeIPRanges(ranges []string) {
-	prefixes := []netip.Prefix{netip.MustParsePrefix("198.18.0.0/15")}
+	prefixes := append([]netip.Prefix(nil), builtinFakeIPRanges...)
+	seen := make(map[netip.Prefix]bool, len(prefixes))
+	for _, p := range prefixes {
+		seen[p] = true
+	}
 	for _, raw := range ranges {
-		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Is4() {
-			prefixes = append(prefixes, p.Masked())
+		if p, ok, err := parseFakeIPRange(raw); err == nil && ok && !seen[p] {
+			seen[p] = true
+			prefixes = append(prefixes, p)
 		}
 	}
 	sort.Slice(prefixes, func(i, j int) bool { return prefixes[i].String() < prefixes[j].String() })

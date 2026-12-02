@@ -204,3 +204,18 @@ func TestNetworkRecoveryFailureRetriesWithoutFalseCompletion(t *testing.T) {
 		t.Fatal("failure reported completion")
 	}
 }
+
+func TestNetworkRecoveryReadyForUnblocksWhenFingerprintChanges(t *testing.T) {
+	var state networkRecoveryState
+	now := time.Unix(1000, 0)
+	state.failFor(now, "fp-outage", "恢复失败")
+	if state.readyFor(now.Add(5*time.Second), "fp-outage") {
+		t.Fatal("same fingerprint bypassed backoff window")
+	}
+	if !state.readyFor(now.Add(5*time.Second), "fp-recovered") {
+		t.Fatal("changed network fingerprint did not unblock immediate self-healing retry")
+	}
+	if !state.readyFor(now.Add(30*time.Second), "fp-outage") {
+		t.Fatal("retry window did not expire")
+	}
+}

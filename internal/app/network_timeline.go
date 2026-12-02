@@ -33,18 +33,19 @@ type NetworkTimelineEvent struct {
 }
 
 type networkRecoveryState struct {
-	mu              sync.Mutex
-	phase           string
-	lastReason      string
-	fingerprint     string
-	heartbeatAt     time.Time
-	retryAt         time.Time
-	paused          bool
-	pauseReason     string
-	forceApply      bool
-	proxyObservedAt time.Time
-	proxySelections map[string]string
-	events          []NetworkTimelineEvent
+	mu                    sync.Mutex
+	phase                 string
+	lastReason            string
+	fingerprint           string
+	lastFailedFingerprint string
+	heartbeatAt           time.Time
+	retryAt               time.Time
+	paused                bool
+	pauseReason           string
+	forceApply            bool
+	proxyObservedAt       time.Time
+	proxySelections       map[string]string
+	events                []NetworkTimelineEvent
 }
 
 // heartbeat detects a suspended process. An inspection interval far beyond
@@ -93,6 +94,7 @@ func (s *networkRecoveryState) complete(now time.Time, fingerprint, reason strin
 	s.phase = networkPhaseDone
 	s.lastReason = reason
 	s.fingerprint = fingerprint
+	s.lastFailedFingerprint = ""
 	s.retryAt = time.Time{}
 	s.forceApply = false
 	if changed {
@@ -101,11 +103,16 @@ func (s *networkRecoveryState) complete(now time.Time, fingerprint, reason strin
 }
 
 func (s *networkRecoveryState) fail(now time.Time, reason string) {
+	s.failFor(now, "", reason)
+}
+
+func (s *networkRecoveryState) failFor(now time.Time, fingerprint, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.phase = networkPhaseWaiting
 	s.lastReason = reason
 	s.fingerprint = ""
+	s.lastFailedFingerprint = fingerprint
 	s.retryAt = now.Add(networkRetryDelay)
 	s.appendLocked(now, networkPhaseWaiting, reason)
 }
@@ -212,6 +219,18 @@ func (s *networkRecoveryState) ready(now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.retryAt.IsZero() || !now.Before(s.retryAt)
+}
+
+// readyFor allows an immediate retry when the live network fingerprint has
+// changed since the failed attempt (for example, a dead gateway or adapter
+// just recovered), while still backing off when nothing has changed.
+func (s *networkRecoveryState) readyFor(now time.Time, fingerprint string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.retryAt.IsZero() || !now.Before(s.retryAt) {
+		return true
+	}
+	return fingerprint != "" && s.lastFailedFingerprint != "" && fingerprint != s.lastFailedFingerprint
 }
 
 func (s *networkRecoveryState) snapshot() []NetworkTimelineEvent {

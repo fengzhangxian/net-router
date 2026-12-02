@@ -91,12 +91,13 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	checkIPv6(&report, dataRoot, snapshot, scheme, settings)
 	checkDNS(&report, snapshot, scheme, settings)
 	checkManagedRoutes(&report, dataRoot, snapshot)
-	if err := checkFlClashController(dataRoot); err != nil {
-		add("FlClash 控制器", "warn", err.Error())
+	_, config, controllerErr := controllerConfig(dataRoot)
+	if controllerErr != nil {
+		add("FlClash 控制器", "warn", controllerErr.Error())
 	} else {
 		add("FlClash 控制器", "ok", "控制器可访问")
 	}
-	checkFakeIP(&report, dataRoot)
+	checkFakeIPFromConfig(&report, config, controllerErr)
 	if scheme != nil {
 		for _, conflict := range DetectNetworkConflictsWithSettings(dataRoot, snapshot, *scheme, settings) {
 			add("VPN / TUN 冲突", conflict.Severity, conflict.Adapter+"："+conflict.Detail)
@@ -347,11 +348,15 @@ func runMTUPing(ctx context.Context, host string, mtu int) (mtuProbeOutcome, err
 	if mtu <= 28 {
 		mtu = 29
 	}
+	ip4 := addresses[0].To4()
+	if ip4 == nil {
+		return mtuProbeUnreachable, errors.New("no IPv4 address")
+	}
 	payload := make([]byte, mtu-28)
 	reply := make([]byte, int(unsafe.Sizeof(icmpEchoReply{}))+len(payload)+8)
 	options := icmpIPOptions{TTL: 128, Flags: 2} // IP_FLAG_DF
 	count, _, callErr := send.Call(handle, 0, 0, 0,
-		uintptr(binary.LittleEndian.Uint32(addresses[0].To4())),
+		uintptr(binary.LittleEndian.Uint32(ip4)),
 		uintptr(unsafe.Pointer(&payload[0])), uintptr(len(payload)),
 		uintptr(unsafe.Pointer(&options)), uintptr(unsafe.Pointer(&reply[0])),
 		uintptr(len(reply)), uintptr(max(1, int(timeout/time.Millisecond))))
@@ -442,6 +447,10 @@ func controllerConfig(dataRoot string) (flClashController, map[string]json.RawMe
 
 func checkFakeIP(report *DiagnosticReport, dataRoot string) {
 	_, config, err := controllerConfig(dataRoot)
+	checkFakeIPFromConfig(report, config, err)
+}
+
+func checkFakeIPFromConfig(report *DiagnosticReport, config map[string]json.RawMessage, err error) {
 	item := DiagnosticItem{Name: "fake-ip", Status: "info", Detail: "控制器未提供可确认的运行时 DNS 模式；无法判断 fake-ip 状态"}
 	if err != nil {
 		item.Detail = "控制器不可访问，无法验证 fake-ip：" + err.Error()
@@ -526,6 +535,15 @@ func tunStackText(settings AppSettings) string {
 	return "沿用源配置"
 }
 
+func controllerReachableInReport(report DiagnosticReport) bool {
+	for _, item := range report.Items {
+		if item.Name == "FlClash 控制器" {
+			return item.Status == "ok"
+		}
+	}
+	return false
+}
+
 func (a *App) runNetworkDiagnostics() {
 	if a.diagnosticRunning {
 		return
@@ -540,13 +558,22 @@ func (a *App) runNetworkDiagnostics() {
 			report.Items = append(report.Items, DiagnosticItem{Name: "网络快照", Status: "error", Detail: snapshotErr.Error()})
 		} else {
 			report = RunNetworkDiagnostics(a.engine.Store.Root, scheme, settings, snapshot)
-			report.Items = append(report.Items, probeProxyDelay(a.engine.Store.Root))
+			if controllerReachableInReport(report) {
+				report.Items = append(report.Items, probeProxyDelay(a.engine.Store.Root))
+			} else {
+				report.Items = append(report.Items, DiagnosticItem{Name: "代理延迟", Status: "info", Detail: "控制器不可访问，已跳过代理延迟测试"})
+			}
 		}
-		a.win.Update(func() {
+		finish := func() {
 			a.diagnosticReport = report
 			a.diagnosticRunning = false
 			a.status = "网络诊断完成"
-		})
+		}
+		if a.win != nil {
+			a.win.Update(finish)
+		} else {
+			finish()
+		}
 	}()
 }
 
@@ -554,23 +581,28 @@ func (a *App) runSpeedProbe() {
 	if a.diagnosticRunning {
 		return
 	}
-	a.diagnosticRunning = true
-	url := strings.TrimSpace(a.speedURL)
-	if url == "" {
-		url = diagnosticsSpeedURL(a.appSettings)
+	target := strings.TrimSpace(a.speedURL)
+	if target == "" {
+		target = diagnosticsSpeedURL(a.appSettings)
 	}
+	if _, err := normalizeDiagnosticsSettings(AppSettings{DiagnosticsSpeedURL: target}); err != nil {
+		a.speedProbe = SpeedProbe{URL: target, Error: err.Error()}
+		a.status = err.Error()
+		return
+	}
+	a.diagnosticRunning = true
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
-		direct := ProbeDownload(ctx, url, 5*1024*1024)
+		direct := ProbeDownload(ctx, target, 5*1024*1024)
 		proxyURL, proxyErr := proxyProbeConfig(a.engine.Store.Root)
-		proxy := SpeedProbe{URL: url}
+		proxy := SpeedProbe{URL: target}
 		if proxyErr != nil {
 			proxy.Error = proxyErr.Error()
 		} else {
-			proxy = probeDownloadWithProxy(ctx, url, 5*1024*1024, proxyURL)
+			proxy = probeDownloadWithProxy(ctx, target, 5*1024*1024, proxyURL)
 		}
-		a.win.Update(func() {
+		finish := func() {
 			a.speedProbe = direct
 			a.diagnosticRunning = false
 			items := make([]DiagnosticItem, 0, len(a.diagnosticReport.Items)+2)
@@ -582,7 +614,12 @@ func (a *App) runSpeedProbe() {
 			a.diagnosticReport.Items = append(items,
 				speedProbeItem("系统路由测速", direct), speedProbeItem("显式代理测速", proxy))
 			a.status = "两条路径测速完成（结果见网络诊断）"
-		})
+		}
+		if a.win != nil {
+			a.win.Update(finish)
+		} else {
+			finish()
+		}
 	}()
 }
 
@@ -606,16 +643,21 @@ func (a *App) runPathMTU() {
 	if a.diagnosticRunning {
 		return
 	}
-	a.diagnosticRunning = true
 	host := strings.TrimSpace(a.mtuHost)
 	if host == "" {
 		host = diagnosticsMTUHost(a.appSettings)
 	}
+	if _, err := normalizeDiagnosticsSettings(AppSettings{DiagnosticsMTUHost: host}); err != nil {
+		a.mtuResult = err.Error()
+		a.status = err.Error()
+		return
+	}
+	a.diagnosticRunning = true
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		mtu, err := ProbePathMTU(ctx, host, 576, 1500)
-		a.win.Update(func() {
+		finish := func() {
 			a.diagnosticRunning = false
 			if err != nil {
 				a.mtuResult = err.Error()
@@ -624,6 +666,11 @@ func (a *App) runPathMTU() {
 				a.mtuResult = fmt.Sprintf("%s 的 IPv4 路径 MTU 约 %d 字节（已计入 28 字节 IP/ICMP 头；仅代表本次 ICMP 路径）", host, mtu)
 				a.status = "路径 MTU 探测完成"
 			}
-		})
+		}
+		if a.win != nil {
+			a.win.Update(finish)
+		} else {
+			finish()
+		}
 	}()
 }

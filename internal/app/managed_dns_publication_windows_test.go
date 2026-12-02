@@ -323,13 +323,21 @@ func TestManagedDNSPublicationLongestSuffixAndConflict(t *testing.T) {
 	if err = publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err != nil {
 		t.Fatal(err)
 	}
-	s.Adapters[0].LUID = 12
-	if err = publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses("203.0.113.8"), settings, routes, guards); err == nil {
-		t.Fatal("published identity reassigned")
-	}
-	retained, err := mergeManagedDNSGuards(root, s, nil)
+	// When the target adapter goes offline, mergeManagedDNSGuards must emit a block-all (LUID 0) filter.
+	offlineSnap := s
+	offlineSnap.Adapters = append([]network.Adapter(nil), s.Adapters...)
+	offlineSnap.Adapters[0].Up = false
+	retained, err := mergeManagedDNSGuards(root, offlineSnap, nil)
 	if err != nil || len(retained) != 1 || retained[0].AllowedLUID != 0 {
-		t.Fatalf("missing identity must block: %+v %v", retained, err)
+		t.Fatalf("offline identity must block: %+v %v", retained, err)
+	}
+	// Cross-egress reassignment (different TargetID) must fail closed.
+	s.Adapters = append(s.Adapters, network.Adapter{ID: "other", Name: "Other", Index: 4, LUID: 22, Up: true})
+	s.Routes = append(s.Routes, network.Route{InterfaceID: "other", Prefix: "0.0.0.0/0", NextHop: "198.51.100.1"})
+	rules[1].TargetID = "other"
+	rules[1].TargetName = "Other"
+	if err = publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "child.example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err == nil {
+		t.Fatal("published address reassigned to another egress")
 	}
 }
 func TestManagedDNSPublicationCorruptLedgerFailsClosed(t *testing.T) {
@@ -385,11 +393,20 @@ func TestManagedDNSPublicationRefreshesSnapshotInsideGate(t *testing.T) {
 	if routes.addCalls == adds || guards.writes == writes {
 		t.Fatalf("new address was not installed: adds=%d writes=%d", routes.addCalls, guards.writes)
 	}
-	// Candidate planning must also use the refreshed adapter identity.
+	// Candidate planning must also use the refreshed adapter identity (LUID churn on same TargetID migrates cleanly).
 	fresh.Adapters = append([]network.Adapter(nil), stale.Adapters...)
 	fresh.Adapters[0].LUID++
-	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, stale, rules, "example.test", publicationAddresses("203.0.113.9"), settings, routes, guards, provider); err == nil {
-		t.Fatal("stale candidate identity accepted")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, stale, rules, "example.test", publicationAddresses("203.0.113.9"), settings, routes, guards, provider); err != nil {
+		t.Fatalf("same-target LUID churn failed: %v", err)
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 3 {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	for _, e := range state.Entries {
+		if e.TargetLUID != fresh.Adapters[0].LUID {
+			t.Fatalf("entry %s kept stale LUID %d, want %d", e.Route.Prefix, e.TargetLUID, fresh.Adapters[0].LUID)
+		}
 	}
 }
 
@@ -664,18 +681,18 @@ func TestManagedDNSPublicationSafetyErrorStillAbortsBatch(t *testing.T) {
 	}
 }
 
-// 路由冲突不被逐域跳过掩盖：已发布地址换了出口仍然失败且不新增网络对象。
+// 路由冲突不被逐域跳过掩盖：已发布地址换了不同出口仍然失败且不新增网络对象。
 func TestManagedDNSPublicationRouteConflictStillAbortsBatch(t *testing.T) {
 	root, s, rules, settings, routes, guards := publicationFixture(t)
 	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err != nil {
 		t.Fatal(err)
 	}
 	writes, adds := guards.writes, routes.addCalls
-	// 接口重连后身份变化，旧地址的计划结果不再与台账一致。
-	previousIdentity := managedDNSAdapterIdentity
-	managedDNSAdapterIdentity = func(string, uint64) (bool, error) { return false, nil }
-	t.Cleanup(func() { managedDNSAdapterIdentity = previousIdentity })
-	s.Adapters[0].LUID = 13
+	// 规则目标改指另一块物理/VPN 网卡：已发布地址不得静默切换到不同出口。
+	s.Adapters = append(s.Adapters, network.Adapter{ID: "other-egress", Name: "Other", Index: 5, LUID: 13, Up: true})
+	s.Routes = append(s.Routes, network.Route{InterfaceID: "other-egress", Prefix: "0.0.0.0/0", NextHop: "198.51.100.1"})
+	rules[0].TargetID = "other-egress"
+	rules[0].TargetName = "Other"
 	rules = offlinePublicationRules(t, &s, rules)
 	answers := []managedDNSAnswer{
 		{domain: "offline.test", addresses: publicationAddresses("203.0.113.8")},
@@ -687,5 +704,153 @@ func TestManagedDNSPublicationRouteConflictStillAbortsBatch(t *testing.T) {
 	}
 	if guards.writes != writes || routes.addCalls != adds {
 		t.Fatalf("mutated on conflict: guards=%d adds=%d", guards.writes, routes.addCalls)
+	}
+}
+
+func TestManagedDNSPublicationMigratesLUIDChurnOnSameTarget(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	addr := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate VPN reconnect: same TargetID ("target"), new LUID (11 -> 42) and new NextHop.
+	previousIdentity := managedDNSAdapterIdentity
+	managedDNSAdapterIdentity = func(id string, wantLUID uint64) (bool, error) {
+		return id == "target" && wantLUID == 42, nil
+	}
+	t.Cleanup(func() { managedDNSAdapterIdentity = previousIdentity })
+
+	s.Adapters[0].LUID = 42
+	s.Routes = []network.Route{{InterfaceID: "target", Prefix: "0.0.0.0/0", NextHop: "192.0.2.99"}}
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", addr, settings, routes, guards); err != nil {
+		t.Fatalf("same-target LUID churn failed: %v", err)
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 1 {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	if state.Entries[0].TargetLUID != 42 || state.Entries[0].Route.NextHop != "192.0.2.99" || !state.Entries[0].Prepared {
+		t.Fatalf("migrated entry mismatch: %+v", state.Entries[0])
+	}
+	if len(guards.filters) != 1 || guards.filters[0].AllowedLUID != 42 {
+		t.Fatalf("migrated guard mismatch: %+v", guards.filters)
+	}
+}
+
+func TestManagedDNSPublicationExpiryAndRulePruning(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	settings.ManagedDNS.MaxPublishedAddresses = 1
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	prevNow := managedDNSNow
+	managedDNSNow = func() time.Time { return now }
+	t.Cleanup(func() { managedDNSNow = prevNow })
+
+	ctx := context.WithValue(context.Background(), managedDNSTTLContextKey{}, 30*time.Second) // clamped to 60s
+	if err := publishManagedDNSAddressesWithOperators(ctx, root, s, rules, "example.test", publicationAddresses("203.0.113.7"), settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 1 || state.Entries[0].ExpiresAt == "" || state.Entries[0].UpdatedAt == "" {
+		t.Fatalf("timestamps missing: %+v err=%v", state, err)
+	}
+	// Before expiry (30s elapsed, clamped min TTL is 60s), limit=1 blocks a second address.
+	now = now.Add(30 * time.Second)
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.8"), settings, routes, guards); err == nil {
+		t.Fatal("clamped min TTL not honored")
+	}
+	// After 61s, the first entry expires and is pruned, freeing capacity for the new address.
+	now = now.Add(31 * time.Second)
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", publicationAddresses("203.0.113.8"), settings, routes, guards); err != nil {
+		t.Fatalf("expired entry not pruned: %v", err)
+	}
+	state, err = loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 1 || state.Entries[0].Route.Prefix != "203.0.113.8/32" {
+		t.Fatalf("pruned ledger=%+v err=%v", state, err)
+	}
+	// Disabling the rule prunes its entries during pruneManagedDNSPublications.
+	rules[0].Enabled = false
+	if err := pruneManagedDNSPublications(root, rules); err != nil {
+		t.Fatal(err)
+	}
+	state, err = loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) != 0 {
+		t.Fatalf("disabled rule entry not pruned: %+v err=%v", state, err)
+	}
+}
+
+func TestManagedDNSPublicationFastPathChecksPolicyTargetAndPeek(t *testing.T) {
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	addr := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, s, rules, "example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Policy recheck failure must reject fast path.
+	policyCtx := context.WithValue(context.Background(), managedDNSPolicyContextKey{}, func() error {
+		return errors.New("managed DNS policy changed")
+	})
+	if ok, reason := managedDNSPublishedFastPath(policyCtx, root, "example.test", addr, rules, guards); ok || reason != "policy" {
+		t.Fatalf("stale policy fast path = (%v, %q), want (false, policy)", ok, reason)
+	}
+	// 2. Target mismatch must reject fast path.
+	changedRules := append([]RouteRule(nil), rules...)
+	changedRules[0].TargetID = "different-target"
+	if ok, reason := managedDNSPublishedFastPath(context.Background(), root, "example.test", addr, changedRules, guards); ok || reason != "target" {
+		t.Fatalf("mismatched target fast path = (%v, %q), want (false, target)", ok, reason)
+	}
+	// 3. OfflineBackup fallback matches when primary is offline, rejects when primary returns online.
+	prevOnline := managedDNSAdapterOnline
+	t.Cleanup(func() { managedDNSAdapterOnline = prevOnline })
+	backupRules := append([]RouteRule(nil), rules...)
+	backupRules[0].TargetID = "primary-down"
+	backupRules[0].OfflinePolicy = OfflineBackup
+	backupRules[0].FallbackID = "target"
+	managedDNSAdapterOnline = func(string) bool { return false }
+	if ok, reason := managedDNSPublishedFastPath(context.Background(), root, "example.test", addr, backupRules, guards); !ok {
+		t.Fatalf("offline backup fast path rejected: %q", reason)
+	}
+	managedDNSAdapterOnline = func(id string) bool { return id == "primary-down" }
+	if ok, reason := managedDNSPublishedFastPath(context.Background(), root, "example.test", addr, backupRules, guards); ok || reason != "target" {
+		t.Fatalf("online primary fast path = (%v, %q), want (false, target)", ok, reason)
+	}
+	// 4. Corrupt proxy-routes.json must NOT be quarantined by lock-free fast path.
+	routePath := filepath.Join(root, proxyRoutesFileName)
+	if err := os.WriteFile(routePath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := managedDNSPublishedFastPath(context.Background(), root, "example.test", addr, rules, guards); ok || reason != "route" {
+		t.Fatalf("corrupt routes fast path = (%v, %q), want (false, route)", ok, reason)
+	}
+	if _, err := os.Stat(routePath); err != nil {
+		t.Fatalf("fast path quarantined proxy-routes.json: %v", err)
+	}
+	matches, _ := filepath.Glob(routePath + ".corrupt-*")
+	if len(matches) != 0 {
+		t.Fatalf("fast path created quarantine file: %v", matches)
+	}
+}
+
+func TestManagedDNSPublicationSkipsRedundantGuardReplaceWhenUnchanged(t *testing.T) {
+	root, initial, rules, settings, routes, guards := publicationFixture(t)
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	prevNow := managedDNSNow
+	managedDNSNow = func() time.Time { return now }
+	t.Cleanup(func() { managedDNSNow = prevNow })
+
+	addr := publicationAddresses("203.0.113.7")
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, initial, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	if guards.writes != 1 {
+		t.Fatalf("initial guard writes = %d, want 1", guards.writes)
+	}
+
+	// Expire the ledger entry TTL so fast path misses and enters cold publish with
+	// the exact same IP: WFP guard set is unchanged, so Replace must be skipped.
+	now = now.Add(2 * time.Hour)
+	if err := publishManagedDNSAddressesWithOperators(context.Background(), root, initial, rules, "child.example.test", addr, settings, routes, guards); err != nil {
+		t.Fatal(err)
+	}
+	if guards.writes != 1 {
+		t.Fatalf("unchanged guard set triggered redundant Replace: writes=%d", guards.writes)
 	}
 }

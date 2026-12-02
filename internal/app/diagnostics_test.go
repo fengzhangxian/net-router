@@ -42,3 +42,75 @@ func TestProbeDownloadReportsHTTPFailureAndExplicitProxy(t *testing.T) {
 		t.Fatalf("explicit proxy was not used: %+v", got)
 	}
 }
+
+func TestRunNetworkDiagnosticsUnreachableControllerAndMissingAdapters(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	unreachableURL := closed.URL
+	closed.Close()
+
+	root := t.TempDir()
+	settings := AppSettings{ControllerURL: unreachableURL}
+	if err := (AppSettingsStore{Root: root}).Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	scheme := &DesktopScheme{
+		Name: "测试方案", Mode: "split",
+		WiredID: "missing-wired", WifiID: "missing-wifi",
+	}
+	report := RunNetworkDiagnostics(root, scheme, settings, network.Snapshot{})
+	byName := map[string]DiagnosticItem{}
+	for _, item := range report.Items {
+		byName[item.Name] = item
+	}
+	if got := byName["主有线"]; got.Status != "error" || !strings.Contains(got.Detail, "网卡不存在") {
+		t.Fatalf("missing wired adapter not reported: %+v", got)
+	}
+	if got := byName["备用无线"]; got.Status != "error" || !strings.Contains(got.Detail, "网卡不存在") {
+		t.Fatalf("missing wifi adapter not reported: %+v", got)
+	}
+	if got := byName["FlClash 控制器"]; got.Status != "warn" {
+		t.Fatalf("unreachable controller should be warn, got %+v", got)
+	}
+	if got := byName["fake-ip"]; !strings.Contains(got.Detail, "控制器不可访问") {
+		t.Fatalf("fake-ip should report unreachable controller, got %+v", got)
+	}
+	if controllerReachableInReport(report) {
+		t.Fatal("controllerReachableInReport should be false when controller is unreachable")
+	}
+}
+
+func TestRunNetworkDiagnosticsFetchesControllerConfigsOnce(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/configs" {
+			hits++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"dns":{"enhanced-mode":"fake-ip"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	settings := AppSettings{ControllerURL: server.URL}
+	if err := (AppSettingsStore{Root: root}).Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	report := RunNetworkDiagnostics(root, nil, settings, network.Snapshot{})
+	if hits != 1 {
+		t.Fatalf("/configs hit %d times, want 1", hits)
+	}
+	if !controllerReachableInReport(report) {
+		t.Fatalf("controller should be reachable: %+v", report.Items)
+	}
+	foundFakeIP := false
+	for _, item := range report.Items {
+		if item.Name == "fake-ip" && item.Status == "ok" {
+			foundFakeIP = true
+		}
+	}
+	if !foundFakeIP {
+		t.Fatalf("expected fake-ip ok item, got %+v", report.Items)
+	}
+}

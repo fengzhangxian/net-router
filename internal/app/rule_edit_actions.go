@@ -450,6 +450,9 @@ func (a *App) BatchSetAccessTarget(ids []string, targetName string) (int, error)
 			if !wanted[rule.ID] {
 				continue
 			}
+			if effectiveOfflinePolicy(*rule) == OfflineBackup && adapter.ID != "" && rule.FallbackID == adapter.ID {
+				return 0, errors.New("目标网卡与备用网卡相同，请先修改断线策略")
+			}
 			if rule.TargetID != adapter.ID || rule.TargetName != adapter.Name {
 				rule.TargetID, rule.TargetName = adapter.ID, adapter.Name
 				rule.UpdatedAt = now
@@ -599,10 +602,17 @@ func (a *App) UndoRuleEdit() error {
 	if len(a.ruleEditSession.Undo) == 0 {
 		return errors.New("没有可撤销的规则修改")
 	}
+	beforeWorking := a.ruleEditSession.Working.clone()
+	beforeUndo := cloneSnapshots(a.ruleEditSession.Undo)
+	beforeUpdated := a.ruleEditSession.UpdatedAt
 	last := len(a.ruleEditSession.Undo) - 1
 	a.ruleEditSession.Working = a.ruleEditSession.Undo[last].clone()
 	a.ruleEditSession.Undo = a.ruleEditSession.Undo[:last]
 	if err := a.saveRuleEditDraftLocked(); err != nil {
+		a.ruleEditSession.Working = beforeWorking
+		a.ruleEditSession.Undo = beforeUndo
+		a.ruleEditSession.UpdatedAt = beforeUpdated
+		a.publishRuleEditorLocked()
 		return err
 	}
 	a.publishRuleEditorLocked()
@@ -615,10 +625,17 @@ func (a *App) DiscardRuleDraft() error {
 	}
 	a.ruleEditMu.Lock()
 	defer a.ruleEditMu.Unlock()
+	beforeWorking := a.ruleEditSession.Working.clone()
+	beforeUndo := cloneSnapshots(a.ruleEditSession.Undo)
+	beforeUpdated := a.ruleEditSession.UpdatedAt
 	a.ruleEditSession.Working = a.ruleEditSession.Base.clone()
 	a.ruleEditSession.Undo = nil
 	a.ruleEditSession.UpdatedAt = ""
 	if err := (RuleDraftStore{Root: a.ruleEditRoot()}).Delete(); err != nil {
+		a.ruleEditSession.Working = beforeWorking
+		a.ruleEditSession.Undo = beforeUndo
+		a.ruleEditSession.UpdatedAt = beforeUpdated
+		a.publishRuleEditorLocked()
 		return fmt.Errorf("删除规则草稿失败：%w", err)
 	}
 	a.publishRuleEditorLocked()

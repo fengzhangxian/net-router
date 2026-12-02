@@ -1040,3 +1040,28 @@ func TestTargetGuardKeepsSharedPrefixSingle(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetGuardSanitizesRetainedAddressesWithCustomFakeIPRanges(t *testing.T) {
+	snap := network.Snapshot{
+		Elevated: true,
+		Adapters: []network.Adapter{{ID: "wired", Name: "Wired", LUID: 11, Up: true}},
+		Routes:   []network.Route{{InterfaceID: "wired", Prefix: "0.0.0.0/0", NextHop: "192.0.2.1"}},
+	}
+	rules := []RouteRule{{
+		ID:                "dom",
+		Kind:              "domain",
+		Match:             "example.test",
+		Enabled:           true,
+		TargetID:          "wired",
+		TargetName:        "Wired",
+		RetainedAddresses: []string{"10.99.1.5/32", "203.0.113.5/32"},
+		DomainGeneration:  &domainRouteGeneration{Match: "example.test", TargetID: "wired", TargetLUID: 11},
+	}}
+	planned, err := targetGuardRulesFromSnapshot(snap, rules, nil, "10.99.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(planned) != 1 || len(planned[0].Prefixes) != 1 || planned[0].Prefixes[0].String() != "203.0.113.5/32" {
+		t.Fatalf("custom fake-IP was not sanitized from retained addresses: %+v", planned)
+	}
+}

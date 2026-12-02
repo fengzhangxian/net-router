@@ -103,15 +103,79 @@ func RedactSecrets(text string) string {
 	return text
 }
 
-// redactURL keeps scheme, host and path so a failure still points at the right
-// endpoint, and drops userinfo, query and fragment, which is where subscription
-// tokens and controller credentials usually live.
+// redactURL keeps scheme, host and readable path segments so a failure still
+// points at the right endpoint, drops userinfo, query and fragment, and masks
+// token-like path segments where subscription or API secrets often live.
 func redactURL(raw string) string {
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Scheme == "" {
 		return "<url>"
 	}
-	return parsed.Scheme + "://" + parsed.Host + parsed.Path
+	return parsed.Scheme + "://" + parsed.Host + redactURLPath(parsed.Path)
+}
+
+func redactURLPath(path string) string {
+	if path == "" || path == "/" {
+		return path
+	}
+	segments := strings.Split(path, "/")
+	afterSensitivePrefix := false
+	for i, segment := range segments {
+		if segment == "" {
+			continue
+		}
+		if afterSensitivePrefix && isTokenLikeSegment(segment, 16) {
+			segments[i] = secretPlaceholder
+			continue
+		}
+		if isTokenLikeSegment(segment, 24) {
+			segments[i] = secretPlaceholder
+			continue
+		}
+		switch strings.ToLower(segment) {
+		case "subscribe", "link", "sub", "api", "token", "auth":
+			afterSensitivePrefix = true
+		default:
+			afterSensitivePrefix = false
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
+func isTokenLikeSegment(segment string, minLen int) bool {
+	if len(segment) < minLen {
+		return false
+	}
+	hasLower, hasUpper, hasDigit := false, false, false
+	allHex := true
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+			if c > 'f' {
+				allHex = false
+			}
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+			if c > 'F' {
+				allHex = false
+			}
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '-' || c == '_' || c == '.' || c == '~':
+			allHex = false
+		default:
+			return false
+		}
+	}
+	if allHex {
+		return true
+	}
+	if hasDigit && (hasLower || hasUpper) {
+		return true
+	}
+	return hasLower && hasUpper && !strings.Contains(segment, "-")
 }
 
 func truncateUTF8(text string, limit int) string {

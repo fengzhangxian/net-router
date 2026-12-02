@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -33,6 +35,8 @@ func system32Path(name string) (string, error) {
 	return filepath.Join(windowsDir, "System32", name), nil
 }
 
+const schtasksTimeout = 15 * time.Second
+
 // runSchtasks invokes the scheduler CLI without showing a console window. The
 // messages it prints are localized, so callers act on the exit status and on
 // structural checks instead of matching text.
@@ -42,7 +46,9 @@ func runSchtasks(args ...string) (schtasksOutput, error) {
 	if err != nil {
 		return result, err
 	}
-	command := exec.Command(path, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), schtasksTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, path, args...)
 	command.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windows.CREATE_NO_WINDOW,
@@ -53,6 +59,9 @@ func runSchtasks(args ...string) (schtasksOutput, error) {
 	runErr := command.Run()
 	result.stdout = stdout.Bytes()
 	result.stderr = stderr.Bytes()
+	if runErr != nil && ctx.Err() == context.DeadlineExceeded {
+		return result, fmt.Errorf("计划任务命令执行超时：%w", ctx.Err())
+	}
 	return result, runErr
 }
 

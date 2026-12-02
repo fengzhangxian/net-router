@@ -42,10 +42,14 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 				a.Addresses = append(a.Addresses, netip.PrefixFrom(ip.Address.Addr(), int(ip.OnLinkPrefixLength)).String())
 			}
 		}
-		dns, x := native.LUID.DNS()
-		if x == nil {
-			for _, ip := range dns {
-				a.DNS = append(a.DNS, ip.String())
+		// Read DNS servers directly from the GetAdaptersAddresses entry instead
+		// of calling native.LUID.DNS() per adapter, which re-enumerates every
+		// adapter in Windows (O(N^2)) and stalls Snapshot() for several seconds.
+		for dns := native.FirstDNSServerAddress; dns != nil; dns = dns.Next {
+			if ip := dns.Address.IP(); ip != nil {
+				if addr, ok := netip.AddrFromSlice(ip); ok {
+					a.DNS = append(a.DNS, addr.Unmap().String())
+				}
 			}
 		}
 		sort.Strings(a.Addresses)

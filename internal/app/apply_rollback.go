@@ -23,6 +23,7 @@ type applyRollbackContext struct {
 	forwardingExisted    bool
 	forwardingValue      bool
 	forwardingKnown      bool
+	forwardingValues     map[string]bool
 	appliedForward       forwardingGuardState
 	appliedForwardExists bool
 	previousRuntime      string
@@ -49,11 +50,21 @@ func newApplyRollbackContext(root string, scheme DesktopScheme, settings AppSett
 	}
 	ctx.previousForward, ctx.forwardingExisted, _ = peekForwardingGuardState(filepath.Join(root, forwardingGuardFileName))
 	ctx.previousIPv6, ctx.ipv6Existed, _ = peekIPv6EgressGuardState(filepath.Join(root, ipv6EgressGuardFileName))
-	if adapter, err := snapshot.Adapter(scheme.WiredID); err == nil {
-		value, readErr := physicalForwarding(adapter.ID, nil)
-		// Only restore a value that was actually read; a failed read must not
-		// make rollback write forwarding=false to an adapter it never touched.
-		ctx.forwardingValue, ctx.forwardingKnown = value, readErr == nil
+	ctx.forwardingValues = make(map[string]bool)
+	for _, id := range []string{scheme.WiredID, scheme.WifiID} {
+		if id == "" {
+			continue
+		}
+		if adapter, err := snapshot.Adapter(id); err == nil {
+			if value, readErr := physicalForwarding(adapter.ID, nil); readErr == nil {
+				// Only restore values that were actually read; a failed read must
+				// not make rollback write forwarding=false to an untouched NIC.
+				ctx.forwardingValues[adapter.ID] = value
+				if adapter.ID == scheme.WiredID {
+					ctx.forwardingValue, ctx.forwardingKnown = value, true
+				}
+			}
+		}
 	}
 	return ctx
 }
@@ -170,15 +181,38 @@ func (c applyRollbackContext) restoreForwarding(snapshot network.Snapshot) error
 
 func (c applyRollbackContext) restoreForwardingWith(snapshot network.Snapshot, access func(string, *bool) (bool, error)) error {
 	var errs []error
-	if c.appliedForwardExists && c.appliedForward.AdapterID != c.previousForward.AdapterID {
-		if _, err := access(c.appliedForward.AdapterID, &c.appliedForward.Original); err != nil {
-			errs = append(errs, err)
+	prevEntries := c.previousForward.activeEntries()
+	prevSet := make(map[string]bool, len(prevEntries))
+	for _, entry := range prevEntries {
+		prevSet[entry.AdapterID] = true
+	}
+	if c.appliedForwardExists {
+		for _, entry := range c.appliedForward.activeEntries() {
+			if prevSet[entry.AdapterID] {
+				continue
+			}
+			val := entry.Original
+			if _, err := access(entry.AdapterID, &val); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
-	if c.previousForward.AdapterID != "" && c.forwardingExisted {
+	if c.forwardingExisted && len(prevEntries) > 0 {
 		disabled := false
-		if _, err := access(c.previousForward.AdapterID, &disabled); err != nil {
-			errs = append(errs, err)
+		for _, entry := range prevEntries {
+			if _, err := access(entry.AdapterID, &disabled); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	} else if len(c.forwardingValues) > 0 {
+		for id, val := range c.forwardingValues {
+			if _, err := snapshot.Adapter(id); err != nil {
+				continue
+			}
+			v := val
+			if _, err := access(id, &v); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	} else if adapter, err := snapshot.Adapter(c.scheme.WiredID); err == nil && c.forwardingKnown {
 		if _, err := access(adapter.ID, &c.forwardingValue); err != nil {
@@ -236,6 +270,9 @@ func (c applyRollbackContext) restoreAppliedIPv6Routes(ops ipv6EgressGuardOps) e
 			continue
 		}
 		if err = ops.Add(route); err != nil {
+			if ops.HasAdapter != nil && !ops.HasAdapter(route.InterfaceID) {
+				continue
+			}
 			return fmt.Errorf("回滚 IPv6 默认路由失败：%w", err)
 		}
 	}
@@ -258,8 +295,8 @@ func (c applyRollbackContext) restoreFlClashRuntime() error {
 	}
 	// Recovery must not be blocked by the breaker opened by the failed apply,
 	// or skipped because the restored hash matches the on-disk state.
-	if err = applyFlClashRuntimeWithState(&http.Client{Timeout: 20 * time.Second}, controller, raw,
-		filepath.Join(c.root, flClashAppliedRuntimeFileName), c.previousRuntime, true); err != nil {
+	if err = applyFlClashRuntimeRollback(&http.Client{Timeout: 20 * time.Second}, controller, raw,
+		filepath.Join(c.root, flClashAppliedRuntimeFileName), c.previousRuntime); err != nil {
 		return fmt.Errorf("回滚 FlClash 运行配置失败：%w", err)
 	}
 	return nil
@@ -329,14 +366,42 @@ func restoreManagedRouteStateWithOperator(path string, snapshot network.Snapshot
 }
 
 // Keep metric recovery inside the same serial command as configuration apply.
-func applyWithMetricRollback(original network.Adapter, setMetric func(network.Adapter, uint32, bool) error, apply func() error) error {
+func applyWithMetricRollback(original network.Adapter, setMetric func(network.Adapter, uint32, bool) error, apply func() error, stores ...Store) error {
 	if err := apply(); err != nil {
 		if restoreErr := setMetric(original, original.Metric, original.Automatic); restoreErr != nil {
 			return errors.Join(err, fmt.Errorf("恢复网卡跃点失败：%w", restoreErr))
 		}
+		if len(stores) > 0 && stores[0].Root != "" && original.ID != "" {
+			if markErr := markLatestMetricBackupRestored(stores[0], original.ID); markErr != nil {
+				return errors.Join(err, fmt.Errorf("更新跃点备份状态失败：%w", markErr))
+			}
+		}
 		return err
 	}
 	return nil
+}
+
+func markLatestMetricBackupRestored(store Store, adapterID string) error {
+	backups, _, err := store.Inventory()
+	if err != nil {
+		return err
+	}
+	var latest Backup
+	found := false
+	for _, backup := range backups {
+		if backup.Kind != "metric" || backup.Adapter.ID != adapterID || backup.State != "applied" {
+			continue
+		}
+		if !found || backup.ID > latest.ID {
+			latest = backup
+			found = true
+		}
+	}
+	if !found {
+		return nil
+	}
+	latest.State = "restored"
+	return store.Save(latest)
 }
 
 func managedRouteKey(route ManagedNetworkRoute) string {

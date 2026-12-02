@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -813,5 +815,200 @@ func TestManagedDNSVerificationDegradesOnlyProvenSERVFAIL(t *testing.T) {
 				t.Fatalf("%s accepted without required evidence: %+v", scenario, check)
 			}
 		})
+	}
+}
+
+func TestConfiguredFlClashControllerDiscoveryAndSecretIsolation(t *testing.T) {
+	proxyDir := t.TempDir()
+	prefs := `{"flutter.config":"{\"patchClashConfig\":{\"external-controller\":\"127.0.0.1:19090\",\"secret\":\"local-discovered-secret\"}}"}`
+	if err := os.WriteFile(filepath.Join(proxyDir, "shared_preferences.json"), []byte(prefs), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("empty URL with explicit secret discovers URL and keeps explicit secret", func(t *testing.T) {
+		root := t.TempDir()
+		if err := (AppSettingsStore{Root: root}).Save(AppSettings{
+			ControllerURL:      "",
+			ControllerSecret:   "explicit-secret",
+			ProxyDataDirectory: proxyDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := configuredFlClashController(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.baseURL != "http://127.0.0.1:19090" {
+			t.Fatalf("baseURL = %q, want discovered http://127.0.0.1:19090", got.baseURL)
+		}
+		if got.secret != "explicit-secret" {
+			t.Fatalf("secret = %q, want explicit-secret", got.secret)
+		}
+	})
+
+	t.Run("non-loopback URL with empty secret never attaches local discovered secret", func(t *testing.T) {
+		root := t.TempDir()
+		if err := (AppSettingsStore{Root: root}).Save(AppSettings{
+			ControllerURL:      "https://192.168.10.5:9090",
+			ControllerSecret:   "",
+			ProxyDataDirectory: proxyDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := configuredFlClashController(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.baseURL != "https://192.168.10.5:9090" {
+			t.Fatalf("baseURL = %q, want https://192.168.10.5:9090", got.baseURL)
+		}
+		if got.secret != "" {
+			t.Fatalf("non-loopback controller leaked local secret %q", got.secret)
+		}
+	})
+
+	t.Run("loopback URL with empty secret inherits local discovered secret", func(t *testing.T) {
+		root := t.TempDir()
+		if err := (AppSettingsStore{Root: root}).Save(AppSettings{
+			ControllerURL:      "http://127.0.0.1:29090",
+			ControllerSecret:   "",
+			ProxyDataDirectory: proxyDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := configuredFlClashController(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.baseURL != "http://127.0.0.1:29090" {
+			t.Fatalf("baseURL = %q, want http://127.0.0.1:29090", got.baseURL)
+		}
+		if got.secret != "local-discovered-secret" {
+			t.Fatalf("secret = %q, want local-discovered-secret", got.secret)
+		}
+	})
+}
+
+func TestApplyFlClashRuntimeReloadsOnModeSwitchAndInterfaceDrift(t *testing.T) {
+	splitRaw := []byte("interface-name: 以太网\nproxies:\n  - {name: node, type: direct}\nrules:\n  - MATCH,DIRECT\ntun:\n  enable: true\n  route-exclude-address: [192.168.0.0/24]\n")
+	wifiRaw := []byte("interface-name: WLAN\nproxies:\n  - {name: node, type: direct}\nrules:\n  - MATCH,DIRECT\ntun:\n  enable: true\n  route-exclude-address: [192.168.0.0/24]\n")
+
+	activeInterface := ""
+	putCount := 0
+	closeConnCount := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/rules":
+			_, _ = w.Write([]byte(`{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
+			_, _ = w.Write([]byte(`{"proxies":{"node":{"type":"Direct"},"DIRECT":{},"GLOBAL":{}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/configs":
+			_, _ = fmt.Fprintf(w, `{"interface-name":%q,"tun":{"enable":true,"route-exclude-address":["192.168.0.0/24"]}}`, activeInterface)
+		case r.Method == http.MethodPut && r.URL.Path == "/configs":
+			putCount++
+			body, _ := io.ReadAll(r.Body)
+			var payload map[string]string
+			_ = json.Unmarshal(body, &payload)
+			if strings.Contains(payload["payload"], "interface-name: WLAN") {
+				activeInterface = "WLAN"
+			} else {
+				activeInterface = "以太网"
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && r.URL.Path == "/connections":
+			closeConnCount++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	statePath := filepath.Join(t.TempDir(), flClashAppliedRuntimeFileName)
+	controller := flClashController{baseURL: server.URL}
+
+	// 1. Apply split runtime.
+	if err := applyFlClashRuntimeWithState(server.Client(), controller, splitRaw, statePath, "flclash-split-runtime.yaml", false); err != nil {
+		t.Fatal(err)
+	}
+	if putCount != 1 || closeConnCount != 1 || activeInterface != "以太网" {
+		t.Fatalf("after split: put=%d close=%d iface=%q", putCount, closeConnCount, activeInterface)
+	}
+
+	// 2. Switch to wifi runtime -> MUST reload and close stale connections.
+	if err := applyFlClashRuntimeWithState(server.Client(), controller, wifiRaw, statePath, "flclash-wifi-runtime.yaml", false); err != nil {
+		t.Fatal(err)
+	}
+	if putCount != 2 || closeConnCount != 2 || activeInterface != "WLAN" {
+		t.Fatalf("after wifi failover: put=%d close=%d iface=%q", putCount, closeConnCount, activeInterface)
+	}
+
+	// 3. Switch back to split runtime (whose hash is already in state.Runtimes!) -> MUST NOT skip!
+	if err := applyFlClashRuntimeWithState(server.Client(), controller, splitRaw, statePath, "flclash-split-runtime.yaml", false); err != nil {
+		t.Fatal(err)
+	}
+	if putCount != 3 || closeConnCount != 3 || activeInterface != "以太网" {
+		t.Fatalf("after split recovery: put=%d close=%d iface=%q", putCount, closeConnCount, activeInterface)
+	}
+
+	// 4. Re-applying unchanged active split runtime skips PUT.
+	if err := applyFlClashRuntimeWithState(server.Client(), controller, splitRaw, statePath, "flclash-split-runtime.yaml", false); err != nil {
+		t.Fatal(err)
+	}
+	if putCount != 3 {
+		t.Fatalf("unchanged active runtime reloaded: put=%d", putCount)
+	}
+
+	// 5. If controller interface-name drifts externally, MUST reload even with matching hash & currentRuntime.
+	activeInterface = "WLAN"
+	if err := applyFlClashRuntimeWithState(server.Client(), controller, splitRaw, statePath, "flclash-split-runtime.yaml", false); err != nil {
+		t.Fatal(err)
+	}
+	if putCount != 4 || activeInterface != "以太网" {
+		t.Fatalf("drifted interface-name did not trigger reload: put=%d iface=%q", putCount, activeInterface)
+	}
+}
+
+func TestApplyFlClashRuntimeRollbackRestoresDespiteDNSServfail(t *testing.T) {
+	raw := []byte("interface-name: WLAN\nrules:\n  - MATCH,DIRECT\ntun:\n  enable: true\n  route-exclude-address: []\nx-net-router-domain-rules:\n  - db.example.com\n")
+	flushed := 0
+	closedConns := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && r.URL.Path == "/configs":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/rules":
+			_, _ = w.Write([]byte(`{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/configs":
+			_, _ = w.Write([]byte(`{"interface-name":"WLAN","tun":{"enable":true,"route-exclude-address":[]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
+			_, _ = w.Write([]byte(`{"proxies":{}}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/connections":
+			closedConns++
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/cache/"):
+			flushed++
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/dns/query":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"server failure: SERVFAIL"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	statePath := filepath.Join(t.TempDir(), flClashAppliedRuntimeFileName)
+	if err := applyFlClashRuntimeRollback(server.Client(), flClashController{baseURL: server.URL}, raw, statePath, "flclash-wifi-runtime.yaml"); err != nil {
+		t.Fatalf("rollback failed during transient DNS SERVFAIL: %v", err)
+	}
+	if closedConns != 1 || flushed < 1 {
+		t.Fatalf("rollback did not reset connections/cache: closed=%d flushed=%d", closedConns, flushed)
+	}
+	state, err := loadFlClashAppliedRuntimes(statePath)
+	if err != nil || state.CurrentRuntime != "flclash-wifi-runtime.yaml" {
+		t.Fatalf("rollback did not record active runtime: %+v err=%v", state, err)
 	}
 }

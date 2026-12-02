@@ -131,28 +131,5 @@ func (s SchemeStore) Save(scheme DesktopScheme) error {
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(s.Root, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(s.Root, ".desktop-plan-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(raw)
-	}
-	if err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return storage.ReplaceFile(tmp, s.Path())
+	return storage.WritePrivateFileAtomic(s.Path(), raw)
 }

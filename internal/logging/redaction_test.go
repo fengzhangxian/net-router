@@ -190,3 +190,51 @@ func TestAppendRuntimeLogRedactsCredentials(t *testing.T) {
 		t.Errorf("runtime log lost the upstream identity: %s", logged)
 	}
 }
+
+func TestRedactURLMasksPathTokensAndKeepsReadablePaths(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		absent  []string
+		present []string
+	}{
+		{
+			name:    "subscribe hex token path",
+			input:   "fetch https://sub.example.invalid/subscribe/a1b2c3d4e5f60718 failed",
+			absent:  []string{"a1b2c3d4e5f60718"},
+			present: []string{"https://sub.example.invalid/subscribe/<secret>"},
+		},
+		{
+			name:    "link mixed token path",
+			input:   "fetch https://sub.example.invalid/link/AbCdEfGh12345678_-?flag=1",
+			absent:  []string{"AbCdEfGh12345678_-", "flag=1"},
+			present: []string{"https://sub.example.invalid/link/<secret>"},
+		},
+		{
+			name:    "standalone long mixed token segment",
+			input:   "fetch https://sub.example.invalid/custom/Ab12Cd34Ef56Gh78Ij90Kl12/profile",
+			absent:  []string{"Ab12Cd34Ef56Gh78Ij90Kl12"},
+			present: []string{"https://sub.example.invalid/custom/<secret>/profile"},
+		},
+		{
+			name:    "readable path preserved",
+			input:   "resolve https://dns.alidns.com/dns-query and https://example.invalid/normal-readable-documentation-page",
+			present: []string{"https://dns.alidns.com/dns-query", "https://example.invalid/normal-readable-documentation-page"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactSecrets(tc.input)
+			for _, bad := range tc.absent {
+				if strings.Contains(got, bad) {
+					t.Errorf("redacted output leaked %q: %s", bad, got)
+				}
+			}
+			for _, want := range tc.present {
+				if !strings.Contains(got, want) {
+					t.Errorf("redacted output missing %q: %s", want, got)
+				}
+			}
+		})
+	}
+}

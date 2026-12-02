@@ -1,12 +1,15 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"net-router/internal/logging"
 	"runtime/debug"
 	"sync"
 	"time"
 )
+
+var errSerialRunnerClosed = errors.New("网络任务队列已停止")
 
 type serialCommand struct {
 	name string
@@ -15,19 +18,24 @@ type serialCommand struct {
 }
 
 type serialRunner struct {
-	commands chan serialCommand
-	root     string
-	mu       sync.Mutex
-	current  string
-	last     string
-	lastErr  error
-	lastAt   time.Time
+	commands  chan serialCommand
+	closed    chan struct{}
+	closeOnce sync.Once
+	root      string
+	mu        sync.Mutex
+	current   string
+	last      string
+	lastErr   error
+	lastAt    time.Time
 }
 
 // newSerialRunner starts the single consumer. The optional data root lets a
 // recovered panic be written to the runtime log.
 func newSerialRunner(dataRoot ...string) *serialRunner {
-	runner := &serialRunner{commands: make(chan serialCommand)}
+	runner := &serialRunner{
+		commands: make(chan serialCommand),
+		closed:   make(chan struct{}),
+	}
 	if len(dataRoot) > 0 {
 		runner.root = dataRoot[0]
 	}
@@ -36,19 +44,38 @@ func newSerialRunner(dataRoot ...string) *serialRunner {
 }
 
 func (r *serialRunner) loop() {
-	for command := range r.commands {
-		r.mu.Lock()
-		r.current = command.name
-		r.mu.Unlock()
-		err := runSerialCommand(r.root, command.name, command.fn)
-		r.mu.Lock()
-		r.current = ""
-		r.last = command.name
-		r.lastErr = err
-		r.lastAt = time.Now()
-		r.mu.Unlock()
-		command.done <- err
+	for {
+		select {
+		case <-r.closed:
+			return
+		case command, ok := <-r.commands:
+			if !ok {
+				return
+			}
+			r.mu.Lock()
+			r.current = command.name
+			r.mu.Unlock()
+			err := runSerialCommand(r.root, command.name, command.fn)
+			r.mu.Lock()
+			r.current = ""
+			r.last = command.name
+			r.lastErr = err
+			r.lastAt = time.Now()
+			r.mu.Unlock()
+			command.done <- err
+		}
 	}
+}
+
+// Close stops the consumer loop after any in-flight command finishes.
+// Subsequent Do calls return errSerialRunnerClosed immediately.
+func (r *serialRunner) Close() {
+	if r == nil {
+		return
+	}
+	r.closeOnce.Do(func() {
+		close(r.closed)
+	})
 }
 
 // runSerialCommand isolates a command failure. Without this, a panic inside
@@ -67,8 +94,18 @@ func runSerialCommand(root, name string, fn func() error) (err error) {
 }
 
 func (r *serialRunner) Do(name string, fn func() error) error {
+	select {
+	case <-r.closed:
+		return errSerialRunnerClosed
+	default:
+	}
 	done := make(chan error, 1)
-	r.commands <- serialCommand{name: name, fn: fn, done: done}
+	cmd := serialCommand{name: name, fn: fn, done: done}
+	select {
+	case <-r.closed:
+		return errSerialRunnerClosed
+	case r.commands <- cmd:
+	}
 	return <-done
 }
 

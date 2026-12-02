@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
 )
 
 const appSettingsFileName = "app-settings.json"
@@ -66,7 +68,12 @@ type AppSettings struct {
 	DiagnosticsMTUHost string
 	// DiagnosticsSpeedURL 是下载测速地址，留空用内置默认。
 	DiagnosticsSpeedURL string
-	DNS                 *DNSSettings
+	// LineProbeTargets 是物理线路外网连通性探测的 IPv4 host:port 列表；
+	// 留空使用内置可覆盖默认值，用于识别“网关通但外网不通”的假在线状态。
+	LineProbeTargets []string
+	// LineProbeDisabled 为 true 时关闭线路外网探测，仅依赖局域网网关 ARP 探测。
+	LineProbeDisabled bool
+	DNS               *DNSSettings
 	ManagedDNS          ManagedDNSSettings
 	// FakeIPRanges 是额外需要拒绝的 fake-IP 网段；内置 198.18.0.0/15 始终生效。
 	// 留空只使用内置范围，避免把特殊环境配置固化进代码。
@@ -240,6 +247,10 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	if err != nil {
 		return AppSettings{}, err
 	}
+	settings, err = normalizeLineProbeSettings(settings)
+	if err != nil {
+		return AppSettings{}, err
+	}
 	if err := migrateDNSSettings(&settings); err != nil {
 		return AppSettings{}, err
 	}
@@ -276,6 +287,9 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	}
 	if len(settings.ProfileOverrides) > 1024*1024 {
 		return AppSettings{}, errors.New("配置覆盖内容超过 1 MB")
+	}
+	if err := validateProfileOverridesYAML(settings.ProfileOverrides); err != nil {
+		return AppSettings{}, err
 	}
 	if utf8.RuneCountInString(settings.FlClashExePath) > 1024 {
 		return AppSettings{}, errors.New("FlClash 程序路径过长")
@@ -343,6 +357,28 @@ func (s AppSettings) WifiLabel(actual string) string {
 		return name
 	}
 	return actual
+}
+
+func validateProfileOverridesYAML(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var document yaml.Node
+	if err := yaml.Unmarshal([]byte(trimmed), &document); err != nil {
+		return fmt.Errorf("配置覆盖 YAML 语法无效：%v", err)
+	}
+	if len(document.Content) == 0 {
+		return nil
+	}
+	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return errors.New("配置覆盖根节点必须为映射结构（key: value）")
+	}
+	var check map[string]any
+	if err := document.Content[0].Decode(&check); err != nil {
+		return errors.New("配置覆盖包含重复键或无效结构")
+	}
+	return nil
 }
 
 func validateControllerURL(value string) (string, error) {

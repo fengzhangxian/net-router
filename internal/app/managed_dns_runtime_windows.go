@@ -246,14 +246,15 @@ func (r *managedDNSRuntime) exchange(ctx context.Context, wire []byte) (answer [
 	return answer, nil
 }
 
-func managedDNSValidateAddresses(addresses []netip.Addr, settings AppSettings) error {
+func managedDNSValidateAddresses(addresses []netip.Addr, settings AppSettings, extraFakeIPRanges ...string) error {
 	if len(addresses) == 0 {
 		return fmt.Errorf("managed DNS has no safe IPv4 answer")
 	}
 	if _, err := normalizeFakeIPRanges(settings.FakeIPRanges); err != nil {
 		return err
 	}
-	ranges, _ := effectiveFakeIPRanges(settings.FakeIPRanges)
+	mergedRanges := append(append([]string(nil), settings.FakeIPRanges...), extraFakeIPRanges...)
+	ranges, _ := effectiveFakeIPRanges(mergedRanges)
 	for _, ip := range addresses {
 		if !ip.Is4() || !ip.IsGlobalUnicast() || isFakeIPAddress(ip, ranges) {
 			return fmt.Errorf("managed DNS has an unsafe address")
@@ -266,7 +267,7 @@ func (r *managedDNSRuntime) publishAddresses(ctx context.Context, snapshot netwo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := managedDNSValidateAddresses(addresses, settings); err != nil {
+	if err := managedDNSValidateAddresses(addresses, settings, mergedRuntimeFakeIPRanges(r.root, nil)...); err != nil {
 		return err
 	}
 	publish := r.publish
@@ -279,13 +280,14 @@ func (r *managedDNSRuntime) publishAddresses(ctx context.Context, snapshot netwo
 	return ctx.Err()
 }
 
-func (r *managedDNSRuntime) prepare(ctx context.Context, domain string, addresses []netip.Addr, _ time.Duration) (resultErr error) {
+func (r *managedDNSRuntime) prepare(ctx context.Context, domain string, addresses []netip.Addr, ttl time.Duration) (resultErr error) {
 	defer func() { r.logFailure(domain, "prepare", resultErr) }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx, rules, settings := r.publicationPolicy(ctx)
-	if err := managedDNSValidateAddresses(addresses, settings); err != nil {
+	ctx = context.WithValue(ctx, managedDNSTTLContextKey{}, ttl)
+	if err := managedDNSValidateAddresses(addresses, settings, mergedRuntimeFakeIPRanges(r.root, nil)...); err != nil {
 		return err
 	}
 	// The publisher reads its own fresh snapshot under the gate, so taking one
@@ -321,6 +323,30 @@ func restoreManagedDNSPolicy(root string, settings AppSettings, rules []RouteRul
 		return err
 	}
 	return nil
+}
+
+// stopManagedDNSRuntime retires and closes any active in-process managed DNS
+// listener for root so cleanup cannot race with live query publication.
+func stopManagedDNSRuntime(root string) error {
+	managedDNSRuntimes.Lock()
+	current := managedDNSRuntimes.items[root]
+	managedDNSRuntimes.Unlock()
+	if current == nil {
+		return nil
+	}
+	if err := current.retire(); err != nil {
+		return err
+	}
+	var closeErr error
+	if current.server != nil {
+		closeErr = current.server.Close()
+	}
+	managedDNSRuntimes.Lock()
+	if managedDNSRuntimes.items[root] == current {
+		delete(managedDNSRuntimes.items, root)
+	}
+	managedDNSRuntimes.Unlock()
+	return closeErr
 }
 
 func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRule, companyDNS string) (*managedDNSRuntime, error) {
@@ -367,8 +393,10 @@ func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRul
 		}
 	}
 	if err = candidate.start(); err != nil {
-		if sameAddress {
+		if current != nil {
 			current.unretire()
+		}
+		if sameAddress {
 			if restoreErr := current.start(); restoreErr != nil {
 				delete(managedDNSRuntimes.items, root)
 				return nil, fmt.Errorf("%w; restore managed DNS: %v", err, restoreErr)
@@ -385,6 +413,7 @@ func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRul
 
 // 先维持在线监听，再用独立候选准备。失败时保留监听及台账，单查询仍严格校验。
 func prepareManagedDNSRuntime(root string, settings AppSettings, snapshot network.Snapshot, rules []RouteRule, companyDNS string) error {
+	resetManagedDoHConnections()
 	normalized, err := normalizeManagedDNSSettings(settings.ManagedDNS)
 	if err != nil {
 		return err
@@ -393,7 +422,7 @@ func prepareManagedDNSRuntime(root string, settings AppSettings, snapshot networ
 	// DoH upstreams must never be dialed at a fake-IP answer: under TUN
 	// capture that connection goes back into the tunnel instead of the
 	// resolver, which surfaces as TLS/certificate or reset errors.
-	setManagedDNSFakeIPRanges(settings.FakeIPRanges)
+	setManagedDNSFakeIPRanges(mergedRuntimeFakeIPRanges(root, settings.FakeIPRanges))
 	if !normalized.Enabled {
 		_, err = ensureManagedDNSRuntime(root, settings, rules, companyDNS)
 		return err
@@ -429,6 +458,7 @@ func (r *managedDNSRuntime) prepareRoots(_ network.Snapshot) error {
 	type result struct {
 		index int
 		ips   []netip.Addr
+		ttl   time.Duration
 		err   error
 	}
 	results := make(chan result, len(r.rules))
@@ -468,9 +498,14 @@ func (r *managedDNSRuntime) prepareRoots(_ network.Snapshot) error {
 				item.err = fmt.Errorf("managed DNS upstream has no complete answer")
 				return
 			}
-			item.ips, _, item.err = managedDNSAddresses(response)
+			response, err = managedDNSIPv4Response(response)
+			if err != nil {
+				item.err = err
+				return
+			}
+			item.ips, item.ttl, item.err = managedDNSAddresses(response)
 			if item.err == nil {
-				item.err = managedDNSValidateAddresses(item.ips, r.appSettings)
+				item.err = managedDNSValidateAddresses(item.ips, r.appSettings, mergedRuntimeFakeIPRanges(r.root, nil)...)
 			}
 		}(i, rule)
 	}
@@ -493,7 +528,7 @@ collect:
 	var answers []managedDNSAnswer
 	for i, item := range resolved {
 		if len(item.ips) > 0 {
-			answers = append(answers, managedDNSAnswer{r.rules[i].Match, item.ips})
+			answers = append(answers, managedDNSAnswer{domain: r.rules[i].Match, addresses: item.ips, ttl: item.ttl})
 		}
 	}
 	if len(answers) == 0 {

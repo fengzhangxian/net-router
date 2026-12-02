@@ -86,6 +86,9 @@ func protectIPv6EgressFor(root string, settings AppSettings, mode, persistedMode
 	if !snapshot.Elevated {
 		return nil
 	}
+	if err := requireNetworkResourceWriter(); err != nil {
+		return err
+	}
 	enabled := ipv6GuardRequired(settings, mode, persistedMode, scheme)
 	var adapterIDs []string
 	if enabled {
@@ -270,8 +273,12 @@ func restoreIPv6Guard(path string, state *ipv6EgressGuardState, ops ipv6EgressGu
 			errs = append(errs, fmt.Errorf("恢复网卡 IPv6 默认路由设置失败：%w", err))
 			continue
 		}
-		if err = restoreIPv6RouterDiscovery(ops, flag); err != nil && !ipv6InterfaceMissing(err) {
-			errs = append(errs, err)
+		if err = restoreIPv6RouterDiscovery(ops, flag); err != nil {
+			if ipv6InterfaceMissing(err) {
+				missing = append(missing, flag)
+			} else {
+				errs = append(errs, err)
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -307,9 +314,11 @@ func retryPendingIPv6Flags(path string, state *ipv6EgressGuardState, skip []stri
 		}
 		err := ops.SetIgnoreDefaultRoutes(flag.InterfaceID, flag.Original)
 		if err == nil {
-			if restoreErr := restoreIPv6RouterDiscovery(ops, flag); restoreErr != nil && !ipv6InterfaceMissing(restoreErr) {
+			if restoreErr := restoreIPv6RouterDiscovery(ops, flag); restoreErr != nil {
 				kept = append(kept, flag)
-				errs = append(errs, restoreErr)
+				if !ipv6InterfaceMissing(restoreErr) {
+					errs = append(errs, restoreErr)
+				}
 			}
 			continue
 		}

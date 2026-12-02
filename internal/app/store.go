@@ -37,35 +37,11 @@ func (s Store) Save(b Backup) error {
 		// to restore, the backup list and the cleanup guard.
 		return errors.New("无效备份标识")
 	}
-	if err := os.MkdirAll(s.Root, 0700); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
-	name := filepath.Join(s.Root, b.ID+".json")
-	f, err := os.CreateTemp(s.Root, ".backup-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err = f.Chmod(0600); err == nil {
-		_, err = f.Write(raw)
-	}
-	if err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return storage.ReplaceFile(tmp, name)
+	return storage.WritePrivateFileAtomic(filepath.Join(s.Root, b.ID+".json"), raw)
 }
 
 func (s Store) List() ([]Backup, error) {

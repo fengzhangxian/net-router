@@ -448,3 +448,92 @@ func TestManagedDNSRuntimeLifecycle(t *testing.T) {
 	}
 	rebound.Close()
 }
+
+func TestManagedDNSRuntimeUnretiresOnDifferentAddressStartFailure(t *testing.T) {
+	root := t.TempDir()
+	r := runtimeTestPolicy()
+	settings := r.appSettings
+	settings.ManagedDNS.ListenAddress = runtimeTestFreeAddress(t)
+	t.Cleanup(func() { _ = stopManagedDNSRuntime(root) })
+
+	first, err := ensureManagedDNSRuntime(root, settings, r.rules, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked, bindErr := net.Listen("tcp", "127.0.0.1:0")
+	if bindErr != nil {
+		t.Fatal(bindErr)
+	}
+	defer blocked.Close()
+
+	failedSettings := settings
+	failedSettings.ManagedDNS.ListenAddress = blocked.Addr().String()
+	if _, failErr := ensureManagedDNSRuntime(root, failedSettings, r.rules, ""); failErr == nil {
+		t.Fatal("occupied replacement listener succeeded")
+	}
+	// The retained listener must be unretired so its policy check still passes.
+	ctx, _, _ := first.publicationPolicy(context.Background())
+	check, ok := ctx.Value(managedDNSPolicyContextKey{}).(func() error)
+	if !ok {
+		t.Fatal("missing policy check in context")
+	}
+	if err := check(); err != nil {
+		t.Fatalf("retained listener remained retired after failed replacement: %v", err)
+	}
+}
+
+func TestManagedDNSRuntimePrepareRootsFiltersIPv4Response(t *testing.T) {
+	r := runtimeTestPolicy()
+	var published []managedDNSAnswer
+	r.exchangeUpstream = func(_ context.Context, wire []byte, _ string) ([]byte, error) {
+		var req dnsmessage.Message
+		if err := req.Unpack(wire); err != nil {
+			return nil, err
+		}
+		name := req.Questions[0].Name
+		resp := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: req.ID, Response: true, RecursionDesired: true, RecursionAvailable: true},
+			Questions: req.Questions,
+			Answers: []dnsmessage.Resource{
+				managedTestA(name.String(), [4]byte{203, 0, 113, 55}, 120),
+				// RRSIG (type 46) must be stripped by managedDNSIPv4Response before managedDNSAddresses.
+				{Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.Type(46), Class: dnsmessage.ClassINET, TTL: 120}, Body: &dnsmessage.UnknownResource{Type: dnsmessage.Type(46), Data: []byte{1, 2}}},
+			},
+		}
+		return resp.Pack()
+	}
+	r.publishBatch = func(_ context.Context, _ []RouteRule, answers []managedDNSAnswer, _ AppSettings) (managedDNSBatchResult, error) {
+		published = append(published, answers...)
+		return managedDNSBatchResult{}, nil
+	}
+	if err := r.prepareRoots(network.Snapshot{}); err != nil {
+		t.Fatalf("prepareRoots failed on DNSSEC-signed response: %v", err)
+	}
+	if len(published) != 1 || len(published[0].addresses) != 1 || published[0].ttl != 120*time.Second {
+		t.Fatalf("published=%+v, want 1 answer with ttl=120s", published)
+	}
+}
+
+func TestManagedDNSRuntimeStopRetiresAndCloses(t *testing.T) {
+	root := t.TempDir()
+	r := runtimeTestPolicy()
+	settings := r.appSettings
+	settings.ManagedDNS.ListenAddress = runtimeTestFreeAddress(t)
+	active, err := ensureManagedDNSRuntime(root, settings, r.rules, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, _, _ := active.publicationPolicy(context.Background())
+	check := ctx.Value(managedDNSPolicyContextKey{}).(func() error)
+	if err := stopManagedDNSRuntime(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil {
+		t.Fatal("stopped runtime did not retire policy")
+	}
+	rebound, err := net.Listen("tcp", settings.ManagedDNS.ListenAddress)
+	if err != nil {
+		t.Fatalf("stopped runtime leaked listener: %v", err)
+	}
+	rebound.Close()
+}

@@ -88,6 +88,10 @@ func (b *circuitBreaker) success() {
 	b.lastError = nil
 }
 
+func (b *circuitBreaker) reset() {
+	b.success()
+}
+
 func (b *circuitBreaker) failure(err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

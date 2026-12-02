@@ -98,6 +98,10 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 	main.Draw(func(p *ui.Painter, r ui.Rect) { drawAmbient(p, r, vibrant, a.overlayAlpha()) })
 	main.Children(func() {
 		a.topBar(c, bar)
+		var settingsIssues []settingsIssue
+		if a.page == pageSettings {
+			settingsIssues = a.settingsValidation()
+		}
 		ui.Row(c).FillWidth().Shrink(0).Padding(18, padding, 0).Gap(12).
 			AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Width(3).Height(24).Radius(2).
@@ -108,7 +112,7 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 				ui.Text(c, pageSubtitle(a.page)).FontSize(12).TextColor(muted).SingleLine()
 			})
 			if a.page == pageSettings {
-				issues := a.settingsValidation()
+				issues := settingsIssues
 				dirty := a.settingsDirtyGiven(issues)
 				if dirty {
 					label, color := "未保存更改", warning
@@ -137,9 +141,9 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 		a.applyStatusBar(c)
 		if fixedListPage(a.page) {
 			// 规则列表页固定占满剩余高度，由表格内部滚动；页面本身不滚动。
-			ui.Column(c).Grow(1).FillWidth().MinHeight(0).Padding(16, padding, 0).Children(func() { a.pageBody(c) })
+			ui.Column(c).Grow(1).FillWidth().MinHeight(0).Padding(16, padding, 0).Children(func() { a.pageBody(c, settingsIssues) })
 		} else {
-			adaptivePageBody(c, func() { a.pageBody(c) })
+			adaptivePageBody(c, func() { a.pageBody(c, settingsIssues) })
 		}
 		a.statusBar(c)
 	})
@@ -149,7 +153,7 @@ func fixedListPage(page int) bool {
 	return page == pagePrograms || page == pageDomainRouting || page == pageRules || page == pageDiagnostics
 }
 
-func (a *App) pageBody(c *ui.Context) {
+func (a *App) pageBody(c *ui.Context, settingsIssues []settingsIssue) {
 	switch a.page {
 	case pageOverview:
 		a.overview(c)
@@ -168,7 +172,7 @@ func (a *App) pageBody(c *ui.Context) {
 	case pageDNS:
 		a.dnsPage(c)
 	case pageSettings:
-		a.settings(c)
+		a.settingsWithIssues(c, settingsIssues)
 	}
 }
 
@@ -556,19 +560,23 @@ func (a *App) diagnostics(c *ui.Context) {
 }
 
 func (a *App) settings(c *ui.Context) {
+	a.settingsWithIssues(c, a.settingsValidation())
+}
+
+func (a *App) settingsWithIssues(c *ui.Context, issues []settingsIssue) {
 	ui.Scroll(c).Fill().Children(func() {
 		ui.Column(c).FillWidth().Gap(14).Children(func() {
-			a.settingsSummary(c, a.settingsValidation())
+			a.settingsSummary(c, issues)
 			a.appearanceCard(c)
 			a.configurationHistoryCard(c)
 			left := []func(*ui.Context){
-				a.settingsStartupCard,
-				a.settingsNetworkCard,
+				func(c *ui.Context) { a.settingsStartupCard(c, issues) },
+				func(c *ui.Context) { a.settingsNetworkCardWithIssues(c, issues) },
 				a.settingsBackupCard,
 			}
 			right := []func(*ui.Context){
-				a.settingsFlClashCard,
-				a.settingsSubscriptionCard,
+				func(c *ui.Context) { a.settingsFlClashCard(c, issues) },
+				func(c *ui.Context) { a.settingsSubscriptionCard(c, issues) },
 				a.settingsFallbackCard,
 				a.settingsAboutCard,
 			}
@@ -590,14 +598,13 @@ func (a *App) settings(c *ui.Context) {
 				render(right[3:])
 			}
 			if a.showAdvanced {
-				a.advancedSettings(c)
+				a.advancedSettings(c, issues)
 			}
 		})
 	})
 }
 
-func (a *App) settingsStartupCard(c *ui.Context) {
-	issues := a.settingsValidation()
+func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconPower, "启动与网卡名称", "开机应用、界面显示名与无线自动连接", func() {
 		if ui.Checkbox(c, &a.startupEnabled, "登录 Windows 后自动应用 Net Router 方案").
 			Tooltip("通过计划任务在登录时应用当前已保存的方案").
@@ -630,8 +637,7 @@ func (a *App) settingsStartupCard(c *ui.Context) {
 	})
 }
 
-func (a *App) settingsFlClashCard(c *ui.Context) {
-	issues := a.settingsValidation()
+func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconPlug, "FlClash 控制接口", "留空自动检测本机设置", func() {
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.End).Children(func() {
 			settingsInput(c, &a.controllerURL, "控制器地址", "http://127.0.0.1:9090", 0, settingsIssueFor(issues, "controllerURL"))
@@ -648,8 +654,7 @@ func (a *App) settingsFlClashCard(c *ui.Context) {
 	})
 }
 
-func (a *App) settingsSubscriptionCard(c *ui.Context) {
-	issues := a.settingsValidation()
+func (a *App) settingsSubscriptionCard(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconCloud, "订阅与配置覆盖", "定时拉取并用界面规则重新生成运行配置", func() {
 		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.End).Children(func() {
 			ui.Checkbox(c, &a.autoUpdateSubscription, "定时更新订阅")
@@ -676,7 +681,10 @@ func (a *App) settingsFallbackCard(c *ui.Context) {
 }
 
 func (a *App) settingsNetworkCard(c *ui.Context) {
-	issues := a.settingsValidation()
+	a.settingsNetworkCardWithIssues(c, a.settingsValidation())
+}
+
+func (a *App) settingsNetworkCardWithIssues(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconShield, "网络参数", "DNS、转发与 IPv6 保护", func() {
 		ui.Checkbox(c, &a.protectProxyEgress, "关闭有线网卡 IPv4 转发").
 			Tooltip("保护代理出口，避免内核出站再次进入 TUN")
@@ -1101,8 +1109,7 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 	})
 }
 
-func (a *App) advancedSettings(c *ui.Context) {
-	issues := a.settingsValidation()
+func (a *App) advancedSettings(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconSliders, "TUN 参数", "留空沿用源配置，保存并应用后生效", func() {
 		ui.Row(c).FillWidth().Gap(10).Children(func() {
 			settingsInput(c, &a.tunMTU, "TUN MTU", "1452", 180, settingsIssueFor(issues, "tunMTU"))
