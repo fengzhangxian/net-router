@@ -50,13 +50,13 @@ func acceptancePages() []acceptancePageCase {
 	pages[pageRules].PrimaryLabels = []string{"预览变更"}
 	pages[pageDiagnostics].PrimaryLabels = []string{"刷新拓扑", "查询实际线路"}
 	pages[pageNetworkDiagnostics].PrimaryTexts = []string{"运行诊断"}
-	pages[pageDNS].PrimaryLabels = []string{"保存并应用 DNS"}
+	pages[pageDNS].PrimaryTexts = []string{"保存并应用 DNS"}
 	pages[pageSettings].PrimaryTexts = []string{"保存设置"}
 	pages[pageOverview].MinCards = 3
 	pages[pageDualNetwork].MinCards = 3
 	pages[pageNetworkDiagnostics].MinCards = 4
 	pages[pageDNS].MinCards = 3
-	pages[pageSettings].MinCards = 8
+	pages[pageSettings].MinCards = 3
 	return pages
 }
 

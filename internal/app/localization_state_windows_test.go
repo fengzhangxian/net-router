@@ -111,7 +111,7 @@ func TestIPv6GuardDetailIgnoresLocalizedStatus(t *testing.T) {
 	}
 	for _, text := range []string{"已移除", "已阻止", "discovery disabled", "beliebiger Text"} {
 		a.ipv6GuardStatus = text
-		if got := a.ipv6GuardDetail(); got != "已关闭 IPv6 路由发现，系统不会再安装默认路由" {
+		if got := a.ipv6GuardDetail(); got != "已关闭路由发现" {
 			t.Fatalf("%q: %s", text, got)
 		}
 	}

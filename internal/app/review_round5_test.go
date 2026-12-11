@@ -108,7 +108,7 @@ func TestSubscriptionSourceCanBeEdited(t *testing.T) {
 	if len(app.subscriptions) != 1 || app.subscriptions[0].URL != "https://new.example/sub" {
 		t.Fatalf("edit did not replace the source: %+v", app.subscriptions)
 	}
-	if app.subscriptionEditing != -1 || app.subscriptionFormURL != "" {
+	if app.subscriptionEditingID != "" || app.subscriptionFormURL != "" {
 		t.Fatal("edit state was not cleared")
 	}
 }

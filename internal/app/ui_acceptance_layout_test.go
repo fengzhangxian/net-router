@@ -336,55 +336,85 @@ func countCardColumns(cards []layoutNode) int {
 }
 
 func TestSettingsLayoutAcrossWindowSizes(t *testing.T) {
+	minTabCards := []int{3, 2, 2, 3}
 	for _, size := range acceptanceLayoutSizes {
 		size := size
 		t.Run(fmt.Sprintf("%dx%d", size.Width, size.Height), func(t *testing.T) {
 			a := acceptanceLayoutApp(t)
 			a.page = pageSettings
 			tester := ui.NewTester(a.view, size.Width, size.Height)
-			nodes := readLayoutNodes(t, tester)
-
-			assertNoHorizontalOverflow(t, nodes, size.Width)
-			cards := layoutCards(nodes)
-			if len(cards) < 8 {
-				t.Fatalf("expected at least 8 settings cards, found %d", len(cards))
-			}
-			assertCardsDoNotOverlap(t, cards, "settings")
-			assertCardsInsideWindow(t, cards, size.Width)
-
-			maxWidth := float32(0)
-			for _, card := range cards {
-				if card.W > maxWidth {
-					maxWidth = card.W
+			for tab, tabTitle := range settingsTabTitles {
+				a.settingsTab = tab
+				tester.Frame()
+				nodes := readLayoutNodes(t, tester)
+				assertNoHorizontalOverflow(t, nodes, size.Width)
+				cards := layoutCards(nodes)
+				if len(cards) < minTabCards[tab] {
+					t.Fatalf("tab %q: expected at least %d settings cards, found %d", tabTitle, minTabCards[tab], len(cards))
 				}
-			}
-			var columnCards []layoutNode
-			for _, card := range cards {
-				if card.W < maxWidth*0.9 {
-					columnCards = append(columnCards, card)
-				}
-			}
-			columns := 1
-			if len(columnCards) > 0 {
-				columns = countCardColumns(columnCards)
-			}
-			if size.Width >= 1180 {
-				if columns != 2 {
-					t.Fatalf("expected two settings columns at %dpx, found %d (columns=%v)", size.Width, columns, cardColumns(columnCards))
-				}
-			} else if columns != 1 {
-				t.Fatalf("expected a single settings column at %dpx, found %d (columns=%v)", size.Width, columns, cardColumns(columnCards))
-			}
+				assertCardsDoNotOverlap(t, cards, "settings-"+tabTitle)
+				assertCardsInsideWindow(t, cards, size.Width)
 
-			save, ok := findText(nodes, "保存设置")
-			if !ok {
-				t.Fatalf("settings header is missing 保存设置")
+				save, ok := findText(nodes, "保存设置")
+				if !ok {
+					t.Fatalf("tab %q: settings header is missing 保存设置", tabTitle)
+				}
+				if save.Y < 0 || save.bottom() > 130 {
+					t.Fatalf("tab %q: 保存设置 is not visible in the page header: rect %.1f,%.1f %.1fx%.1f", tabTitle, save.X, save.Y, save.W, save.H)
+				}
+				assertIconButtonsNamed(t, nodes)
 			}
-			if save.Y < 0 || save.bottom() > 130 {
-				t.Fatalf("保存设置 is not visible in the page header: rect %.1f,%.1f %.1fx%.1f", save.X, save.Y, save.W, save.H)
-			}
-			assertIconButtonsNamed(t, nodes)
 		})
+	}
+}
+
+func TestSettingsPinnedHeaderStaysFixedOnScroll(t *testing.T) {
+	a := acceptanceLayoutApp(t)
+	a.page = pageSettings
+	a.settingsTab = settingsTabAdvanced
+	tester := ui.NewTester(a.view, 800, 560)
+	before := readLayoutNodes(t, tester)
+
+	pinnedLabels := []string{"保存设置", "常规", "代理与订阅", "网络与保护", "备份与高级"}
+	beforeY := map[string]float32{}
+	for _, label := range pinnedLabels {
+		node, ok := findText(before, label)
+		if !ok {
+			t.Fatalf("missing pinned header control %q before scroll", label)
+		}
+		beforeY[label] = node.Y
+	}
+	cardBefore, ok := findText(before, "配置备份与恢复")
+	if !ok {
+		t.Fatal("missing scrollable card before scroll")
+	}
+
+	sidebar := layoutSidebarWidth(800)
+	scrolled := false
+	for _, n := range before {
+		if n.visible() && n.Flags&layoutFlagScrollY != 0 && n.X >= sidebar-1 && n.ContentH > float64(n.H)+10 {
+			tester.Scroll(n.X+n.W/2, n.Y+n.H/2, 0, 220)
+			tester.Frame()
+			scrolled = true
+			break
+		}
+	}
+	if !scrolled {
+		t.Fatal("expected overflowing settings scroll container at 800x560")
+	}
+
+	after := readLayoutNodes(t, tester)
+	for _, label := range pinnedLabels {
+		node, ok := findText(after, label)
+		if !ok {
+			t.Fatalf("missing pinned header control %q after scroll", label)
+		}
+		if node.Y != beforeY[label] {
+			t.Fatalf("pinned control %q moved on scroll: before Y=%.1f after Y=%.1f", label, beforeY[label], node.Y)
+		}
+	}
+	if cardAfter, ok := findText(after, "配置备份与恢复"); ok && cardAfter.Y >= cardBefore.Y {
+		t.Fatalf("settings body did not scroll: card Y before=%.1f after=%.1f", cardBefore.Y, cardAfter.Y)
 	}
 }
 

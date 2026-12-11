@@ -220,7 +220,10 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 	var canonical RuleEditSnapshot
 	var canonicalErr error
 	cleanupWarning := ""
+	var loadedScheme *DesktopScheme
+	var loadedSchemeErr error
 	if applyErr == nil {
+		loadedScheme, loadedSchemeErr = a.schemeStore.Load()
 		canonical, canonicalErr = loadPersistedRuleEditSnapshot(a.ruleEditRoot())
 		if deleteErr := (RuleDraftStore{Root: a.ruleEditRoot()}).Delete(); deleteErr != nil {
 			// Do not silently leave a stale draft that a restart could apply
@@ -314,7 +317,15 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 		// 应用成功后草稿已清空，预览面板没有内容可展示。必须一并收起，
 		// 否则"预览变更"按钮会因没有待应用变更而禁用，面板无法关闭。
 		a.rulePreviewOpen = false
-		if loadedScheme, schemeErr := a.schemeStore.Load(); schemeErr == nil {
+		a.cancelSubscriptionEdit()
+		if primary := primarySubscriptionSource(a.subscriptions); primary != nil {
+			a.subscriptionURL = primary.URL
+			a.source = primary.ProfileSource
+		} else {
+			a.subscriptionURL = ""
+			a.source = ""
+		}
+		if loadedSchemeErr == nil && loadedScheme != nil {
 			a.scheme = loadedScheme
 		}
 		if applied {
@@ -342,11 +353,7 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 			}
 		}
 	}
-	if a.win != nil {
-		a.win.Update(finish)
-	} else {
-		finish()
-	}
+	a.postUI(finish)
 }
 
 // applyRuleDraftLocked commits the draft and runs one configuration sync. It
@@ -387,7 +394,8 @@ func (a *App) applyRuleDraftLocked(snapshot, base RuleEditSnapshot, forceFetch b
 	} else {
 		result, err = a.synchronizeSavedSchemeLocked(forceFetch, true)
 	}
-	applyErr := configurationApplyError(result, err, profileConfigured(*scheme))
+	settings, _ := a.appSettingsStore.Load()
+	applyErr := configurationApplyError(result, err, proxyCoreActive(settings, *scheme))
 	if applyErr != nil {
 		// The network did not take the new rules. Restore the previous rule
 		// files while the runner is still held, then keep the draft for retry.

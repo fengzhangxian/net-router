@@ -10,7 +10,20 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"sync"
 	"time"
+)
+
+type cachedBackupEntry struct {
+	size    int64
+	modTime int64
+	valid   bool
+	backup  Backup
+}
+
+var (
+	backupInventoryCacheMu sync.Mutex
+	backupInventoryCache   = make(map[string]cachedBackupEntry)
 )
 
 // backupFileNamePattern matches the "<timestamp>.json" names Backup records use.
@@ -41,7 +54,12 @@ func (s Store) Save(b Backup) error {
 	if err != nil {
 		return err
 	}
-	return storage.WritePrivateFileAtomic(filepath.Join(s.Root, b.ID+".json"), raw)
+	path := filepath.Join(s.Root, b.ID+".json")
+	err = storage.WritePrivateFileAtomic(path, raw)
+	backupInventoryCacheMu.Lock()
+	delete(backupInventoryCache, path)
+	backupInventoryCacheMu.Unlock()
+	return err
 }
 
 func (s Store) List() ([]Backup, error) {
@@ -60,7 +78,7 @@ func (s Store) Inventory() ([]Backup, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	out := []Backup{}
+	out := make([]Backup, 0, len(files))
 	skipped := 0
 	for _, file := range files {
 		name := file.Name()
@@ -69,7 +87,22 @@ func (s Store) Inventory() ([]Backup, int, error) {
 		if !backupFileNamePattern.MatchString(name) {
 			continue
 		}
-		raw, readErr := os.ReadFile(filepath.Join(s.Root, name))
+		fullPath := filepath.Join(s.Root, name)
+		info, infoErr := file.Info()
+		if infoErr == nil {
+			backupInventoryCacheMu.Lock()
+			cached, hit := backupInventoryCache[fullPath]
+			backupInventoryCacheMu.Unlock()
+			if hit && cached.size == info.Size() && cached.modTime == info.ModTime().UnixNano() {
+				if cached.valid {
+					out = append(out, cached.backup)
+				} else {
+					skipped++
+				}
+				continue
+			}
+		}
+		raw, readErr := os.ReadFile(fullPath)
 		if readErr != nil {
 			logging.AppendRuntimeLog(s.Root, "跳过无法读取的备份："+name+"："+readErr.Error())
 			skipped++
@@ -80,13 +113,31 @@ func (s Store) Inventory() ([]Backup, int, error) {
 		// backup list all rely on every healthy entry staying visible.
 		if err = json.Unmarshal(raw, &b); err != nil {
 			logging.AppendRuntimeLog(s.Root, "跳过损坏的备份："+name)
+			if infoErr == nil {
+				backupInventoryCacheMu.Lock()
+				backupInventoryCache[fullPath] = cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: false}
+				backupInventoryCacheMu.Unlock()
+			}
 			skipped++
 			continue
 		}
 		if b.Version != 1 || b.ID+".json" != name {
 			logging.AppendRuntimeLog(s.Root, "跳过标识不匹配的备份："+name)
+			if infoErr == nil {
+				backupInventoryCacheMu.Lock()
+				backupInventoryCache[fullPath] = cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: false}
+				backupInventoryCacheMu.Unlock()
+			}
 			skipped++
 			continue
+		}
+		if infoErr == nil {
+			backupInventoryCacheMu.Lock()
+			if len(backupInventoryCache) > 2048 {
+				backupInventoryCache = make(map[string]cachedBackupEntry)
+			}
+			backupInventoryCache[fullPath] = cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: true, backup: b}
+			backupInventoryCacheMu.Unlock()
 		}
 		out = append(out, b)
 	}

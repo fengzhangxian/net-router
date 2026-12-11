@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,15 @@ const (
 	barHeight   = 46
 	sideWidth   = 238
 	pagePadding = 26
+)
+
+// 统一字号阶梯：全应用仅使用 5 档字号，保持跨页面视觉一致。
+const (
+	fontCaption float32 = 11 // 辅助标签、徽章、时间戳、表单字段名
+	fontSmall   float32 = 12 // 次要正文、路径、状态栏、说明与紧凑表格
+	fontBody    float32 = 13 // 默认正文、按钮、输入框、侧栏导航
+	fontHeading float32 = 15 // 卡片标题、品牌名
+	fontTitle   float32 = 20 // 页面标题、概览大数值
 )
 
 // skin 是一套界面皮肤：强调色、文字色与背景层次。
@@ -108,6 +118,11 @@ var (
 
 	sidebarTop    ui.Color
 	sidebarBottom ui.Color
+
+	activeSkinID          string
+	cachedThemeSkinID     string
+	cachedThemeHighC      bool
+	cachedTheme           *ui.Theme
 )
 
 func init() { applySkin(skins[0]) }
@@ -156,6 +171,7 @@ func skinByID(id string) skin {
 
 // applySkin 把皮肤颜色写入包级变量，供本帧的视图与绘制使用。
 func applySkin(item skin) {
+	activeSkinID = item.ID
 	ink, muted = item.Ink, item.Muted
 	teal, cyan, blue = item.Accent, item.Accent2, item.Blue
 	warning, danger, deep = item.Warning, item.Danger, item.Deep
@@ -176,8 +192,12 @@ func applySkin(item skin) {
 	sidebarTop, sidebarBottom = item.SidebarTop, item.SidebarBottom
 }
 
-// appTheme 返回当前皮肤对应的 MyGo 主题。
+// appTheme 返回当前皮肤对应的 MyGo 主题（按皮肤与高对比度模式缓存，避免每帧分配）。
 func appTheme() *ui.Theme {
+	hc := highContrastRendering.Load()
+	if cachedTheme != nil && cachedThemeSkinID == activeSkinID && cachedThemeHighC == hc {
+		return cachedTheme
+	}
 	theme := *ui.DarkTheme()
 	theme.Accent = teal
 	theme.AccentHover = accentHover
@@ -200,8 +220,12 @@ func appTheme() *ui.Theme {
 	theme.Scrollbar = cyan.Alpha(0.35)
 	theme.ScrollbarWidth = 8
 	theme.Radius = 10
-	theme.FontSize = 14
-	return &theme
+	theme.Font = "Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI, sans-serif"
+	theme.FontSize = fontBody
+	cachedTheme = &theme
+	cachedThemeSkinID = activeSkinID
+	cachedThemeHighC = hc
+	return cachedTheme
 }
 
 // 线性图标：统一 20×20 描边风格，颜色跟随 TextColor。
@@ -271,12 +295,12 @@ func topologyLegend(c *ui.Context, count, page, pages int) {
 		for _, item := range items[start:end] {
 			ui.Row(c).Shrink(0).Gap(4).AlignItems(ui.Center).Label("拓扑图例：" + item.label).Tooltip(item.hint).Children(func() {
 				ui.Icon(c, item.icon).Size(14, 14).TextColor(teal)
-				ui.Text(c, item.label).FontSize(11).TextColor(muted).SingleLine().Shrink(0)
+				ui.Text(c, item.label).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
 			})
 		}
 	}
 	counter := func() {
-		ui.Text(c, fmt.Sprintf("%d 条 · %d/%d 页", count, page, pages)).FontSize(11).TextColor(blue).
+		ui.Text(c, fmt.Sprintf("%d 条 · %d/%d 页", count, page, pages)).FontSize(fontCaption).TextColor(blue).
 			SingleLine().Shrink(0).Label("拓扑条目统计").Tooltip("活动连接 · 动态刷新")
 	}
 	ui.Column(c).FillWidth().Shrink(0).Gap(6).Children(func() {
@@ -334,17 +358,16 @@ func readableChromeAlpha(alpha float32) float32 {
 
 // scheduleAppearanceSave 在拖动结束后保存一次外观设置，避免每一步都写文件。
 func (a *App) scheduleAppearanceSave() {
-	if a.appearanceSaving {
+	if !a.appearanceSaving.CompareAndSwap(false, true) {
 		return
 	}
-	a.appearanceSaving = true
 	time.AfterFunc(350*time.Millisecond, func() {
-		if a.win == nil {
-			a.appearanceSaving = false
+		if a.isQuitting() || a.win == nil {
+			a.appearanceSaving.Store(false)
 			return
 		}
-		a.win.Update(func() {
-			a.appearanceSaving = false
+		a.postUI(func() {
+			a.appearanceSaving.Store(false)
 			a.persistAppearance()
 		})
 	})
@@ -366,25 +389,18 @@ func (a *App) setHighContrastBackground(enabled bool) {
 	a.persistAppearance()
 }
 
-// appearanceCard 提供皮肤切换与毛玻璃透明度调节。
+// appearanceCard 提供皮肤切换、透明度、高对比与表格密度设置。
 func (a *App) appearanceCard(c *ui.Context) {
-	vibrant := c.Vibrancy()
-	cardIcon(c, iconSliders, "外观", "选择皮肤，并拖动滑块调整内容区覆盖层的透明度：0% 完全透出桌面，100% 为纯色背景。", func() {
-		contrast := a.highContrastBackground()
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
-				a.setHighContrastBackground(contrast)
-			}
-			ui.Text(c, "提高卡片、输入框与状态条的不透明度，不缩小透明度滑块范围。").FontSize(11).TextColor(muted)
-		})
+	cardIcon(c, iconSliders, "外观", "", func() {
 		a.skinChips(c)
-		ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
-			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Width(360)
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "透明度").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
+			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Grow(1).MinWidth(140)
 			if slider.Changed() {
 				a.scheduleAppearanceSave()
 			}
-			ui.Text(c, fmt.Sprintf("%d%%", int(a.uiOpacity*100+0.5))).Width(54).Bold().TextColor(teal)
-			ui.Button(c, "恢复默认").OnClick(func() {
+			ui.Text(c, fmt.Sprintf("%d%%", int(a.uiOpacity*100+0.5))).Width(44).Bold().TextColor(teal).SingleLine().Shrink(0)
+			ui.Button(c, "恢复默认").Shrink(0).OnClick(func() {
 				a.uiOpacity = defaultOverlayOpacity
 				a.uiTheme = defaultSkinID
 				a.tableDensity = defaultTableDensity
@@ -394,34 +410,29 @@ func (a *App) appearanceCard(c *ui.Context) {
 				a.persistAppearance()
 			})
 		})
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "表格密度").FontSize(11).TextColor(muted)
-			for _, option := range []struct{ id, label string }{
-				{tableDensityCompact, "紧凑"},
-				{tableDensityComfortable, "舒适"},
-			} {
-				option := option
-				active := a.effectiveTableDensity() == option.id
-				button := ui.Button(c, option.label).Height(28).Radius(8)
-				if active {
-					button.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
-				} else {
-					button.OnClick(func() { a.setTableDensity(option.id) })
-				}
+		contrast := a.highContrastBackground()
+		ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
+			if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
+				a.setHighContrastBackground(contrast)
 			}
-			ui.Text(c, "同时应用于规则、路由和诊断列表。").FontSize(11).TextColor(muted)
-		})
-		note := "当前系统已启用毛玻璃材质，透明度同时决定玻璃的透出程度。"
-		if !vibrant {
-			note = "当前系统未启用毛玻璃材质，透明度只调整背景的深浅层次。"
-		}
-		ui.Text(c, note).FontSize(11).TextColor(muted)
-		if a.uiOpacity < 0.4 {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				statusLed(c, warning, 5)
-				ui.Text(c, "透明度过低时，浅色桌面或亮色窗口下文字可能难以辨认。").FontSize(11).TextColor(warning)
+			ui.Box(c).Grow(1)
+			ui.Row(c).Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "表格密度").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
+				for _, option := range []struct{ id, label string }{
+					{tableDensityCompact, "紧凑"},
+					{tableDensityComfortable, "舒适"},
+				} {
+					option := option
+					active := a.effectiveTableDensity() == option.id
+					button := ui.Button(c, option.label).Height(28).Radius(8)
+					if active {
+						button.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
+					} else {
+						button.OnClick(func() { a.setTableDensity(option.id) })
+					}
+				}
 			})
-		}
+		})
 	})
 }
 
@@ -457,7 +468,7 @@ func (a *App) skinChips(c *ui.Context) {
 				if active {
 					color = item.Accent
 				}
-				ui.Text(c, item.Name).FontSize(12).TextColor(color)
+				ui.Text(c, item.Name).FontSize(fontSmall).TextColor(color)
 			})
 		}
 	})
@@ -476,28 +487,8 @@ var navCaptions = map[int]string{
 	8: "应用",
 }
 
-// pageSubtitle 给每个页面一句操作提示，替换原来固定的通用描述。
+// pageSubtitle is intentionally empty to keep headers crisp without explanatory clutter.
 func pageSubtitle(page int) string {
-	switch page {
-	case pageOverview:
-		return "两条线路的运行状态、一键切换与快速上手。"
-	case pageDualNetwork:
-		return "选择主有线和备用无线，管理订阅源并应用方案。"
-	case pagePrograms:
-		return "按进程决定直连或走代理，可填写完整路径精确匹配。"
-	case pageDomainRouting:
-		return "域名、IP 与网段按规则进入直连或指定代理组。"
-	case pageRules:
-		return "为访问目标指定出口网卡，保存后自动同步路由。"
-	case pageDiagnostics:
-		return "查看实时分流拓扑，查询目标实际使用的线路。"
-	case pageNetworkDiagnostics:
-		return "一键体检、规则模拟、路径测速与 MTU 探测。"
-	case pageDNS:
-		return "分别设置直连与代理节点的解析线路。"
-	case pageSettings:
-		return "启动、控制接口、订阅、网络参数与备份。"
-	}
 	return ""
 }
 
@@ -507,9 +498,13 @@ func (a *App) switchPage(index int) {
 		return
 	}
 	a.page = index
+	a.activePage.Store(int32(index))
+	a.pageScroll.Y = 0
 	if index == pageDiagnostics {
 		a.topologyScroll.Y = 0
-		a.refreshTopology()
+		if !a.proxyCoreDisabled && a.proxyTunnelUp() {
+			a.refreshTopology()
+		}
 	}
 }
 
@@ -576,7 +571,7 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 			icon = navIcons[index]
 		}
 		ui.Icon(c, icon).Size(18, 18).TextColor(color)
-		text := ui.Text(c, title).FontSize(13.5).TextColor(color).SingleLine()
+		text := ui.Text(c, title).FontSize(fontBody).TextColor(color).SingleLine()
 		if active {
 			text.Bold()
 		}
@@ -604,7 +599,7 @@ func connectionPill(c *ui.Context, label string, up bool) {
 		Background(panel).Border(1, line).
 		Tooltip(label + "：" + connectionText(up)).Children(func() {
 		statusLed(c, color, 6)
-		ui.Text(c, label).FontSize(11).TextColor(muted).SingleLine()
+		ui.Text(c, label).FontSize(fontCaption).TextColor(muted).SingleLine()
 	})
 }
 
@@ -622,10 +617,10 @@ func (a *App) modeCard(c *ui.Context) {
 		}).Children(func() {
 		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 			statusLed(c, color, 6)
-			ui.Text(c, "当前模式").FontSize(10).LetterSpacing(0.8).TextColor(muted)
+			ui.Text(c, "当前模式").FontSize(fontCaption).LetterSpacing(0.8).TextColor(muted)
 		})
-		ui.Text(c, mode).FontSize(15).Bold().TextColor(color).SingleLine()
-		ui.Text(c, "最后同步 "+fallbackText(a.lastSync, "尚未同步")).FontSize(10).TextColor(muted).SingleLine()
+		ui.Text(c, mode).FontSize(fontHeading).Bold().TextColor(color).SingleLine()
+		ui.Text(c, "最后同步 "+formatShortSyncTime(a.lastSync)).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(fallbackText(a.lastSync, "尚未同步"))
 	})
 }
 
@@ -674,7 +669,39 @@ func primaryButton(c *ui.Context, label string) ui.Element {
 // emptyState 在列表为空时给出明确引导，避免大片留白。
 func emptyState(c *ui.Context, title, hint string) {
 	ui.Column(c).FillWidth().Shrink(0).Padding(22, 0).Gap(5).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, title).FontSize(12.5).TextColor(muted)
-		ui.Text(c, hint).FontSize(11).TextColor(muted)
+		ui.Text(c, title).FontSize(fontSmall).TextColor(muted)
+		if hint != "" {
+			ui.Text(c, hint).FontSize(fontCaption).TextColor(muted)
+		}
 	})
+}
+
+var (
+	shortSyncTimeMu    sync.Mutex
+	shortSyncTimeRaw   string
+	shortSyncTimeValue string
+)
+
+func formatShortSyncTime(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "尚未同步"
+	}
+	shortSyncTimeMu.Lock()
+	if raw == shortSyncTimeRaw {
+		val := shortSyncTimeValue
+		shortSyncTimeMu.Unlock()
+		return val
+	}
+	shortSyncTimeMu.Unlock()
+
+	formatted := raw
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		formatted = ts.Local().Format("01-02 15:04")
+	}
+	shortSyncTimeMu.Lock()
+	shortSyncTimeRaw = raw
+	shortSyncTimeValue = formatted
+	shortSyncTimeMu.Unlock()
+	return formatted
 }

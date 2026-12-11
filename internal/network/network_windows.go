@@ -21,7 +21,30 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return s, err
 	}
-	byLUID := map[winipcfg.LUID]Adapter{}
+	// Bulk-fetch interface hardware flags and IPv4 interface metrics in two
+	// syscalls instead of O(N) per-adapter LUID.Interface() / LUID.IPInterface()
+	// calls, and index unicast addresses by LUID to avoid O(N*M) scanning.
+	hardwareByLUID := make(map[winipcfg.LUID]bool, len(list))
+	if ifRows, ifErr := winipcfg.GetIfTable2Ex(winipcfg.MibIfEntryNormalWithoutStatistics); ifErr == nil {
+		for i := range ifRows {
+			r := &ifRows[i]
+			hardwareByLUID[r.InterfaceLUID] = r.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0
+		}
+	}
+	ipIfByLUID := make(map[winipcfg.LUID]winipcfg.MibIPInterfaceRow, len(list))
+	if ipRows, ipErr := winipcfg.GetIPInterfaceTable(windows.AF_INET); ipErr == nil {
+		for i := range ipRows {
+			ipIfByLUID[ipRows[i].InterfaceLUID] = ipRows[i]
+		}
+	}
+	addrByLUID := make(map[winipcfg.LUID][]string, len(list))
+	for i := range addresses {
+		ip := &addresses[i]
+		addrByLUID[ip.InterfaceLUID] = append(addrByLUID[ip.InterfaceLUID], netip.PrefixFrom(ip.Address.Addr(), int(ip.OnLinkPrefixLength)).String())
+	}
+
+	s.Adapters = make([]Adapter, 0, len(list))
+	byLUID := make(map[winipcfg.LUID]Adapter, len(list))
 	for _, native := range list {
 		id, err := native.LUID.GUID()
 		if err != nil {
@@ -29,31 +52,39 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 		}
 		a := Adapter{ID: id.String(), Name: native.FriendlyName(), Description: native.Description(), Index: native.IfIndex, LUID: uint64(native.LUID), Up: native.OperStatus == winipcfg.IfOperStatusUp, Metric: native.Ipv4Metric, MTU: native.MTU, Kind: "Virtual"}
 		a.IfType = uint32(native.IfType)
-		device, deviceErr := native.LUID.Interface()
-		hardware := deviceErr == nil && device.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0
+		hardware, hasHardware := hardwareByLUID[native.LUID]
+		if !hasHardware {
+			device, deviceErr := native.LUID.Interface()
+			hardware = deviceErr == nil && device.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0
+		}
 		a.Kind, a.Tunnel, a.Loopback = classifyAdapter(a.IfType, hardware)
-		row, x := native.LUID.IPInterface(windows.AF_INET)
-		if x == nil {
+		if row, ok := ipIfByLUID[native.LUID]; ok {
+			a.Metric = row.Metric
+			a.Automatic = row.UseAutomaticMetric
+		} else if row, x := native.LUID.IPInterface(windows.AF_INET); x == nil {
 			a.Metric = row.Metric
 			a.Automatic = row.UseAutomaticMetric
 		}
-		for _, ip := range addresses {
-			if ip.InterfaceLUID == native.LUID {
-				a.Addresses = append(a.Addresses, netip.PrefixFrom(ip.Address.Addr(), int(ip.OnLinkPrefixLength)).String())
-			}
+		if addrs := addrByLUID[native.LUID]; len(addrs) > 0 {
+			a.Addresses = addrs
+			sort.Strings(a.Addresses)
 		}
 		// Read DNS servers directly from the GetAdaptersAddresses entry instead
 		// of calling native.LUID.DNS() per adapter, which re-enumerates every
 		// adapter in Windows (O(N^2)) and stalls Snapshot() for several seconds.
+		// Preserve Windows' primary/secondary DNS preference order while deduplicating.
+		seenDNS := make(map[string]bool, 4)
 		for dns := native.FirstDNSServerAddress; dns != nil; dns = dns.Next {
 			if ip := dns.Address.IP(); ip != nil {
 				if addr, ok := netip.AddrFromSlice(ip); ok {
-					a.DNS = append(a.DNS, addr.Unmap().String())
+					value := addr.Unmap().String()
+					if !seenDNS[value] {
+						seenDNS[value] = true
+						a.DNS = append(a.DNS, value)
+					}
 				}
 			}
 		}
-		sort.Strings(a.Addresses)
-		sort.Strings(a.DNS)
 		s.Adapters = append(s.Adapters, a)
 		byLUID[native.LUID] = a
 	}
@@ -78,6 +109,54 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 	return s, nil
 }
 
+// IPv6Routes reads only the IPv6 forward table without fetching IPv4 adapter
+// metadata, unicast addresses, or IPv4 routes.
+func (WindowsNetwork) IPv6Routes() ([]Route, error) {
+	rows, err := winipcfg.GetIPForwardTable2(windows.AF_INET6)
+	if err != nil {
+		return nil, err
+	}
+	idCache := make(map[winipcfg.LUID]string, 16)
+	routes := make([]Route, 0, len(rows))
+	for i := range rows {
+		r := &rows[i]
+		id, ok := idCache[r.InterfaceLUID]
+		if !ok {
+			if guid, gErr := r.InterfaceLUID.GUID(); gErr == nil {
+				id = guid.String()
+			}
+			idCache[r.InterfaceLUID] = id
+		}
+		if id == "" {
+			continue
+		}
+		routes = append(routes, Route{
+			InterfaceID: id,
+			LUID:        uint64(r.InterfaceLUID),
+			Prefix:      r.DestinationPrefix.Prefix().String(),
+			NextHop:     r.NextHop.Addr().String(),
+			Metric:      r.Metric,
+			Protocol:    uint32(r.Protocol),
+		})
+	}
+	sortRoutes(routes)
+	return routes, nil
+}
+
+// AdapterUp checks whether a single adapter exists and is operationally up
+// using one direct LUID lookup instead of a full Snapshot().
+func (WindowsNetwork) AdapterUp(id string) (bool, error) {
+	luid, err := ResolveLUID(id)
+	if err != nil {
+		return false, err
+	}
+	row, err := luid.Interface()
+	if err != nil {
+		return false, err
+	}
+	return row.OperStatus == winipcfg.IfOperStatusUp, nil
+}
+
 func snapshotRoutes(rows []winipcfg.MibIPforwardRow2, byLUID map[winipcfg.LUID]Adapter) []Route {
 	routes := make([]Route, 0, len(rows))
 	for _, r := range rows {
@@ -92,10 +171,17 @@ func snapshotRoutes(rows []winipcfg.MibIPforwardRow2, byLUID map[winipcfg.LUID]A
 
 func sortRoutes(routes []Route) {
 	sort.Slice(routes, func(i, j int) bool {
-		if routes[i].Key() == routes[j].Key() {
-			return routes[i].Metric < routes[j].Metric
+		a, b := &routes[i], &routes[j]
+		if a.InterfaceID != b.InterfaceID {
+			return a.InterfaceID < b.InterfaceID
 		}
-		return routes[i].Key() < routes[j].Key()
+		if a.Prefix != b.Prefix {
+			return a.Prefix < b.Prefix
+		}
+		if a.NextHop != b.NextHop {
+			return a.NextHop < b.NextHop
+		}
+		return a.Metric < b.Metric
 	})
 }
 

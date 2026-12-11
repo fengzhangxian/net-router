@@ -348,13 +348,24 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 		previousByKey[managedPhysicalKey(route)] = route
 	}
 	if preserveProxyRoutes {
+		desiredPrefixes := make(map[string]bool, len(desired))
+		for _, route := range desired {
+			desiredPrefixes[route.Prefix] = true
+		}
 		for _, route := range previous.Routes {
 			if route.Scope == "proxy" || route.Scope == "" {
 				if route.Scope == "" {
 					route.Scope = "proxy"
 				}
+				// Only keep an earlier proxy route when its interface is still up,
+				// the route still exists in Windows, and no current access rule
+				// has claimed that prefix on another adapter.
+				if desiredPrefixes[route.Prefix] || !routeInSnapshot(snapshot, route) || !adapterCarriesTraffic(snapshot, route.InterfaceID) {
+					continue
+				}
 				desired = append(desired, route)
 				desiredByKey[managedPhysicalKey(route)] = route
+				desiredPrefixes[route.Prefix] = true
 			}
 		}
 	}
@@ -460,10 +471,36 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 		})
 		managed = append(managed, route)
 	}
-	if err := saveProxyRouteState(statePath, managed, conflictKeys...); err != nil {
-		return warnings, rollback(fmt.Errorf("保存专用路由状态失败：%w", err))
+	if !previous.ConflictHistoryInitialized || !managedRouteListsEqual(previous.Routes, managed) || !stringSlicesEqual(previous.Conflicts, conflictKeys) {
+		if err := saveProxyRouteState(statePath, managed, conflictKeys...); err != nil {
+			return warnings, rollback(fmt.Errorf("保存专用路由状态失败：%w", err))
+		}
 	}
 	return warnings, nil
+}
+
+func managedRouteListsEqual(a, b []ManagedNetworkRoute) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func EnsureManagedRoutes(dataRoot string, snapshot network.Snapshot) (int, error) {
@@ -694,11 +731,13 @@ func resolveDirectExclusions(snapshot network.Snapshot, extra string, lookup fun
 	if err != nil {
 		return prefixes, []string{err.Error()}
 	}
+	useCache := lookup == nil
 	if lookup == nil {
 		lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		}
 	}
+	var domainHosts []string
 	for _, entry := range strings.Split(entries, "\n") {
 		if entry == "" {
 			continue
@@ -707,22 +746,87 @@ func resolveDirectExclusions(snapshot network.Snapshot, extra string, lookup fun
 			prefixes = append(prefixes, prefix.String())
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		addresses, err := lookup(ctx, entry)
-		cancel()
-		count := 0
-		for _, address := range addresses {
-			if usableDirectAddress(address) {
-				address = address.WithZone("").Unmap()
-				prefixes = append(prefixes, netip.PrefixFrom(address, address.BitLen()).String())
-				count++
-			}
+		domainHosts = append(domainHosts, entry)
+	}
+	if len(domainHosts) > 0 {
+		type hostResult struct {
+			prefixes []string
+			warning  string
 		}
-		if err != nil || count == 0 {
-			warnings = append(warnings, fmt.Sprintf("额外直连排除：域名 %s 解析失败", entry))
+		results := make([]hostResult, len(domainHosts))
+		var wg sync.WaitGroup
+		for i, host := range domainHosts {
+			i, host := i, host
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var addresses []netip.Addr
+				var err error
+				if useCache {
+					addresses, err = lookupDirectExclusionCached(host, lookup)
+				} else {
+					ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					addresses, err = lookup(ctx, host)
+					cancel()
+				}
+				var resolved []string
+				for _, address := range addresses {
+					if usableDirectAddress(address) {
+						address = address.WithZone("").Unmap()
+						resolved = append(resolved, netip.PrefixFrom(address, address.BitLen()).String())
+					}
+				}
+				if err != nil || len(resolved) == 0 {
+					results[i].warning = fmt.Sprintf("额外直连排除：域名 %s 解析失败", host)
+					return
+				}
+				results[i].prefixes = resolved
+			}()
+		}
+		wg.Wait()
+		for _, r := range results {
+			prefixes = append(prefixes, r.prefixes...)
+			if r.warning != "" {
+				warnings = append(warnings, r.warning)
+			}
 		}
 	}
 	prefixes = uniqueStrings(prefixes)
 	sort.Strings(prefixes)
 	return prefixes, warnings
+}
+
+type directExclusionDNSEntry struct {
+	addrs     []netip.Addr
+	fetchedAt time.Time
+}
+
+var (
+	directExclusionCacheMu sync.Mutex
+	directExclusionCache   = make(map[string]directExclusionDNSEntry)
+)
+
+func invalidateDirectExclusionCache() {
+	directExclusionCacheMu.Lock()
+	directExclusionCache = make(map[string]directExclusionDNSEntry)
+	directExclusionCacheMu.Unlock()
+}
+
+func lookupDirectExclusionCached(host string, lookup func(context.Context, string) ([]netip.Addr, error)) ([]netip.Addr, error) {
+	directExclusionCacheMu.Lock()
+	if entry, ok := directExclusionCache[host]; ok && time.Since(entry.fetchedAt) < 5*time.Minute {
+		addrs := append([]netip.Addr(nil), entry.addrs...)
+		directExclusionCacheMu.Unlock()
+		return addrs, nil
+	}
+	directExclusionCacheMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	addrs, err := lookup(ctx, host)
+	if err == nil && len(addrs) > 0 {
+		directExclusionCacheMu.Lock()
+		directExclusionCache[host] = directExclusionDNSEntry{addrs: append([]netip.Addr(nil), addrs...), fetchedAt: time.Now()}
+		directExclusionCacheMu.Unlock()
+	}
+	return addrs, err
 }

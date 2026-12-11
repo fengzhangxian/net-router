@@ -11,7 +11,8 @@ func (a *App) applyRestoredConfiguration() {
 				return err
 			}
 			result, err := a.synchronizeSavedSchemeLocked(false, true)
-			configured := scheme != nil && profileConfigured(*scheme)
+			settings, _ := a.appSettingsStore.Load()
+			configured := scheme != nil && proxyCoreActive(settings, *scheme)
 			err = configurationApplyError(result, err, configured)
 			if err == nil {
 				a.networkAppliedExplicitly()

@@ -9,10 +9,13 @@ func configurationApplyError(result ConfigurationSyncResult, err error, profileR
 	if err != nil {
 		return err
 	}
+	if result.ProxyCoreAutoSkipped {
+		return nil
+	}
 	if profileRequired && (!result.Generated || !result.FlClashApplied) {
 		detail := strings.Join(result.Warnings, "；")
 		if detail == "" {
-			detail = "FlClash 运行配置尚未完成加载与校验"
+			detail = "代理内核运行配置尚未完成加载与校验"
 		}
 		return fmt.Errorf("设置已保存，但应用未完成：%s", detail)
 	}
@@ -65,6 +68,6 @@ func (a *App) saveDNSSettings() {
 			return nil
 		}
 		result, err := a.synchronizeSavedScheme(false, true)
-		return configurationApplyError(result, err, profileConfigured(*scheme))
+		return configurationApplyError(result, err, proxyCoreActive(settings, *scheme))
 	})
 }

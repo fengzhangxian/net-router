@@ -68,14 +68,39 @@ func StartManagedDNSServer(config ManagedDNSConfig) (*ManagedDNSServer, error) {
 	if config.Timeout <= 0 || config.MaxConcurrent <= 0 || config.Exchange == nil || config.Prepare == nil {
 		return nil, errors.New("managed DNS requires positive timeout/concurrency and both callbacks")
 	}
-	tcp, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(address))
-	if err != nil {
-		return nil, fmt.Errorf("listen managed DNS TCP: %w", err)
-	}
-	udp, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(tcp.Addr().(*net.TCPAddr).AddrPort()))
-	if err != nil {
-		tcp.Close()
-		return nil, fmt.Errorf("listen managed DNS UDP: %w", err)
+	var tcp *net.TCPListener
+	var udp *net.UDPConn
+	if address.Port() == 0 {
+		// On Windows with Hyper-V/WSL2, ephemeral TCP ports frequently fall inside
+		// UDP excluded port ranges. Bind UDP :0 first so the OS picks a permitted
+		// UDP port, then bind matching TCP with bounded retries.
+		var lastErr error
+		for attempt := 0; attempt < 16; attempt++ {
+			u, uErr := net.ListenUDP("udp", net.UDPAddrFromAddrPort(address))
+			if uErr != nil {
+				return nil, fmt.Errorf("listen managed DNS UDP: %w", uErr)
+			}
+			t, tErr := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(u.LocalAddr().(*net.UDPAddr).AddrPort()))
+			if tErr == nil {
+				udp, tcp = u, t
+				break
+			}
+			u.Close()
+			lastErr = fmt.Errorf("listen managed DNS TCP: %w", tErr)
+		}
+		if tcp == nil {
+			return nil, lastErr
+		}
+	} else {
+		tcp, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(address))
+		if err != nil {
+			return nil, fmt.Errorf("listen managed DNS TCP: %w", err)
+		}
+		udp, err = net.ListenUDP("udp", net.UDPAddrFromAddrPort(tcp.Addr().(*net.TCPAddr).AddrPort()))
+		if err != nil {
+			tcp.Close()
+			return nil, fmt.Errorf("listen managed DNS UDP: %w", err)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &ManagedDNSServer{config: config, ctx: ctx, cancel: cancel, udp: udp, tcp: tcp, slots: make(chan struct{}, config.MaxConcurrent), connections: make(map[net.Conn]struct{})}

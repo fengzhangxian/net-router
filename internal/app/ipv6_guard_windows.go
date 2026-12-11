@@ -8,7 +8,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
+	"golang.org/x/sys/windows"
 	"net-router/internal/logging"
 	"net-router/internal/network"
 )
@@ -83,13 +86,17 @@ func ipv6InterfaceMissing(err error) bool {
 // temporarily runs over Wi-Fi keeps IPv6 untouched, just as it does on the
 // wired line.
 func protectIPv6EgressFor(root string, settings AppSettings, mode, persistedMode string, scheme DesktopScheme, snapshot network.Snapshot) error {
+	return protectIPv6EgressForSync(root, settings, mode, persistedMode, scheme, snapshot, ResolveProxyTunnel(root, snapshot, settings).Online())
+}
+
+func protectIPv6EgressForSync(root string, settings AppSettings, mode, persistedMode string, scheme DesktopScheme, snapshot network.Snapshot, proxyActive bool) error {
 	if !snapshot.Elevated {
 		return nil
 	}
 	if err := requireNetworkResourceWriter(); err != nil {
 		return err
 	}
-	enabled := ipv6GuardRequired(settings, mode, persistedMode, scheme)
+	enabled := ipv6GuardRequired(settings, mode, persistedMode, scheme) && proxyActive
 	var adapterIDs []string
 	if enabled {
 		adapterIDs = []string{scheme.WiredID, scheme.WifiID}
@@ -103,36 +110,33 @@ func ipv6GuardRequired(settings AppSettings, mode, persistedMode string, scheme 
 	if !settings.BlockIPv6Egress || (mode != "split" && mode != "wifi") {
 		return false
 	}
-	return !effectiveModeDirect(persistedMode, mode) && profileConfigured(scheme)
+	return !effectiveModeDirect(persistedMode, mode) && proxyCoreActive(settings, scheme)
 }
 
 func windowsIPv6EgressOps() ipv6EgressGuardOps {
-	windows := network.WindowsNetwork{}
+	netWin := network.WindowsNetwork{}
 	return ipv6EgressGuardOps{
-		List: func() ([]network.Route, error) {
-			current, err := windows.Snapshot()
-			if err != nil {
-				return nil, err
-			}
-			return current.IPv6Routes, nil
-		},
-		Add:                     windows.AddRoute,
-		Delete:                  windows.DeleteRoute,
-		ReadIgnoreDefaultRoutes: windows.IPv6IgnoreDefaultRoutes,
-		SetIgnoreDefaultRoutes:  windows.SetIPv6IgnoreDefaultRoutes,
-		ReadRouterDiscovery:     windows.IPv6RouterDiscovery,
-		SetRouterDiscovery:      windows.SetIPv6RouterDiscovery,
+		List:                    netWin.IPv6Routes,
+		Add:                     netWin.AddRoute,
+		Delete:                  netWin.DeleteRoute,
+		ReadIgnoreDefaultRoutes: netWin.IPv6IgnoreDefaultRoutes,
+		SetIgnoreDefaultRoutes:  netWin.SetIPv6IgnoreDefaultRoutes,
+		ReadRouterDiscovery:     netWin.IPv6RouterDiscovery,
+		SetRouterDiscovery:      netWin.SetIPv6RouterDiscovery,
 		// Restoring a default route fails on an adapter that is gone or down
 		// (after undocking, or while a wireless link reconnects). Both cases
 		// re-learn their defaults when the interface returns, so the guard
 		// clears the record instead of failing every sync during the outage.
 		HasAdapter: func(id string) bool {
-			current, err := windows.Snapshot()
+			up, err := netWin.AdapterUp(id)
 			if err != nil {
+				if errors.Is(err, windows.ERROR_NOT_FOUND) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) ||
+					errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+					return false
+				}
 				return true
 			}
-			adapter, adapterErr := current.Adapter(id)
-			return adapterErr == nil && adapter.Up
+			return up
 		},
 	}
 }
@@ -337,7 +341,9 @@ func retryPendingIPv6Flags(path string, state *ipv6EgressGuardState, skip []stri
 // persistIPv6GuardState 保存记录；既无保护也无待恢复项时删除文件。
 func persistIPv6GuardState(path string, state ipv6EgressGuardState) error {
 	if !state.active() && len(state.Pending) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		err := os.Remove(path)
+		invalidateIPv6GuardCache(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
@@ -543,16 +549,85 @@ func sameAdapterIDs(left, right []string) bool {
 	return true
 }
 
+type cachedIPv6GuardEntry struct {
+	state     ipv6EgressGuardState
+	exists    bool
+	err       error
+	size      int64
+	modTime   int64
+	checkedAt time.Time
+}
+
+var (
+	ipv6GuardCacheMu sync.Mutex
+	ipv6GuardCache   = make(map[string]cachedIPv6GuardEntry)
+)
+
+func invalidateIPv6GuardCache(path string) {
+	ipv6GuardCacheMu.Lock()
+	delete(ipv6GuardCache, path)
+	ipv6GuardCacheMu.Unlock()
+}
+
 // peekIPv6EgressGuardState reads the guard record without quarantining it.
-// Previews, diagnostics, status and rollback snapshots must use this.
+// Previews, diagnostics, status and rollback snapshots use this; results are
+// cached briefly by path+mtime so immediate-mode UI frames do zero disk I/O.
 func peekIPv6EgressGuardState(path string) (ipv6EgressGuardState, bool, error) {
+	now := time.Now()
+	ipv6GuardCacheMu.Lock()
+	if cached, ok := ipv6GuardCache[path]; ok && now.Sub(cached.checkedAt) < 500*time.Millisecond {
+		ipv6GuardCacheMu.Unlock()
+		return cached.state, cached.exists, cached.err
+	}
+	ipv6GuardCacheMu.Unlock()
+
+	info, statErr := os.Stat(path)
+	if errors.Is(statErr, os.ErrNotExist) {
+		ipv6GuardCacheMu.Lock()
+		ipv6GuardCache[path] = cachedIPv6GuardEntry{checkedAt: now}
+		ipv6GuardCacheMu.Unlock()
+		return ipv6EgressGuardState{}, false, nil
+	}
+	if statErr == nil {
+		ipv6GuardCacheMu.Lock()
+		if cached, ok := ipv6GuardCache[path]; ok && cached.exists && cached.size == info.Size() && cached.modTime == info.ModTime().UnixNano() {
+			cached.checkedAt = now
+			ipv6GuardCache[path] = cached
+			ipv6GuardCacheMu.Unlock()
+			return cached.state, cached.exists, cached.err
+		}
+		ipv6GuardCacheMu.Unlock()
+	}
+
 	var state ipv6EgressGuardState
 	exists, err := peekVersionedState(path, ipv6EgressGuardStateVersion, &state)
 	if err != nil || !exists {
+		ipv6GuardCacheMu.Lock()
+		entry := cachedIPv6GuardEntry{exists: false, err: err, checkedAt: now}
+		if statErr == nil {
+			entry.size, entry.modTime = info.Size(), info.ModTime().UnixNano()
+		}
+		ipv6GuardCache[path] = entry
+		ipv6GuardCacheMu.Unlock()
 		return ipv6EgressGuardState{}, false, err
 	}
 	if !validIPv6GuardState(state) {
-		return ipv6EgressGuardState{}, false, fmt.Errorf("%w：%s", errStateUnreadable, ipv6EgressGuardFileName)
+		invalidErr := fmt.Errorf("%w：%s", errStateUnreadable, ipv6EgressGuardFileName)
+		ipv6GuardCacheMu.Lock()
+		entry := cachedIPv6GuardEntry{exists: false, err: invalidErr, checkedAt: now}
+		if statErr == nil {
+			entry.size, entry.modTime = info.Size(), info.ModTime().UnixNano()
+		}
+		ipv6GuardCache[path] = entry
+		ipv6GuardCacheMu.Unlock()
+		return ipv6EgressGuardState{}, false, invalidErr
+	}
+	if statErr == nil {
+		ipv6GuardCacheMu.Lock()
+		ipv6GuardCache[path] = cachedIPv6GuardEntry{
+			state: state, exists: true, size: info.Size(), modTime: info.ModTime().UnixNano(), checkedAt: now,
+		}
+		ipv6GuardCacheMu.Unlock()
 	}
 	return state, true, nil
 }
@@ -585,6 +660,7 @@ func loadIPv6EgressGuardState(path string) (ipv6EgressGuardState, bool, error) {
 	exists, err := loadVersionedState(path, ipv6EgressGuardStateVersion, &state)
 	if err != nil {
 		if errors.Is(err, errStateQuarantined) {
+			invalidateIPv6GuardCache(path)
 			reportQuarantinedState(filepath.Dir(path), err)
 			return ipv6EgressGuardState{}, false, nil
 		}
@@ -597,18 +673,21 @@ func loadIPv6EgressGuardState(path string) (ipv6EgressGuardState, bool, error) {
 		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
 			return ipv6EgressGuardState{}, false, quarantineErr
 		}
-		return ipv6EgressGuardState{}, false, fmt.Errorf("%w：%s", errStateQuarantined, ipv6EgressGuardFileName)
+		invalidateIPv6GuardCache(path)
+		return ipv6EgressGuardState{}, false, fmt.Errorf("IPv6 出口保护记录无效：%s", ipv6EgressGuardFileName)
 	}
 	return state, true, nil
 }
 
 func saveIPv6EgressGuardState(path string, state ipv6EgressGuardState) error {
 	state.Version = ipv6EgressGuardStateVersion
-	return saveVersionedState(path, state)
+	err := saveVersionedState(path, state)
+	invalidateIPv6GuardCache(path)
+	return err
 }
 
 func (a *App) ipv6GuardValue() string {
-	if !a.blockIPv6Egress {
+	if a.proxyCoreDisabled || !a.blockIPv6Egress {
 		return "已关闭"
 	}
 	return "已启用"
@@ -629,7 +708,7 @@ const (
 )
 
 func (a *App) currentIPv6GuardAction() ipv6GuardAction {
-	if !a.blockIPv6Egress {
+	if a.proxyCoreDisabled || !a.blockIPv6Egress {
 		return ipv6GuardDisabled
 	}
 	state, exists, err := peekIPv6EgressGuardState(filepath.Join(a.engine.Store.Root, ipv6EgressGuardFileName))
@@ -662,15 +741,15 @@ func hasAnyIPv6DefaultRoute(routes []network.Route) bool {
 func (a *App) ipv6GuardDetail() string {
 	switch a.currentIPv6GuardAction() {
 	case ipv6GuardDisabled:
-		return "IPv6 默认路由未改动"
+		return "未启用保护"
 	case ipv6GuardRoutesRemoved:
-		return "已移除默认路由并关闭 IPv6 路由发现"
+		return "已拦截默认路由"
 	case ipv6GuardDiscoveryDisabled:
-		return "已关闭 IPv6 路由发现，系统不会再安装默认路由"
+		return "已关闭路由发现"
 	case ipv6GuardUnprotected:
-		return "保护未应用：仍有 IPv6 默认路由未受保护，请重新应用配置"
+		return "仍有默认路由未保护"
 	default:
-		return "保护未应用：未找到有效的保护记录，当前状态未知"
+		return "尚未应用"
 	}
 }
 

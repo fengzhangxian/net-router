@@ -143,6 +143,7 @@ func (h *gatewayHealth) observeTarget(now time.Time, target gatewayTarget, probe
 // 只有巡检更新探测状态。预览和应用读取最近一次确认的结果，无需发起同步探测。
 type lineGatewayHealth struct {
 	mu            sync.RWMutex
+	generation    uint64
 	wired         gatewayHealth
 	wifi          gatewayHealth
 	wiredUpstream gatewayHealth
@@ -151,6 +152,7 @@ type lineGatewayHealth struct {
 
 func (h *lineGatewayHealth) reset() {
 	h.mu.Lock()
+	h.generation++
 	h.wired = gatewayHealth{}
 	h.wifi = gatewayHealth{}
 	h.wiredUpstream = gatewayHealth{}
@@ -180,10 +182,12 @@ func (h *lineGatewayHealth) observeWithProbes(
 	upstreamProbe func(gatewayTarget) gatewayProbeResult,
 ) bool {
 	h.mu.RLock()
+	gen := h.generation
 	wired, wifi := h.wired, h.wifi
 	wiredUp, wifiUp := h.wiredUpstream, h.wifiUpstream
 	h.mu.RUnlock()
 
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	wiredTarget, _ := defaultGatewayTarget(snapshot, scheme.WiredID)
 	wifiTarget, _ := defaultGatewayTarget(snapshot, scheme.WifiID)
 
@@ -208,6 +212,12 @@ func (h *lineGatewayHealth) observeWithProbes(
 	wiredChanged := <-wiredResult
 
 	h.mu.Lock()
+	if h.generation != gen {
+		// A concurrent reset() (e.g. manual apply or wake) superseded these
+		// in-flight probes; discard stale results so we never resurrect old outages.
+		h.mu.Unlock()
+		return false
+	}
 	h.wired, h.wifi = wired, wifi
 	h.wiredUpstream, h.wifiUpstream = wiredUp, wifiUp
 	h.mu.Unlock()
@@ -224,6 +234,7 @@ func (h *lineGatewayHealth) unavailable(snapshot network.Snapshot, scheme Deskto
 // (for example, a pure corporate intranet without public internet access), the
 // upstream failure does not mark either line dead so intranet routing keeps working.
 func (h *lineGatewayHealth) unavailableDetail(snapshot network.Snapshot, scheme DesktopScheme) (wiredDown, wifiDown bool, upstreamOnly bool) {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	wiredTarget, _ := defaultGatewayTarget(snapshot, scheme.WiredID)
 	wifiTarget, _ := defaultGatewayTarget(snapshot, scheme.WifiID)
 	h.mu.RLock()
@@ -251,6 +262,7 @@ func (h *lineGatewayHealth) unavailableDetail(snapshot network.Snapshot, scheme 
 // 网关失联时，原有默认路由可能仍在。临时降低有线优先级，
 // 让未经过 TUN 的 IPv4 默认流量也能使用无线。恢复时由原方案重新设置跃点。
 func (a *App) plannedWifiGatewayMetric(scheme DesktopScheme, snapshot network.Snapshot) (network.Adapter, uint32, error) {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	wiredDown, wifiDown := a.lineGateways.unavailable(snapshot, scheme)
 	if !wiredDown || wifiDown {
 		return network.Adapter{}, 0, nil

@@ -259,18 +259,18 @@ func (a *App) ensureRuleEditorLocked() error {
 	if err != nil {
 		return err
 	}
-	return a.loadRuleEditorFromDiskLocked(persisted)
+	return a.loadRuleEditorFromDiskLocked(persisted, a.snapshot, a.subscriptions)
 }
 
-func (a *App) loadRuleEditorFromDiskLocked(persisted RuleEditSnapshot) error {
+func (a *App) loadRuleEditorFromDiskLocked(persisted RuleEditSnapshot, networkSnapshot network.Snapshot, fallbackSubs []SubscriptionSource) error {
 	draft, exists, err := (RuleDraftStore{Root: a.ruleEditRoot()}).Load()
 	if err != nil {
 		return err
 	}
-	if !exists && len(persisted.Subscriptions) == 0 && len(a.subscriptions) > 0 {
+	if !exists && len(persisted.Subscriptions) == 0 && len(fallbackSubs) > 0 {
 		// Legacy/test paths may populate the in-memory list before the first
 		// refresh. Seed the base from it rather than silently dropping edits.
-		persisted.Subscriptions = normalizeSubscriptionSources(a.subscriptions)
+		persisted.Subscriptions = normalizeSubscriptionSources(fallbackSubs)
 	}
 	session := ruleEditSession{Loaded: true, Base: persisted.clone(), Working: persisted.clone()}
 	if exists {
@@ -288,18 +288,23 @@ func (a *App) loadRuleEditorFromDiskLocked(persisted RuleEditSnapshot) error {
 	}
 	a.ruleEditSession = session
 	a.ruleEdit = ruleEditorStateFromSession(session)
-	a.ruleEditPreview = buildRuleEditPreview(session, a.snapshot)
+	a.ruleEditPreview = buildRuleEditPreview(session, networkSnapshot)
 	a.ruleEditConflicts = append([]RuleConflict(nil), a.ruleEditPreview.Conflicts...)
 	return nil
 }
 
-// prepareRuleEditorRefresh is called from the refresh goroutine before the UI
-// update. A dirty draft wins over disk content; BaseStale is the only change.
+// prepareRuleEditorRefresh is called from tests or the UI thread; background
+// refreshes should call prepareRuleEditorRefreshWithSnapshot so they never read
+// UI-owned fields without synchronization.
 func (a *App) prepareRuleEditorRefresh(persisted RuleEditSnapshot) (RuleEditSnapshot, error) {
+	return a.prepareRuleEditorRefreshWithSnapshot(persisted, a.snapshot, a.subscriptions)
+}
+
+func (a *App) prepareRuleEditorRefreshWithSnapshot(persisted RuleEditSnapshot, networkSnapshot network.Snapshot, fallbackSubs []SubscriptionSource) (RuleEditSnapshot, error) {
 	a.ruleEditMu.Lock()
 	defer a.ruleEditMu.Unlock()
 	if !a.ruleEditSession.Loaded {
-		if err := a.loadRuleEditorFromDiskLocked(persisted); err != nil {
+		if err := a.loadRuleEditorFromDiskLocked(persisted, networkSnapshot, fallbackSubs); err != nil {
 			return persisted.clone(), err
 		}
 		return a.ruleEditSession.Working.clone(), nil

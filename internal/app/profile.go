@@ -440,11 +440,24 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	if mode != "split" && mode != "wired" && mode != "wifi" {
 		return nil, summary, errors.New("不支持的代理运行模式")
 	}
-	if (mode == "split" || mode == "wifi") && strings.TrimSpace(wifi) == "" {
-		return nil, summary, errors.New("请先选择 Wi-Fi 网卡")
+	if mode == "wifi" && strings.TrimSpace(wifi) == "" {
+		return nil, summary, errors.New("请先选择无线网卡")
 	}
-	if mode != "wifi" && (strings.TrimSpace(options.Wired) == "" || (mode == "split" && options.Wired == wifi)) {
-		return nil, summary, errors.New("请选择不同的有线与 Wi-Fi 网卡")
+	if mode == "wired" && strings.TrimSpace(options.Wired) == "" {
+		return nil, summary, errors.New("请先选择主线路网卡")
+	}
+	if mode == "split" {
+		if strings.TrimSpace(options.Wired) == "" && strings.TrimSpace(wifi) == "" {
+			return nil, summary, errors.New("请先选择至少一张可用网卡")
+		}
+		// Single-NIC split mode: when only one adapter is configured/active,
+		// both direct traffic and proxy nodes bind to that sole adapter.
+		if strings.TrimSpace(options.Wired) == "" {
+			options.Wired = wifi
+		}
+		if strings.TrimSpace(wifi) == "" {
+			wifi = options.Wired
+		}
 	}
 	// Direct-only profiles bypass FlClash DNS entirely, so a missing fallback
 	// DNS is not fatal there (for example on a wireless-only network that
@@ -639,7 +652,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	addedGuards := map[string]bool{}
 	for _, process := range options.DirectProcesses {
 		guard := "PROCESS-NAME," + process + ",DIRECT"
-		if !containsString(existing, guard) {
+		if !containsString(existing, guard) && !addedGuards[guard] {
 			guards = append(guards, guard)
 			addedGuards[guard] = true
 		}
@@ -662,7 +675,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			continue
 		}
 		for _, guard := range guardsFor {
-			if !containsString(existing, guard) {
+			if !containsString(existing, guard) && !addedGuards[guard] {
 				guards = append(guards, guard)
 				addedGuards[guard] = true
 			}
@@ -706,7 +719,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	directDomainSuffixes = uniqueSortedDomains(directDomainSuffixes)
 	for _, domain := range directDomainSuffixes {
 		guard := "DOMAIN-SUFFIX," + domain + ",DIRECT"
-		if !containsString(existing, guard) {
+		if !containsString(existing, guard) && !addedGuards[guard] {
 			guards = append(guards, guard)
 			addedGuards[guard] = true
 		}

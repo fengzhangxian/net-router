@@ -87,7 +87,7 @@ func defaultCost(s Snapshot, id string) (uint32, error) {
 
 // ErrPriorityLineUnavailable reports a selected line that is not connected. A
 // startup apply treats it as transient: the line may still be coming up.
-var ErrPriorityLineUnavailable = errors.New("请先连接主有线和备用无线，再生成变更预览")
+var ErrPriorityLineUnavailable = errors.New("请先连接主线路和备用线路，再生成变更预览")
 
 func MakePriorityPlan(s Snapshot, wiredID, wifiID string) (PriorityPlan, error) {
 	wired, err := s.Adapter(wiredID)
@@ -99,10 +99,10 @@ func MakePriorityPlan(s Snapshot, wiredID, wifiID string) (PriorityPlan, error) 
 		return PriorityPlan{}, err
 	}
 	if wired.ID == wifi.ID {
-		return PriorityPlan{}, errors.New("有线和 Wi-Fi 不能选同一网卡")
+		return PriorityPlan{}, errors.New("主线路和备用线路不能选同一网卡")
 	}
-	if wired.Kind != "Ethernet" || wifi.Kind != "Wi-Fi" {
-		return PriorityPlan{}, errors.New("请选择物理有线网卡和 Wi-Fi 网卡")
+	if wired.Kind == "Virtual" || IsTunnel(wired) || wifi.Kind == "Virtual" || IsTunnel(wifi) {
+		return PriorityPlan{}, errors.New("请选择非虚拟、非隧道物理网卡")
 	}
 	if !wired.Up || !wifi.Up {
 		return PriorityPlan{}, ErrPriorityLineUnavailable

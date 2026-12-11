@@ -71,6 +71,7 @@ type ApplyPlan struct {
 }
 
 func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, effectiveMode string) (ApplyPlan, error) {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	plan := ApplyPlan{
 		Version:       1,
 		GeneratedAt:   time.Now().Format(time.RFC3339),
@@ -106,12 +107,14 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 	}
 	switch plan.EffectiveMode {
 	case "split":
-		requireAdapter(scheme.WiredID, "主有线网卡不可用")
-		requireAdapter(scheme.WifiID, "备用无线网卡不可用")
+		// Single-NIC split requires only one usable physical adapter.
+		if !hasUsableLine(snapshot, scheme) {
+			requireAdapter(scheme.WiredID, "主线路网卡不可用")
+		}
 	case "wired":
 		requireAdapter(scheme.WiredID, "主有线网卡不可用")
 	case "wifi":
-		// 仅无线临时模式没有可用的有线出口，只要求无线网卡存在。
+		// 无线单网卡模式只要求无线网卡存在。
 		requireAdapter(scheme.WifiID, "无线网卡不可用")
 	}
 	plan.DesiredMetric, plan.MetricChanged, err = plannedMetric(scheme, snapshot, plan.EffectiveMode)
@@ -121,7 +124,7 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 	}
 	// Resolve proxy endpoints once: it reads the cache and runs DNS lookups.
 	var endpoints []string
-	if plan.EffectiveMode == "split" || plan.EffectiveMode == "wifi" {
+	if !ctx.Settings.ProxyCoreDisabled && (plan.EffectiveMode == "split" || plan.EffectiveMode == "wifi") {
 		endpoints = plannedProxyEndpoints(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode)
 	}
 	plan.Profile = plannedProfile(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode, endpoints)
@@ -174,6 +177,10 @@ func plannedMetric(scheme DesktopScheme, snapshot network.Snapshot, mode string)
 		}
 		return 1, true, nil
 	}
+	if _, _, dualNIC := splitProxyAdapter(scheme, snapshot); !dualNIC {
+		// Single-NIC split has no competing secondary physical line to rank against.
+		return 0, false, nil
+	}
 	priority, err := network.MakePriorityPlan(snapshot, scheme.WiredID, scheme.WifiID)
 	if err != nil {
 		return 0, false, err
@@ -183,6 +190,9 @@ func plannedMetric(scheme DesktopScheme, snapshot network.Snapshot, mode string)
 
 func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, endpoints []string) PlannedProfile {
 	profile := PlannedProfile{}
+	if ctx.Settings.ProxyCoreDisabled {
+		return profile
+	}
 	if !profileConfigured(scheme) {
 		profile.Warning = "尚未配置订阅或本地代理 YAML"
 		return profile
@@ -250,21 +260,29 @@ func subscriptionSourceForPlan(dataRoot string, scheme DesktopScheme) (string, b
 func plannedRoutes(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, profile PlannedProfile, endpoints []string) ([]PlannedRouteAction, error) {
 	previous := peekProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName))
 	if mode != "split" && mode != "wifi" {
-		return routeActions(previous.Routes, nil), nil
+		desired, _, err := desiredManagedRoutes(snapshot, mode, "", scheme.WiredName, nil, ctx.Resolved)
+		if err != nil {
+			return nil, err
+		}
+		return routeActions(previous.Routes, desired), nil
 	}
-	if !profile.Available {
+	if proxyCoreActive(ctx.Settings, scheme) && !profile.Available {
 		return routeActions(previous.Routes, previous.Routes), nil
 	}
-	if effectiveModeDirect(scheme.Mode, mode) {
+	if effectiveModeDirect(scheme.Mode, mode) || ctx.Settings.ProxyCoreDisabled {
 		endpoints = nil
 	}
-	desired, _, err := desiredManagedRoutes(snapshot, mode, scheme.WifiName, scheme.WiredName, endpoints, ctx.Resolved)
+	proxyEgressName := scheme.WifiName
+	if mode == "split" {
+		_, proxyEgressName, _ = splitProxyAdapter(scheme, snapshot)
+	}
+	desired, _, err := desiredManagedRoutes(snapshot, mode, proxyEgressName, scheme.WiredName, endpoints, ctx.Resolved)
 	if err != nil {
 		return nil, err
 	}
-	// Same rule as the real sync: only split mode keeps earlier proxy routes
-	// when no endpoint could be resolved.
-	preserveProxyRoutes := len(endpoints) == 0 && mode == "split"
+	// Same rule as the real sync: only split mode with an active proxy core keeps
+	// earlier proxy routes when no endpoint could be resolved.
+	preserveProxyRoutes := len(endpoints) == 0 && mode == "split" && proxyCoreActive(ctx.Settings, scheme)
 	if preserveProxyRoutes {
 		desired = append(desired, preservedProxyRoutes(previous.Routes)...)
 	}
@@ -272,6 +290,9 @@ func plannedRoutes(dataRoot string, scheme DesktopScheme, snapshot network.Snaps
 }
 
 func plannedProxyEndpoints(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string) []string {
+	if ctx.Settings.ProxyCoreDisabled {
+		return nil
+	}
 	source, ok := subscriptionSourceForPlan(dataRoot, scheme)
 	if !ok {
 		return nil

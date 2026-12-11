@@ -310,7 +310,7 @@ func ensureFlClashRunning(dataRoot string, timeout time.Duration) (string, error
 	if err != nil {
 		return "", err
 	}
-	if !settings.AutoStartFlClash {
+	if settings.ProxyCoreDisabled || !settings.AutoStartFlClash {
 		return "", nil
 	}
 	if err = probeFlClashController(dataRoot); err == nil {

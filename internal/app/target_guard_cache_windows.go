@@ -123,3 +123,16 @@ func invalidateTargetGuardSnapshot() {
 	cache.generation++
 	cache.mu.Unlock()
 }
+
+// setTargetGuardSnapshotCache populates the cache immediately after a
+// committed WFP transaction so follow-up fast-path checks hit in memory.
+func setTargetGuardSnapshotCache(filters []targetGuardFilter) {
+	cache := &targetGuardSnapshotCache
+	cache.mu.Lock()
+	cache.filters = append(cache.filters[:0], filters...)
+	cache.fetched = time.Now()
+	cache.valid = true
+	cache.err = nil
+	cache.generation++
+	cache.mu.Unlock()
+}

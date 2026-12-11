@@ -156,26 +156,58 @@ func (h *ConfigurationHistory) SaveBeforeApplyLocked() (string, error) {
 	path := temp.Name()
 	temp.Close()
 	defer os.Remove(path)
-	if err = storage.WritePrivateFileAtomic(path, raw); err != nil {
+	if err = storage.WritePrivateFileFast(path, raw); err != nil {
 		return "", err
 	}
-	if _, err = readConfigurationBundle(h.root, path); err != nil {
+	files, err := readConfigurationBundle(h.root, path)
+	if err != nil {
 		return "", errors.New("当前配置校验失败，未保存历史")
 	}
 	id := "auto-" + time.Now().UTC().Format("20060102T150405.000000000") + "-" + filepath.Base(path)[len(".pending-"):] + ".zip"
-	if err = os.Rename(path, filepath.Join(h.directory(), id)); err != nil {
+	finalPath := filepath.Join(h.directory(), id)
+	if err = os.Rename(path, finalPath); err != nil {
 		return "", err
 	}
 	entries, err := h.entries()
 	if err != nil {
 		return id, err
 	}
-	for i := h.retention; i < len(entries); i++ {
-		if err = os.Remove(filepath.Join(h.directory(), entries[i].Name())); err != nil {
+	keptNames := make(map[string]bool, h.retention)
+	for i, entry := range entries {
+		if i < h.retention {
+			keptNames[entry.Name()] = true
+			continue
+		}
+		if err = os.Remove(filepath.Join(h.directory(), entry.Name())); err != nil {
 			return id, errors.New("清理旧配置历史失败，已中止应用")
 		}
 	}
-	return id, h.refreshLocked()
+	// Incrementally update cached metadata instead of opening and unzipping
+	// every historical snapshot archive on disk on every apply.
+	newEntry := ConfigurationHistoryEntry{ID: id, CreatedAt: time.Now(), Files: len(files), Bytes: int64(len(raw))}
+	if info, statErr := os.Stat(finalPath); statErr == nil {
+		newEntry.CreatedAt = info.ModTime()
+		newEntry.Bytes = info.Size()
+	}
+	h.mu.Lock()
+	if len(h.cached) == 0 && len(keptNames) > 1 {
+		h.mu.Unlock()
+		return id, h.refreshLocked()
+	}
+	updated := make([]ConfigurationHistoryEntry, 0, min(len(h.cached)+1, h.retention))
+	if keptNames[id] {
+		updated = append(updated, newEntry)
+	}
+	for _, existing := range h.cached {
+		if existing.ID == id || !keptNames[existing.ID] {
+			continue
+		}
+		updated = append(updated, existing)
+	}
+	sort.Slice(updated, func(i, j int) bool { return updated[i].ID > updated[j].ID })
+	h.cached = updated
+	h.mu.Unlock()
+	return id, nil
 }
 
 func (h *ConfigurationHistory) read(id string) (map[string][]byte, error) {

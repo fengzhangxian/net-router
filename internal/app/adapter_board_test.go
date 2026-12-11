@@ -169,12 +169,12 @@ func TestAdapterBoardIsUsableInSmallWindow(t *testing.T) {
 	a.adapterBoard.NewTarget = "example.org"
 	tester := ui.NewTester(a.adapterRulesPage, 800, 560)
 	// Groups start collapsed so the whole board fits without paging.
-	for _, label := range []string{"网卡看板", "规则列表", "拖动新目标", "展开全部网卡", "排序：", "拖动目标换网卡 · 点 + 新增"} {
+	for _, label := range []string{"网卡看板", "规则列表", "拖动新目标", "展开全部网卡", "排序："} {
 		if !strings.Contains(strings.Join(tester.Texts(), "\n"), label) {
 			t.Fatalf("small window missing %q", label)
 		}
 	}
-	if _, ok := tester.Find("添加目标到此网卡"); ok {
+	if _, ok := tester.Find("暂无目标"); ok {
 		t.Fatal("groups must default to collapsed")
 	}
 	if box, ok := tester.Find("网卡分组 id:nic-1"); !ok || box.X+box.W > 800 {
@@ -186,8 +186,8 @@ func TestAdapterBoardIsUsableInSmallWindow(t *testing.T) {
 	if len(a.adapterBoard.Expanded) != 1 {
 		t.Fatalf("per-card toggle did not record a group: %+v", a.adapterBoard.Expanded)
 	}
-	if _, ok := tester.Find("添加目标到此网卡"); !ok {
-		t.Fatal("expanded card did not render its action row")
+	if _, ok := tester.Find("暂无目标"); !ok {
+		t.Fatal("expanded card did not render its body")
 	}
 	if err := tester.Click("展开全部网卡"); err != nil {
 		t.Fatal(err)
@@ -195,13 +195,13 @@ func TestAdapterBoardIsUsableInSmallWindow(t *testing.T) {
 	if err := tester.Click("收起全部网卡"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := tester.Find("添加目标到此网卡"); ok {
-		t.Fatal("collapsed cards still render their action row")
+	if _, ok := tester.Find("暂无目标"); ok {
+		t.Fatal("collapsed cards still render their body")
 	}
 	if err := tester.Click("展开全部网卡"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := tester.Find("添加目标到此网卡"); !ok {
+	if _, ok := tester.Find("暂无目标"); !ok {
 		t.Fatal("expand all did not restore cards")
 	}
 	if err := tester.Click("隐藏此网卡；可从顶部“隐藏”分组恢复"); err != nil {
@@ -535,11 +535,9 @@ func TestAdapterBoardCardAddsTargetsWithoutTopInput(t *testing.T) {
 			tester := ui.NewTester(a.adapterRulesPage, 1180, 860)
 			open := "直接添加目标到此网卡"
 			if tc.name == "domain" {
-				// The old button was disabled while the toolbar input was empty.
 				if err := tester.Click("展开或收起这张网卡的分组；收起后仍可接收拖入的目标"); err != nil {
 					t.Fatal(err)
 				}
-				open = "添加目标到此网卡"
 			}
 			if err := tester.Click(open); err != nil {
 				t.Fatal(err)

@@ -18,6 +18,7 @@ type serialCommand struct {
 }
 
 type serialRunner struct {
+	priority  chan serialCommand
 	commands  chan serialCommand
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -33,6 +34,7 @@ type serialRunner struct {
 // recovered panic be written to the runtime log.
 func newSerialRunner(dataRoot ...string) *serialRunner {
 	runner := &serialRunner{
+		priority: make(chan serialCommand),
 		commands: make(chan serialCommand),
 		closed:   make(chan struct{}),
 	}
@@ -44,25 +46,46 @@ func newSerialRunner(dataRoot ...string) *serialRunner {
 }
 
 func (r *serialRunner) loop() {
+	run := func(command serialCommand) {
+		r.mu.Lock()
+		r.current = command.name
+		r.mu.Unlock()
+		err := runSerialCommand(r.root, command.name, command.fn)
+		r.mu.Lock()
+		r.current = ""
+		r.last = command.name
+		r.lastErr = err
+		r.lastAt = time.Now()
+		r.mu.Unlock()
+		command.done <- err
+	}
 	for {
+		// Always drain priority user commands (e.g. one-click switch) ahead of
+		// background inspections when both are waiting.
 		select {
 		case <-r.closed:
 			return
+		case command, ok := <-r.priority:
+			if !ok {
+				return
+			}
+			run(command)
+			continue
+		default:
+		}
+		select {
+		case <-r.closed:
+			return
+		case command, ok := <-r.priority:
+			if !ok {
+				return
+			}
+			run(command)
 		case command, ok := <-r.commands:
 			if !ok {
 				return
 			}
-			r.mu.Lock()
-			r.current = command.name
-			r.mu.Unlock()
-			err := runSerialCommand(r.root, command.name, command.fn)
-			r.mu.Lock()
-			r.current = ""
-			r.last = command.name
-			r.lastErr = err
-			r.lastAt = time.Now()
-			r.mu.Unlock()
-			command.done <- err
+			run(command)
 		}
 	}
 }
@@ -94,6 +117,15 @@ func runSerialCommand(root, name string, fn func() error) (err error) {
 }
 
 func (r *serialRunner) Do(name string, fn func() error) error {
+	return r.enqueue(r.commands, name, fn)
+}
+
+// DoPriority enqueues interactive user operations ahead of queued background tasks.
+func (r *serialRunner) DoPriority(name string, fn func() error) error {
+	return r.enqueue(r.priority, name, fn)
+}
+
+func (r *serialRunner) enqueue(ch chan serialCommand, name string, fn func() error) error {
 	select {
 	case <-r.closed:
 		return errSerialRunnerClosed
@@ -104,7 +136,7 @@ func (r *serialRunner) Do(name string, fn func() error) error {
 	select {
 	case <-r.closed:
 		return errSerialRunnerClosed
-	case r.commands <- cmd:
+	case ch <- cmd:
 	}
 	return <-done
 }

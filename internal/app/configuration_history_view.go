@@ -9,19 +9,22 @@ import (
 )
 
 func (a *App) configurationHistoryCard(c *ui.Context) {
-	issues := a.settingsValidation()
-	secondaryCard(c, iconHistory, "配置历史", "应用前自动保存快照", func() {
+	a.configurationHistoryCardWithIssues(c, a.settingsValidation())
+}
+
+func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []settingsIssue) {
+	secondaryCard(c, iconHistory, "配置历史", "", func() {
 		iconButton(c, iconSave, "保存数量").Disabled(a.busy).OnClick(a.saveHistoryLimit)
 		iconButton(c, iconRefresh, "刷新历史").Disabled(a.busy || a.configurationHistory == nil).OnClick(func() { a.refreshConfigurationHistory(a.configurationHistory) })
 	}, func() {
 		settingsInput(c, &a.configurationHistoryLimit, "保留快照数量", "1–1000", 150, settingsIssueFor(issues, "historyLimit"))
 		if a.configurationHistory == nil {
-			ui.Text(c, "历史功能尚未初始化，请检查应用设置").TextColor(warning)
+			ui.Text(c, "配置历史未初始化").TextColor(warning)
 			return
 		}
 		entries := a.configurationHistory.CachedList()
 		if len(entries) == 0 {
-			ui.Text(c, "暂无已加载的历史；点击刷新历史查看已保存快照。").TextColor(muted)
+			ui.Text(c, "暂无历史快照").TextColor(muted)
 		}
 		if len(entries) > 0 {
 			ui.Scroll(c).Height(float32(min(len(entries), 5) * 34)).FillWidth().Children(func() {
@@ -29,7 +32,7 @@ func (a *App) configurationHistoryCard(c *ui.Context) {
 					for _, entry := range entries {
 						entry := entry
 						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, entry.CreatedAt.Format("01-02 15:04")+fmt.Sprintf(" · %d 类配置 · %.1f KB", entry.Files, float64(entry.Bytes)/1024)).FontSize(12).Grow(1).SingleLine().Tooltip(entry.CreatedAt.Format("2006-01-02 15:04:05"))
+							ui.Text(c, entry.CreatedAt.Format("01-02 15:04")+fmt.Sprintf(" · %d 类配置 · %.1f KB", entry.Files, float64(entry.Bytes)/1024)).FontSize(fontSmall).Grow(1).SingleLine().Tooltip(entry.CreatedAt.Format("2006-01-02 15:04:05"))
 							iconButton(c, iconRestore, "预览恢复").Disabled(a.busy || a.RulePendingChanges() > 0).OnClick(func() {
 								a.previewConfigurationHistory(a.configurationHistory, entry.ID, func(preview ConfigurationHistoryPreview) { a.configurationHistoryPreview = &preview })
 							})
@@ -39,16 +42,16 @@ func (a *App) configurationHistoryCard(c *ui.Context) {
 			})
 		}
 		if a.RulePendingChanges() > 0 {
-			ui.Text(c, "请先应用或放弃规则草稿，再恢复配置历史。").TextColor(warning)
+			ui.Text(c, "请先处理规则草稿").TextColor(warning)
 		}
 		if a.networkApplyPaused() {
-			ui.Text(c, "历史配置已保存，自动应用暂时暂停。检查网卡后确认应用。").TextColor(warning)
+			ui.Text(c, "已恢复，待确认应用").TextColor(warning)
 			primaryButton(c, "应用恢复后的配置").Disabled(a.busy || a.RulePendingChanges() > 0).OnClick(a.applyRestoredConfiguration)
 		}
 		if preview := a.configurationHistoryPreview; preview != nil {
-			ui.Text(c, preview.Notice).FontSize(12).TextColor(warning)
+			ui.Text(c, preview.Notice).FontSize(fontSmall).TextColor(warning)
 			for _, change := range preview.Changes {
-				ui.Text(c, change.Section+" · "+change.Action).FontSize(12)
+				ui.Text(c, change.Section+" · "+change.Action).FontSize(fontSmall)
 			}
 			ui.Row(c).Gap(8).Children(func() {
 				primaryButton(c, "确认恢复配置").Disabled(a.busy || a.RulePendingChanges() > 0).OnClick(func() {
@@ -87,7 +90,7 @@ func (a *App) saveHistoryLimit() {
 			}
 			return nil
 		})
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.busy = false
 			if err != nil {
 				a.status = "保存历史数量失败：" + err.Error()

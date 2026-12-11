@@ -266,6 +266,7 @@ func (s *networkRecoveryState) appendLocked(now time.Time, phase, reason string)
 // excludes metrics the app itself writes, so a successful recovery does not
 // look like a new network on the next poll.
 func networkFingerprint(scheme DesktopScheme, snapshot network.Snapshot, mode, fallbackReason string) string {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	parts := []string{scheme.Mode, mode, fallbackReason}
 	ids := []string{scheme.WiredID, scheme.WifiID}
 	for _, adapter := range snapshot.Adapters {

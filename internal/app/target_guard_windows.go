@@ -420,6 +420,9 @@ func reconcileTargetGuards(rules []targetGuardRule, op targetGuardOperator, snap
 	if err != nil {
 		return nil, err
 	}
+	// Do not skip op.Replace here: managedDNSGuardOperator merges managed-DNS
+	// publications inside Replace, and windowsTargetGuardOperator.Replace already
+	// diffs keys and skips WFP mutations when the merged filter set is unchanged.
 	if err = op.Replace(desired); err != nil {
 		return nil, err
 	}
@@ -492,6 +495,21 @@ type tgSublayer struct {
 	Weight   uint16
 }
 type tgV4Mask struct{ Address, Mask uint32 }
+
+// tgFilterEnumTemplate matches FWPM_FILTER_ENUM_TEMPLATE0 on 64-bit Windows
+// (72 bytes). Filtering by ProviderKey + LayerKey lets BFE scan only our
+// filters instead of enumerating thousands of system Windows Firewall filters.
+type tgFilterEnumTemplate struct {
+	ProviderKey             *windows.GUID
+	LayerKey                windows.GUID
+	EnumType                uint32
+	Flags                   uint32
+	ProviderContextTemplate uintptr
+	NumFilterConditions     uint32
+	FilterCondition         *tgCondition
+	ActionMask              uint32
+	CalloutKey              *windows.GUID
+}
 
 // FWP_MATCH_NOT_EQUAL is 10 (EQUAL is 0). This distinction is what turns an
 // interface condition into an exemption instead of a target-only block.
@@ -625,8 +643,19 @@ func dedupeTargetGuardEntries(entries []tgEntry) []tgEntry {
 
 func tgList(h uintptr) ([]tgEntry, error) {
 	var enum uintptr
-	if err := tgCall("FwpmFilterCreateEnumHandle0", h, 0, uintptr(unsafe.Pointer(&enum))); err != nil {
-		return nil, err
+	tmpl := tgFilterEnumTemplate{
+		ProviderKey: &tgProviderKey,
+		LayerKey:    tgOutboundV4,
+		EnumType:    0, // FWP_FILTER_ENUM_FULLY_CONTAINED
+		ActionMask:  0xffffffff,
+	}
+	err := tgCall("FwpmFilterCreateEnumHandle0", h, uintptr(unsafe.Pointer(&tmpl)), uintptr(unsafe.Pointer(&enum)))
+	runtime.KeepAlive(tmpl)
+	if err != nil {
+		// Fall back to unfiltered enumeration if the OS rejects the template.
+		if err = tgCall("FwpmFilterCreateEnumHandle0", h, 0, uintptr(unsafe.Pointer(&enum))); err != nil {
+			return nil, err
+		}
 	}
 	defer tgCall("FwpmFilterDestroyEnumHandle0", h, enum)
 	var result []tgEntry
@@ -718,9 +747,14 @@ func (dllTargetGuardAPI) AddSublayer(h uintptr, name string) error {
 func (dllTargetGuardAPI) AddFilter(h uintptr, f targetGuardFilter) error { return tgAdd(h, f) }
 
 func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error) {
-	// 保护集已变化：无论替换成功与否都让托管 DNS 快速路径的缓存失效，
-	// 下一次查询重新枚举，避免继续按旧保护回答。
-	defer invalidateTargetGuardSnapshot()
+	// 保护集变化时先失效缓存；成功提交后立即写入新快照，避免下一次快速路径查询
+	// 再次触发枚举。
+	cacheUpdated := false
+	defer func() {
+		if !cacheUpdated {
+			invalidateTargetGuardSnapshot()
+		}
+	}()
 	// The production operator rewrites the shared provider/sublayer, which every
 	// data directory sees. Fakes used by tests bypass this check so they can
 	// exercise the replace flow without owning the real machine resources.
@@ -760,13 +794,12 @@ func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error
 	if err != nil {
 		return err
 	}
-	// Delete+add is invisible until commit: no route/DNS update can observe a gap.
-	for _, e := range existing {
-		if err = api.DeleteFilter(h, e.Key); err != nil {
-			return err
-		}
-	}
 	if len(plan) == 0 {
+		for _, e := range existing {
+			if err = api.DeleteFilter(h, e.Key); err != nil {
+				return err
+			}
+		}
 		if err = api.DeleteSublayer(h); err != nil && !tgIsMissing(err) {
 			return err
 		}
@@ -774,26 +807,65 @@ func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error
 			return err
 		}
 	} else {
-		const name = "Net Router target guard v1"
-		if err = api.AddProvider(h, name); err != nil {
-			return err
-		}
-		if err = api.AddSublayer(h, name); err != nil {
-			return err
-		}
+		desiredKeys := make(map[windows.GUID]bool, len(plan))
 		for _, f := range plan {
-			if err = api.AddFilter(h, f); err != nil {
+			desiredKeys[tgFilterKey(f)] = true
+		}
+		existingKeys := make(map[windows.GUID]bool, len(existing))
+		changed := false
+		for _, e := range existing {
+			existingKeys[e.Key] = true
+			if !desiredKeys[e.Key] {
+				changed = true
+				if err = api.DeleteFilter(h, e.Key); err != nil {
+					return err
+				}
+			}
+		}
+		toAdd := make([]targetGuardFilter, 0, len(plan))
+		for _, f := range plan {
+			if !existingKeys[tgFilterKey(f)] {
+				toAdd = append(toAdd, f)
+			}
+		}
+		if len(toAdd) > 0 {
+			changed = true
+			const name = "Net Router target guard v1"
+			if err = api.AddProvider(h, name); err != nil {
 				return err
 			}
+			if err = api.AddSublayer(h, name); err != nil {
+				return err
+			}
+			for _, f := range toAdd {
+				if err = api.AddFilter(h, f); err != nil {
+					return err
+				}
+			}
+		}
+		if !changed {
+			if err = api.Commit(h); err != nil {
+				return err
+			}
+			committed = true
+			if o.Native == nil {
+				setTargetGuardSnapshotCache(plan)
+				cacheUpdated = true
+			}
+			return nil
 		}
 	}
 	// Commit 开始前先失效一次：阻止并发快速路径在提交瞬间读到旧缓存；
-	// 顶部的 defer 在提交完成后再次失效，确保提交期间启动的枚举也不缓存旧态。
+	// 提交完成后直接写入已提交的新集合，消除紧随其后的冷枚举。
 	invalidateTargetGuardSnapshot()
 	if err = api.Commit(h); err != nil {
 		return err
 	}
 	committed = true
+	if o.Native == nil {
+		setTargetGuardSnapshotCache(plan)
+		cacheUpdated = true
+	}
 	return nil
 }
 func tgFilterKey(f targetGuardFilter) windows.GUID {

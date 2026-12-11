@@ -286,15 +286,21 @@ func notifyExistingInstance(dataRoot, command string) (instanceMessage, error) {
 }
 
 func (a *App) startInstanceSignalMonitor() {
+	stopCh := a.stopCh
 	go func() {
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		requestPath := filepath.Join(a.engine.Store.Root, instanceRequestFileName)
 		legacyPath := filepath.Join(a.engine.Store.Root, showWindowRequestFileName)
-		for range ticker.C {
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+			}
 			if _, err := os.Stat(legacyPath); err == nil {
 				_ = os.Remove(legacyPath)
-				a.showWindow()
+				a.postUI(a.showWindow)
 			}
 			request, err := readInstanceMessage(a.engine.Store.Root, instanceRequestFileName)
 			if err != nil {
@@ -303,10 +309,10 @@ func (a *App) startInstanceSignalMonitor() {
 			_ = os.Remove(requestPath)
 			response := instanceMessage{Version: Version, PID: os.Getpid(), Command: request.Command, At: time.Now().Format(time.RFC3339)}
 			if body, marshalErr := json.Marshal(response); marshalErr == nil {
-				_ = storage.WritePrivateFileAtomic(filepath.Join(a.engine.Store.Root, instanceResponseFileName), body)
+				_ = storage.WritePrivateFileFast(filepath.Join(a.engine.Store.Root, instanceResponseFileName), body)
 			}
 			if request.Command == "show" {
-				a.showWindow()
+				a.postUI(a.showWindow)
 			}
 		}
 	}()

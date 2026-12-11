@@ -142,7 +142,16 @@ var (
 	flClashApplyMu              sync.Mutex
 	flClashRuntimeVerifyTimeout = 5 * time.Second
 	flClashRuntimeVerifyPoll    = 250 * time.Millisecond
+	flClashHTTPTransport        = &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+	}
 )
+
+func newFlClashHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: flClashHTTPTransport}
+}
 
 func applyFlClashRuntime(runtimeProfile string) error {
 	return applyFlClashRuntimeWithForce(runtimeProfile, false)
@@ -162,7 +171,7 @@ func applyFlClashRuntimeWithDNSMode(runtimeProfile string, forceReloadRequest, d
 	if settingsErr != nil {
 		return settingsErr
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := newFlClashHTTPClient(20 * time.Second)
 	controller, err := configuredFlClashController(dataRoot)
 	if err != nil {
 		return err
@@ -460,7 +469,7 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("连接 FlClash 控制器失败：%w", err)
+		return fmt.Errorf("连接代理内核控制器失败：%w", err)
 	}
 	defer drainAndCloseBody(response.Body)
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
@@ -468,10 +477,10 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 		// still applying the first request can keep the runtime permanently stale.
 		matched, verifyErr := waitForFlClashRuleState(client, controller, expected)
 		if verifyErr != nil {
-			return fmt.Errorf("FlClash 已接受配置，但无法核验运行状态：%w", verifyErr)
+			return fmt.Errorf("代理内核已接受配置，但无法核验运行状态：%w", verifyErr)
 		}
 		if !matched {
-			return errors.New("FlClash 已返回成功，但运行规则未实际生效")
+			return errors.New("代理内核已返回成功，但运行规则未实际生效")
 		}
 		// PUT normally applies TUN too. Avoid rebuilding the adapter twice.
 		alreadyApplied, readErr := controllerRuntimeMatches(client, controller, expected)
@@ -479,16 +488,16 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 			if patchErr := patchFlClashTunConfig(client, controller, raw); patchErr != nil {
 				// Losing the response does not mean the mutation failed.
 				if verified, verifyErr := waitForFlClashRuntime(client, controller, expected); verifyErr != nil || !verified {
-					return fmt.Errorf("FlClash 配置应用未确认，请等待内核恢复后重试：%w", patchErr)
+					return fmt.Errorf("代理内核配置应用未确认，请等待内核恢复后重试：%w", patchErr)
 				}
 			}
-		}
-		matched, verifyErr = waitForFlClashRuntime(client, controller, expected)
-		if verifyErr != nil {
-			return fmt.Errorf("FlClash 已接受配置，但无法核验运行状态：%w", verifyErr)
-		}
-		if !matched {
-			return errors.New("FlClash 已返回成功，但 TUN 或排除项未实际生效")
+			matched, verifyErr = waitForFlClashRuntime(client, controller, expected)
+			if verifyErr != nil {
+				return fmt.Errorf("代理内核已接受配置，但无法核验运行状态：%w", verifyErr)
+			}
+			if !matched {
+				return errors.New(describeFlClashRuntimeMismatch(client, controller, expected))
+			}
 		}
 		// Close existing connections so long-lived direct/proxy sockets bound
 		// to the previous interface reconnect immediately over the new egress.
@@ -519,9 +528,9 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 	message, _ := io.ReadAll(io.LimitReader(response.Body, flClashControllerDetailRead))
 	detail := sanitizeFlClashControllerDetail(string(message), controller.secret)
 	if detail == "" {
-		return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d", response.StatusCode)
+		return fmt.Errorf("代理内核拒绝加载运行配置：HTTP %d", response.StatusCode)
 	}
-	return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d，%s", response.StatusCode, detail)
+	return fmt.Errorf("代理内核拒绝加载运行配置：HTTP %d，%s", response.StatusCode, detail)
 }
 
 // applyFlClashRuntimeRollback restores a previously active runtime during
@@ -545,7 +554,7 @@ func applyFlClashRuntimeRollback(client *http.Client, controller flClashControll
 	endpoint := controller.baseURL + "/configs?force=true"
 	request, err := http.NewRequest(http.MethodPut, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("创建 FlClash 控制器请求失败：%w", err)
+		return fmt.Errorf("创建代理内核控制器请求失败：%w", err)
 	}
 	request.Header.Set("Content-Type", "application/json; charset=utf-8")
 	if controller.secret != "" {
@@ -553,38 +562,38 @@ func applyFlClashRuntimeRollback(client *http.Client, controller flClashControll
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return fmt.Errorf("连接 FlClash 控制器失败：%w", err)
+		return fmt.Errorf("连接代理内核控制器失败：%w", err)
 	}
 	defer drainAndCloseBody(response.Body)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, flClashControllerDetailRead))
 		detail := sanitizeFlClashControllerDetail(string(message), controller.secret)
 		if detail == "" {
-			return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d", response.StatusCode)
+			return fmt.Errorf("代理内核拒绝加载运行配置：HTTP %d", response.StatusCode)
 		}
-		return fmt.Errorf("FlClash 拒绝加载运行配置：HTTP %d，%s", response.StatusCode, detail)
+		return fmt.Errorf("代理内核拒绝加载运行配置：HTTP %d，%s", response.StatusCode, detail)
 	}
 	matched, verifyErr := waitForFlClashRuleState(client, controller, expected)
 	if verifyErr != nil {
-		return fmt.Errorf("FlClash 已接受配置，但无法核验运行状态：%w", verifyErr)
+		return fmt.Errorf("代理内核已接受配置，但无法核验运行状态：%w", verifyErr)
 	}
 	if !matched {
-		return errors.New("FlClash 已返回成功，但运行规则未实际生效")
+		return errors.New("代理内核已返回成功，但运行规则未实际生效")
 	}
 	alreadyApplied, readErr := controllerRuntimeMatches(client, controller, expected)
 	if readErr != nil || !alreadyApplied {
 		if patchErr := patchFlClashTunConfig(client, controller, raw); patchErr != nil {
 			if verified, vErr := waitForFlClashRuntime(client, controller, expected); vErr != nil || !verified {
-				return fmt.Errorf("FlClash 配置应用未确认，请等待内核恢复后重试：%w", patchErr)
+				return fmt.Errorf("代理内核配置应用未确认，请等待内核恢复后重试：%w", patchErr)
 			}
 		}
 	}
 	matched, verifyErr = waitForFlClashRuntime(client, controller, expected)
 	if verifyErr != nil {
-		return fmt.Errorf("FlClash 已接受配置，但无法核验运行状态：%w", verifyErr)
+		return fmt.Errorf("代理内核已接受配置，但无法核验运行状态：%w", verifyErr)
 	}
 	if !matched {
-		return errors.New("FlClash 已返回成功，但 TUN 或排除项未实际生效")
+		return errors.New(describeFlClashRuntimeMismatch(client, controller, expected))
 	}
 	_ = closeFlClashConnections(client, controller)
 	_ = flushFlClashDNSCache(client, controller)
@@ -639,6 +648,7 @@ func loadFlClashAppliedRuntimes(path string) (flClashAppliedRuntimes, error) {
 		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
 			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态损坏且无法隔离："+quarantineErr.Error())
 		} else {
+			invalidateAppliedFlClashRuntimeCache()
 			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态损坏，已隔离并重建")
 		}
 		return flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}, nil
@@ -649,6 +659,7 @@ func loadFlClashAppliedRuntimes(path string) (flClashAppliedRuntimes, error) {
 		if _, quarantineErr := quarantineStateFile(path); quarantineErr != nil {
 			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态版本不受支持且无法隔离："+quarantineErr.Error())
 		} else {
+			invalidateAppliedFlClashRuntimeCache()
 			logging.AppendRuntimeLog(filepath.Dir(path), "FlClash 应用状态版本不受支持，已隔离并重建")
 		}
 		return flClashAppliedRuntimes{Version: 1, Runtimes: map[string]flClashAppliedRuntime{}}, nil
@@ -673,7 +684,11 @@ func saveFlClashAppliedRuntime(path, runtimeKey, runtimeHash string) error {
 	if err != nil {
 		return err
 	}
-	return storage.WritePrivateFileAtomic(path, raw)
+	if err = storage.WritePrivateFileAtomic(path, raw); err != nil {
+		return err
+	}
+	invalidateAppliedFlClashRuntimeCache()
+	return nil
 }
 
 func waitForFlClashRuleState(client *http.Client, controller flClashController, expected flClashExpectedRuntime) (bool, error) {
@@ -691,6 +706,10 @@ func waitForFlClashRuntime(client *http.Client, controller flClashController, ex
 func waitForFlClashState(check func() (bool, error)) (bool, error) {
 	deadline := time.Now().Add(flClashRuntimeVerifyTimeout)
 	var lastErr error
+	step := 15 * time.Millisecond
+	if flClashRuntimeVerifyPoll > 0 && flClashRuntimeVerifyPoll < step {
+		step = flClashRuntimeVerifyPoll
+	}
 	for {
 		matched, err := check()
 		if err == nil && matched {
@@ -702,7 +721,13 @@ func waitForFlClashState(check func() (bool, error)) (bool, error) {
 		if time.Now().After(deadline) {
 			return false, lastErr
 		}
-		time.Sleep(flClashRuntimeVerifyPoll)
+		time.Sleep(step)
+		if step < flClashRuntimeVerifyPoll {
+			step *= 2
+			if step > flClashRuntimeVerifyPoll {
+				step = flClashRuntimeVerifyPoll
+			}
+		}
 	}
 }
 
@@ -715,19 +740,48 @@ func controllerRuleStateMatches(client *http.Client, controller flClashControlle
 }
 
 func controllerRuntimeMatches(client *http.Client, controller flClashController, expected flClashExpectedRuntime) (bool, error) {
-	matched, err := controllerRuleStateMatches(client, controller, expected)
-	if err != nil || !matched {
-		return matched, err
+	var (
+		actualRules   flClashControllerRules
+		actualConfig  flClashControllerConfig
+		actualProxies flClashControllerProxySet
+		rulesErr      error
+		configErr     error
+		proxiesErr    error
+		wg            sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		rulesErr = getFlClashControllerJSON(client, controller, "/rules", &actualRules)
+	}()
+	go func() {
+		defer wg.Done()
+		configErr = getFlClashControllerJSON(client, controller, "/configs", &actualConfig)
+	}()
+	go func() {
+		defer wg.Done()
+		proxiesErr = getFlClashControllerJSON(client, controller, "/proxies", &actualProxies)
+	}()
+	wg.Wait()
+	if rulesErr != nil {
+		return false, rulesErr
 	}
-	var actualConfig flClashControllerConfig
-	if err := getFlClashControllerJSON(client, controller, "/configs", &actualConfig); err != nil {
-		return false, err
+	if !rulesMatch(expected.Rules, actualRules.Rules) {
+		return false, nil
+	}
+	if configErr != nil {
+		return false, configErr
 	}
 	if expected.InterfaceName != "" && !strings.EqualFold(strings.TrimSpace(expected.InterfaceName), strings.TrimSpace(actualConfig.InterfaceName)) {
 		return false, nil
 	}
 	if expected.Tun.Enable != nil && *expected.Tun.Enable != actualConfig.Tun.Enable {
-		return false, nil
+		// Direct-only (wired priority) profiles exclude 0.0.0.0/0 so TUN captures
+		// no traffic anyway; accept tun.enable=false without stalling 5s trying
+		// to force WinTUN on when the proxy client has TUN disabled.
+		if !(flClashDirectOnlyExpected(expected) && !actualConfig.Tun.Enable) {
+			return false, nil
+		}
 	}
 	if expected.FindProcessMode != "" && !strings.EqualFold(expected.FindProcessMode, actualConfig.FindProcessMode) {
 		return false, nil
@@ -735,11 +789,30 @@ func controllerRuntimeMatches(client *http.Client, controller flClashController,
 	if !stringSetEqual(expected.Tun.RouteExcludeAddress, actualConfig.Tun.RouteExcludeAddress) {
 		return false, nil
 	}
-	var actualProxies flClashControllerProxySet
-	if err := getFlClashControllerJSON(client, controller, "/proxies", &actualProxies); err != nil {
-		return false, err
+	if proxiesErr != nil {
+		return false, proxiesErr
 	}
 	return controllerProxyNamesMatch(expected, actualProxies.Proxies), nil
+}
+
+func flClashDirectOnlyExpected(expected flClashExpectedRuntime) bool {
+	for _, entry := range expected.Tun.RouteExcludeAddress {
+		if strings.TrimSpace(entry) == "0.0.0.0/0" {
+			return true
+		}
+	}
+	return false
+}
+
+func describeFlClashRuntimeMismatch(client *http.Client, controller flClashController, expected flClashExpectedRuntime) string {
+	var actualConfig flClashControllerConfig
+	if err := getFlClashControllerJSON(client, controller, "/configs", &actualConfig); err == nil {
+		if expected.Tun.Enable != nil && *expected.Tun.Enable && !actualConfig.Tun.Enable &&
+			stringSetEqual(expected.Tun.RouteExcludeAddress, actualConfig.Tun.RouteExcludeAddress) {
+			return "代理内核已加载规则与排除项，但 TUN 未实际生效（请在代理客户端开启 TUN，或在「设置 → 代理与订阅」关闭代理内核联动）"
+		}
+	}
+	return "代理内核已返回成功，但 TUN 或排除项未实际生效"
 }
 
 func controllerProxyNamesMatch(expected flClashExpectedRuntime, actual map[string]json.RawMessage) bool {
@@ -1204,24 +1277,75 @@ func flClashFakeIPRangeValues(expected flClashExpectedRuntime, extra []string) [
 	return values
 }
 
+type flClashFakeIPOnly struct {
+	DNS struct {
+		FakeIPRange string `yaml:"fake-ip-range"`
+	} `yaml:"dns"`
+}
+
+type cachedRuntimeFakeIPFile struct {
+	size    int64
+	modTime int64
+	value   string
+}
+
+var runtimeFakeIPFileCache = struct {
+	mu      sync.Mutex
+	entries map[string]cachedRuntimeFakeIPFile
+}{entries: map[string]cachedRuntimeFakeIPFile{}}
+
 // flClashRuntimeFakeIPRangeValues adds the fake-ip-range of the runtime file
-// that is actually active. Callers must pass the same runtime they are
-// applying, verifying, or watching so a range change cannot be judged against
-// a different profile. A missing or unparseable runtime contributes nothing;
-// the caller reports that failure on its own path.
+// that is actually active. Results are cached by (path, size, modTime) and
+// decoded via a minimal 1-field struct so hot DNS queries avoid re-parsing
+// multi-MB proxy/rule lists from disk.
 func flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName string, extra []string) []string {
+	values, _ := flClashRuntimeFakeIPRangeValuesChecked(dataRoot, runtimeName, extra)
+	return values
+}
+
+// flClashRuntimeFakeIPRangeValuesChecked also reports whether reading and
+// parsing the runtime file succeeded (or the file did not exist), so callers
+// such as runtimeFakeIPRanges do not permanently cache transient file locks.
+func flClashRuntimeFakeIPRangeValuesChecked(dataRoot, runtimeName string, extra []string) ([]string, bool) {
+	values := append([]string(nil), extra...)
 	if runtimeName == "" {
-		return append([]string(nil), extra...)
+		return values, true
 	}
-	raw, err := os.ReadFile(filepath.Join(dataRoot, runtimeName))
+	path := filepath.Join(dataRoot, runtimeName)
+	info, err := os.Stat(path)
 	if err != nil {
-		return append([]string(nil), extra...)
+		return values, errors.Is(err, os.ErrNotExist)
 	}
-	expected, err := parseFlClashExpectedRuntime(raw)
+	modTime := info.ModTime().UnixNano()
+	runtimeFakeIPFileCache.mu.Lock()
+	if cached, ok := runtimeFakeIPFileCache.entries[path]; ok && cached.size == info.Size() && cached.modTime == modTime {
+		runtimeFakeIPFileCache.mu.Unlock()
+		if cached.value != "" {
+			values = append(values, cached.value)
+		}
+		return values, true
+	}
+	runtimeFakeIPFileCache.mu.Unlock()
+
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return append([]string(nil), extra...)
+		return values, false
 	}
-	return flClashFakeIPRangeValues(expected, extra)
+	var parsed flClashFakeIPOnly
+	if err := yaml.Unmarshal(raw, &parsed); err != nil {
+		return values, false
+	}
+	fakeRange := strings.TrimSpace(parsed.DNS.FakeIPRange)
+	runtimeFakeIPFileCache.mu.Lock()
+	if len(runtimeFakeIPFileCache.entries) > 32 {
+		runtimeFakeIPFileCache.entries = map[string]cachedRuntimeFakeIPFile{}
+	}
+	runtimeFakeIPFileCache.entries[path] = cachedRuntimeFakeIPFile{size: info.Size(), modTime: modTime, value: fakeRange}
+	runtimeFakeIPFileCache.mu.Unlock()
+	if fakeRange != "" {
+		values = append(values, fakeRange)
+	}
+	return values, true
 }
 
 // flClashDomainVerification separates a fatal verification error from a
@@ -1332,6 +1456,26 @@ func flClashDomainDNSStale(dataRoot, runtimeName string, rules []RouteRule) bool
 		return false
 	}
 	runtimeName = existingFlClashRuntimeName(dataRoot, runtimeName)
+	if runtimeName != "" {
+		if raw, readErr := os.ReadFile(filepath.Join(dataRoot, runtimeName)); readErr == nil {
+			if expected, parseErr := parseFlClashExpectedRuntime(raw); parseErr == nil && len(expected.DomainRules) > 0 {
+				allowed := make(map[string]bool, len(expected.DomainRules))
+				for _, d := range expected.DomainRules {
+					allowed[strings.ToLower(strings.TrimSpace(d))] = true
+				}
+				filtered := domains[:0]
+				for _, d := range domains {
+					if allowed[strings.ToLower(strings.TrimSpace(d))] {
+						filtered = append(filtered, d)
+					}
+				}
+				domains = filtered
+				if len(domains) == 0 {
+					return false
+				}
+			}
+		}
+	}
 	ranges, _ := effectiveFakeIPRanges(flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName, settings.FakeIPRanges))
 	client := &http.Client{Timeout: 5 * time.Second}
 	domains = uniqueStrings(domains)

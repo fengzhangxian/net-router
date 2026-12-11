@@ -126,13 +126,19 @@ func pageLayout(c *ui.Context) (sidebar, padding float32) {
 	return sideWidth, pagePadding
 }
 
-// adaptivePageBody keeps long forms reachable at small sizes without shrinking
-// text. The top bar and status bar remain outside this scroll container.
+// adaptivePageBody provides a single clean vertical scroll container for
+// non-list pages. The top bar and status bar stay pinned outside it.
 func adaptivePageBody(c *ui.Context, content func()) {
-	width, height := c.Size()
-	sidebar, padding := pageLayout(c)
-	ui.ScrollBoth(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-		ui.Column(c).Width(max(320, width-sidebar-2*padding)).
-			MinHeight(max(580, height-190)).Shrink(0).Padding(16, padding).Children(content)
+	adaptivePageBodyWithScroll(c, nil, content)
+}
+
+func adaptivePageBodyWithScroll(c *ui.Context, scroll *ui.ScrollState, content func()) {
+	_, padding := pageLayout(c)
+	s := ui.Scroll(c).Grow(1).MinHeight(0).FillWidth()
+	if scroll != nil {
+		s.TrackScroll(scroll)
+	}
+	s.Children(func() {
+		ui.Column(c).FillWidth().Shrink(0).Padding(14, padding, 18, padding).Children(content)
 	})
 }

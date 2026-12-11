@@ -356,9 +356,10 @@ func reconcileForwardingGuards(root string, enabled bool, adapters []network.Ada
 // forwarding must be disabled to prevent Windows TUN outbound self-reentry
 // (mihomo #3186) and IP_UNICAST_IF leakage onto another NIC.
 func forwardingGuardTargetAdapters(settings AppSettings, scheme DesktopScheme, snapshot network.Snapshot, mode string) ([]network.Adapter, error) {
-	if !settings.ProtectProxyEgress {
+	if !settings.ProtectProxyEgress || settings.ProxyCoreDisabled {
 		return nil, nil
 	}
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	var adapters []network.Adapter
 	add := func(id string) error {
 		if id == "" {

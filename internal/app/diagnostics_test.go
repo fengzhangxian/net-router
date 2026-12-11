@@ -62,13 +62,10 @@ func TestRunNetworkDiagnosticsUnreachableControllerAndMissingAdapters(t *testing
 	for _, item := range report.Items {
 		byName[item.Name] = item
 	}
-	if got := byName["主有线"]; got.Status != "error" || !strings.Contains(got.Detail, "网卡不存在") {
+	if got := byName["主线路"]; got.Status != "error" || !strings.Contains(got.Detail, "网卡不存在") {
 		t.Fatalf("missing wired adapter not reported: %+v", got)
 	}
-	if got := byName["备用无线"]; got.Status != "error" || !strings.Contains(got.Detail, "网卡不存在") {
-		t.Fatalf("missing wifi adapter not reported: %+v", got)
-	}
-	if got := byName["FlClash 控制器"]; got.Status != "warn" {
+	if got := byName["代理内核控制器"]; got.Status != "warn" {
 		t.Fatalf("unreachable controller should be warn, got %+v", got)
 	}
 	if got := byName["fake-ip"]; !strings.Contains(got.Detail, "控制器不可访问") {

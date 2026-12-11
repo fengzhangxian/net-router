@@ -108,6 +108,14 @@ func saveVersionedState(path string, value any) error {
 	return storage.WritePrivateFileAtomic(path, body)
 }
 
+func saveVersionedStateFast(path string, value any) error {
+	body, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	return storage.WritePrivateFileFast(path, body)
+}
+
 func reportQuarantinedState(root string, err error) {
 	if err == nil {
 		return

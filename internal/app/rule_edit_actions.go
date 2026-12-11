@@ -616,6 +616,9 @@ func (a *App) UndoRuleEdit() error {
 		return err
 	}
 	a.publishRuleEditorLocked()
+	if a.subscriptionEditingID != "" && a.subscriptionIndexByID(a.subscriptionEditingID) < 0 {
+		a.cancelSubscriptionEdit()
+	}
 	return nil
 }
 
@@ -639,6 +642,7 @@ func (a *App) DiscardRuleDraft() error {
 		return fmt.Errorf("删除规则草稿失败：%w", err)
 	}
 	a.publishRuleEditorLocked()
+	a.cancelSubscriptionEdit()
 	a.status = "规则草稿已放弃，当前配置未修改"
 	return nil
 }

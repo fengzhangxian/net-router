@@ -109,17 +109,11 @@ func runtimeFakeIPRanges(dataRoot string) []string {
 			complete = false
 			continue
 		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
+		var ok bool
+		values, ok = flClashRuntimeFakeIPRangeValuesChecked(dataRoot, name, values)
+		if !ok {
 			complete = false
-			continue
 		}
-		expected, err := parseFlClashExpectedRuntime(raw)
-		if err != nil {
-			complete = false
-			continue
-		}
-		values = flClashFakeIPRangeValues(expected, values)
 	}
 	runtimeFakeIPKey, runtimeFakeIPValue = key, values
 	runtimeFakeIPComplete, runtimeFakeIPAt = complete, time.Now()
@@ -257,10 +251,146 @@ func adapterCarriesTraffic(snapshot network.Snapshot, id string) bool {
 	return false
 }
 
-// hasUsableLine reports whether either configured physical line can currently
-// carry traffic.
+// defaultPhysicalEgressAdapter returns the highest-priority physical (non-tunnel,
+// non-virtual) adapter that is currently connected with an IPv4 default route.
+func defaultPhysicalEgressAdapter(snapshot network.Snapshot) (network.Adapter, bool) {
+	var best network.Adapter
+	var bestCost uint64
+	found := false
+	for _, route := range snapshot.Routes {
+		if route.Prefix != "0.0.0.0/0" {
+			continue
+		}
+		nh, err := netip.ParseAddr(route.NextHop)
+		if err != nil || !nh.Is4() || nh.IsUnspecified() {
+			continue
+		}
+		adapter, err := snapshot.Adapter(route.InterfaceID)
+		if err != nil || !adapter.Up || adapter.Kind == "Virtual" || adapterIsTunnel(adapter) {
+			continue
+		}
+		cost := uint64(route.Metric) + uint64(adapter.Metric)
+		if !found || cost < bestCost {
+			best, bestCost, found = adapter, cost, true
+		}
+	}
+	return best, found
+}
+
+// resolveSchemeAdapters aligns saved scheme adapter IDs/names with the current
+// snapshot. If a saved GUID is stale (e.g. after moving config to another PC or
+// reinstalling a NIC driver), it matches by saved adapter name; if neither
+// configured line matches a usable physical adapter on a single-NIC machine, it
+// binds the primary line to the active physical default-route adapter.
+func resolveSchemeAdapters(scheme DesktopScheme, snapshot network.Snapshot) DesktopScheme {
+	matchLine := func(id, name, excludeID string) (network.Adapter, bool) {
+		if strings.TrimSpace(id) != "" {
+			if a, err := snapshot.Adapter(id); err == nil && a.ID != excludeID {
+				return a, true
+			}
+		}
+		if strings.TrimSpace(name) != "" {
+			var fallback network.Adapter
+			foundFallback := false
+			for _, a := range snapshot.Adapters {
+				if a.ID == excludeID || adapterIsTunnel(a) {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(a.Name), strings.TrimSpace(name)) {
+					if a.Up {
+						return a, true
+					}
+					if !foundFallback {
+						fallback, foundFallback = a, true
+					}
+				}
+			}
+			if foundFallback {
+				return fallback, true
+			}
+		}
+		return network.Adapter{}, false
+	}
+
+	if wired, ok := matchLine(scheme.WiredID, scheme.WiredName, ""); ok {
+		scheme.WiredID, scheme.WiredName = wired.ID, wired.Name
+	}
+	if wifi, ok := matchLine(scheme.WifiID, scheme.WifiName, scheme.WiredID); ok {
+		scheme.WifiID, scheme.WifiName = wifi.ID, wifi.Name
+	}
+	// If neither saved line carries traffic (e.g. single-NIC PC with renamed
+	// adapter, driver reinstall, or stale GUID), adopt the active physical
+	// adapter into whichever configured slot is absent from the snapshot.
+	if !adapterCarriesTraffic(snapshot, scheme.WiredID) && !adapterCarriesTraffic(snapshot, scheme.WifiID) {
+		_, wiredExists := snapshot.Adapter(scheme.WiredID)
+		_, wifiExists := snapshot.Adapter(scheme.WifiID)
+		if active, ok := defaultPhysicalEgressAdapter(snapshot); ok {
+			switch {
+			case wiredExists != nil && wifiExists != nil:
+				if active.Kind == "Wi-Fi" && scheme.WiredID == "" {
+					scheme.WifiID, scheme.WifiName = active.ID, active.Name
+				} else {
+					scheme.WiredID, scheme.WiredName = active.ID, active.Name
+				}
+			case wiredExists != nil && active.ID != scheme.WifiID:
+				scheme.WiredID, scheme.WiredName = active.ID, active.Name
+			case wifiExists != nil && scheme.WifiID != "" && active.ID != scheme.WiredID:
+				scheme.WifiID, scheme.WifiName = active.ID, active.Name
+			}
+		}
+	}
+	if scheme.AutoAdaptNICs {
+		scheme = adaptSchemeToTopology(scheme, snapshot)
+	}
+	return scheme
+}
+
+// splitProxyAdapter returns the physical adapter that carries proxy node traffic
+// in split mode. When both physical lines carry traffic, proxy nodes use the
+// secondary wireless line; on a single-NIC machine (or when only one line is
+// connected), split mode runs natively on that sole active adapter.
+func splitProxyAdapter(scheme DesktopScheme, snapshot network.Snapshot) (id, name string, dualNIC bool) {
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	wiredUsable := adapterCarriesTraffic(snapshot, resolved.WiredID)
+	wifiUsable := resolved.WifiID != "" && resolved.WifiID != resolved.WiredID && adapterCarriesTraffic(snapshot, resolved.WifiID)
+	if wiredUsable && wifiUsable {
+		return resolved.WifiID, resolved.WifiName, true
+	}
+	if wiredUsable {
+		return resolved.WiredID, resolved.WiredName, false
+	}
+	if wifiUsable {
+		return resolved.WifiID, resolved.WifiName, false
+	}
+	if resolved.WifiName != "" && resolved.WifiID != resolved.WiredID {
+		return resolved.WifiID, resolved.WifiName, false
+	}
+	return resolved.WiredID, resolved.WiredName, false
+}
+
+// hasUsableLine reports whether any configured (or resolved) physical line can
+// currently carry traffic.
 func hasUsableLine(snapshot network.Snapshot, scheme DesktopScheme) bool {
-	return adapterCarriesTraffic(snapshot, scheme.WiredID) || adapterCarriesTraffic(snapshot, scheme.WifiID)
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	return adapterCarriesTraffic(snapshot, resolved.WiredID) || adapterCarriesTraffic(snapshot, resolved.WifiID)
+}
+
+// hasPhysicalWifiAdapter reports whether the machine currently exposes a Wi-Fi
+// adapter (distinct from the wired adapter) so background Wi-Fi reconnects do
+// not spam single-NIC desktops that have no wireless hardware.
+func hasPhysicalWifiAdapter(snapshot network.Snapshot, scheme DesktopScheme) bool {
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	if resolved.WifiID != "" && resolved.WifiID != resolved.WiredID {
+		if _, err := snapshot.Adapter(resolved.WifiID); err == nil {
+			return true
+		}
+	}
+	for _, a := range snapshot.Adapters {
+		if a.Kind == "Wi-Fi" && a.ID != resolved.WiredID {
+			return true
+		}
+	}
+	return false
 }
 
 // effectiveModeDirect reports whether the effective mode sends ordinary
@@ -273,19 +403,21 @@ func effectiveModeDirect(persistedMode, effectiveMode string) bool {
 
 // wifiReconnectDue is independent of the fallback switch: an unavailable
 // configured Wi-Fi line should be retried even when automatic mode fallback
-// was disabled. The caller throttles attempts to avoid repeatedly joining.
+// was disabled, provided the machine actually has a wireless adapter.
 func wifiReconnectDue(scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, now, nextAttempt time.Time) bool {
-	return scheme.Mode == "split" && settings.AutoConnectWifi &&
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	return resolved.Mode == "split" && resolved.WifiID != "" && settings.AutoConnectWifi &&
 		strings.TrimSpace(settings.WifiAutoConnectSSID) != "" && !now.Before(nextAttempt) &&
-		!adapterCarriesTraffic(snapshot, scheme.WifiID)
+		hasPhysicalWifiAdapter(snapshot, resolved) &&
+		!adapterCarriesTraffic(snapshot, resolved.WifiID)
 }
 
 // proxyRestartDue limits restart attempts after an active split scheme has
 // fallen back to wired because its proxy tunnel or controller is unavailable.
-// Wi-Fi outages are handled separately by wifiReconnectDue.
+// Works identically on both dual-NIC and single-NIC machines.
 func proxyRestartDue(scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, desiredMode string, now, nextAttempt time.Time) bool {
-	return scheme.Mode == "split" && desiredMode == "wired" && settings.AutoStartFlClash &&
-		adapterCarriesTraffic(snapshot, scheme.WiredID) && adapterCarriesTraffic(snapshot, scheme.WifiID) &&
+	return !settings.ProxyCoreDisabled && scheme.Mode == "split" && desiredMode == "wired" && settings.AutoStartFlClash &&
+		hasUsableLine(snapshot, scheme) &&
 		!now.Before(nextAttempt)
 }
 
@@ -294,25 +426,28 @@ func resolveEffectiveMode(dataRoot string, scheme DesktopScheme, snapshot networ
 }
 
 func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, wiredDown, wifiDown bool) (string, string) {
-	wiredUsable := !wiredDown && adapterCarriesTraffic(snapshot, scheme.WiredID)
-	wifiUsable := !wifiDown && adapterCarriesTraffic(snapshot, scheme.WifiID)
-	// The wireless line takes over whenever the wired line cannot carry
-	// traffic, even before the failover option is consulted: without it the
-	// machine would keep a dead primary configuration.
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	wiredUsable := !wiredDown && adapterCarriesTraffic(snapshot, resolved.WiredID)
+	wifiUsable := !wifiDown && resolved.WifiID != "" && resolved.WifiID != resolved.WiredID && adapterCarriesTraffic(snapshot, resolved.WifiID)
+	// When only the wireless line can carry traffic, run directly on it
+	// (split stays split over Wi-Fi; direct stays direct over Wi-Fi).
 	if !wiredUsable && wifiUsable {
+		if strings.TrimSpace(resolved.WiredID) == "" && strings.TrimSpace(resolved.WiredName) == "" {
+			return "wifi", ""
+		}
 		if wiredDown {
 			return "wifi", "有线默认网关连续探测无应答，使用无线线路"
 		}
 		return "wifi", "有线线路不可用，使用无线线路"
 	}
-	if scheme.Mode != "split" || !settings.AutoFallback {
-		return scheme.Mode, ""
+	if resolved.Mode != "split" || !settings.AutoFallback {
+		return resolved.Mode, ""
 	}
-	if !wifiUsable {
-		return "wired", "备用无线网卡不可用"
-	}
-	if !profileConfigured(scheme) {
-		return scheme.Mode, ""
+	// Single-NIC wired split is a first-class operating mode, not a fallback:
+	// when Wi-Fi is absent or disconnected, stay in "split" over the sole
+	// active wired adapter as long as the proxy core/tunnel itself is healthy.
+	if !proxyCoreActive(settings, resolved) {
+		return resolved.Mode, ""
 	}
 	tunnel := ResolveProxyTunnel(dataRoot, snapshot, settings)
 	switch tunnel.State {
@@ -322,10 +457,10 @@ func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, sna
 		// An unrecognised tunnel is not proof of an outage. Switching to the
 		// direct line here would silently bypass the proxy policy, so keep the
 		// persisted mode and let the operator configure the interface.
-		return scheme.Mode, "未识别到代理隧道，保持当前模式"
+		return resolved.Mode, "未识别到代理隧道，保持当前模式"
 	}
 	if err := checkFlClashController(dataRoot); err != nil {
-		return "wired", "FlClash 控制服务不可用"
+		return "wired", "代理内核控制服务不可用"
 	}
-	return scheme.Mode, ""
+	return resolved.Mode, ""
 }

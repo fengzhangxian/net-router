@@ -20,7 +20,7 @@ func (a *App) refreshConfigurationHistory(history *ConfigurationHistory) {
 	a.busy = true
 	go func() {
 		err := history.Refresh()
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.busy = false
 			if err != nil {
 				a.status = "读取配置历史失败"
@@ -40,7 +40,7 @@ func (a *App) previewConfigurationHistory(history *ConfigurationHistory, id stri
 	a.busy = true
 	go func() {
 		preview, err := history.Preview(id)
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.busy = false
 			if err != nil {
 				a.status = "无法预览该历史配置，请刷新历史列表"
@@ -63,7 +63,7 @@ func (a *App) restoreConfigurationHistory(history *ConfigurationHistory, preview
 	a.status = "正在恢复已保存的配置…"
 	go func() {
 		_, err := history.Restore(preview)
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.busy = false
 			if err != nil {
 				if !wasPaused {

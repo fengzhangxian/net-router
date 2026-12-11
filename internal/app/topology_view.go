@@ -67,16 +67,14 @@ func drawTopologyLane(p *ui.Painter, r ui.Rect, row TopologyRow, index int) {
 	p.Text(left.X+11, left.Y+44, flowText, 9, muted)
 
 	p.Text(ruleBox.X+11, ruleBox.Y+9, "分流规则", 10, muted)
-	p.Text(ruleBox.X+11, ruleBox.Y+26, truncateCanvas(row.Rule, 30), 12, ink)
-	p.Text(ruleBox.X+11, ruleBox.Y+44, "匹配策略", 9, muted)
+	p.Text(ruleBox.X+11, ruleBox.Y+28, truncateCanvas(row.Rule, 30), 12, ink)
 
 	p.Text(routeBox.X+11, routeBox.Y+9, "线路 / 出口网卡", 10, teal)
 	p.Text(routeBox.X+11, routeBox.Y+25, truncateCanvas(row.Route, 28), 12, ink)
 	p.Text(routeBox.X+11, routeBox.Y+44, truncateCanvas(row.Egress, 28), 9, blue)
 
 	p.Text(right.X+11, right.Y+9, "请求目标", 10, muted)
-	p.Text(right.X+11, right.Y+26, truncateCanvas(row.Destination, 28), 12, ink)
-	p.Text(right.X+11, right.Y+45, "实时流向", 9, blue)
+	p.Text(right.X+11, right.Y+28, truncateCanvas(row.Destination, 28), 12, ink)
 
 	p.AnimationFrameRate(30)
 }

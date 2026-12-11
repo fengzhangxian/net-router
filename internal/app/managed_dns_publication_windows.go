@@ -28,32 +28,46 @@ var errManagedDNSTargetUnavailable = errors.New("managed DNS target is unavailab
 // waits for the gate only within its own query deadline and then falls back to
 // the read-only prepared check, so a busy gate cannot be extended by a DNS
 // response that the holder itself may be waiting for.
-var managedDNSPublicationMu sync.Mutex
+// A buffered channel of size 1 replaces TryLock + 20ms sleep polling so waiters
+// wake up immediately on release with 0ms polling delay.
+var managedDNSPublicationGate = make(chan struct{}, 1)
+
+func releaseManagedDNSPublicationGate() {
+	<-managedDNSPublicationGate
+}
 
 func TryLockManagedDNSPublication() (func(), bool) {
-	if !managedDNSPublicationMu.TryLock() {
+	select {
+	case managedDNSPublicationGate <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(releaseManagedDNSPublicationGate) }, true
+	default:
 		return nil, false
 	}
-	return managedDNSPublicationMu.Unlock, true
 }
 
 // LockManagedDNSPublication waits for the gate with a bound. Holders are
 // apply/reconcile work that finishes on its own; the listener instead uses
 // awaitManagedDNSPublicationGate so its wait is capped by the query deadline.
 func LockManagedDNSPublication(timeout time.Duration) (func(), error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		if managedDNSPublicationMu.TryLock() {
-			return managedDNSPublicationMu.Unlock, nil
-		}
-		if time.Now().After(deadline) {
-			return nil, errors.New("managed DNS is still preparing addresses")
-		}
-		time.Sleep(managedDNSPublicationRetryInterval)
+	if unlock, ok := TryLockManagedDNSPublication(); ok {
+		return unlock, nil
+	}
+	if timeout <= 0 {
+		return nil, errors.New("managed DNS is still preparing addresses")
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case managedDNSPublicationGate <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(releaseManagedDNSPublicationGate) }, nil
+	case <-timer.C:
+		return nil, errors.New("managed DNS is still preparing addresses")
 	}
 }
 
-// awaitManagedDNSPublicationGate retries the non-blocking acquisition until the
+// awaitManagedDNSPublicationGate waits until the gate is released or the
 // caller's context expires. It is only used on the listener's answer path, so
 // the wait is bounded by the DNS query deadline and cancellation stays
 // responsive. A context without a deadline is never awaited: there is no bound,
@@ -62,21 +76,19 @@ func awaitManagedDNSPublicationGate(ctx context.Context) (func(), bool) {
 	if _, ok := ctx.Deadline(); !ok {
 		return nil, false
 	}
-	timer := time.NewTimer(managedDNSPublicationRetryInterval)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, false
-		case <-timer.C:
-		}
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	select {
+	case managedDNSPublicationGate <- struct{}{}:
 		if ctx.Err() != nil {
+			releaseManagedDNSPublicationGate()
 			return nil, false
 		}
-		if unlock, locked := TryLockManagedDNSPublication(); locked {
-			return unlock, true
-		}
-		timer.Reset(managedDNSPublicationRetryInterval)
+		var once sync.Once
+		return func() { once.Do(releaseManagedDNSPublicationGate) }, true
+	case <-ctx.Done():
+		return nil, false
 	}
 }
 
@@ -578,8 +590,13 @@ func (r *managedDNSBatchResult) skip(domain string) {
 // 离线的域名逐域跳过并记录日志，其余答案照常发布；其他计划错误仍整批失败。
 func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snapshot network.Snapshot, rules []RouteRule, answers []managedDNSAnswer, settings AppSettings, routeOp managedRouteOperator, guardOp targetGuardOperator, snapshotProviders ...func() (network.Snapshot, error)) (managedDNSBatchResult, error) {
 	var result managedDNSBatchResult
-	extraFakeRanges := mergedRuntimeFakeIPRanges(root, nil)
+	var extraFakeRanges []string
+	extraFakeLoaded := false
 	plan := func(snapshot network.Snapshot, now time.Time) ([]managedDNSPublication, error) {
+		if !extraFakeLoaded {
+			extraFakeRanges = mergedRuntimeFakeIPRanges(root, nil)
+			extraFakeLoaded = true
+		}
 		var entries []managedDNSPublication
 		for _, answer := range answers {
 			part, err := planManagedDNSPublications(snapshot, rules, answer.domain, answer.addresses, settings, extraFakeRanges...)
@@ -610,16 +627,33 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	// 稳态答案不读全量快照、也不排队等发布锁：实测单次 Snapshot 0.84–2.22s，
 	// 冷查询预算无法承担两次，因此已发布的地址只查台账、WFP 保护与本地路由状态。
 	published := len(answers) > 0
+	allExpiredOnly := len(answers) > 0
 	missReason, missDomain := "", ""
 	for _, answer := range answers {
 		if ok, reason := managedDNSPublishedFastPath(ctx, root, answer.domain, answer.addresses, rules, guardOp); !ok {
 			published = false
-			missReason, missDomain = reason, answer.domain
-			break
+			if missReason == "" {
+				missReason, missDomain = reason, answer.domain
+			}
+			if reason != "expired" {
+				allExpiredOnly = false
+				break
+			}
 		}
 	}
 	if published {
 		return result, ctx.Err()
+	}
+	// Fast TTL-only renewal: when every answer already has matching prepared
+	// ledger entries, active kernel route, active WFP guard, and identical
+	// adapter LUID—and only the ledger TTL expired—bump ExpiresAt without
+	// taking a full WindowsNetwork.Snapshot(), WFP transaction, or route reconcile.
+	if allExpiredOnly {
+		if renewed, renewErr := tryFastRenewManagedDNSPublications(ctx, root, rules, answers, routeOp, guardOp); renewErr != nil {
+			return result, renewErr
+		} else if renewed {
+			return result, ctx.Err()
+		}
 	}
 	logManagedDNSFastPathMiss(root, missDomain, missReason)
 	// Something has to be installed, so take the gate for the mutation. Waiting
@@ -812,9 +846,21 @@ func publishManagedDNSBatchWithOperators(ctx context.Context, root string, snaps
 	if err = recheck(); err != nil {
 		return result, err
 	}
-	// 失败后保留意图，修复完成前禁止应答。
-	if _, err = reconcileDesiredRoutesWithOperator(routePath, snapshot, desired, previous, nil, false, routeOp); err != nil {
-		return result, err
+	// Fast skip when routes are already identical in both snapshot and saved state.
+	routesAlreadyReady := len(migratedPrefixes) == 0 && len(desired) == len(previous.Routes)
+	if routesAlreadyReady {
+		for _, r := range desired {
+			if !managedDNSRouteRecorded(previous.Routes, r) || !routeInSnapshot(snapshot, r) {
+				routesAlreadyReady = false
+				break
+			}
+		}
+	}
+	if !routesAlreadyReady {
+		// 失败后保留意图，修复完成前禁止应答。
+		if _, err = reconcileDesiredRoutesWithOperator(routePath, snapshot, desired, previous, nil, false, routeOp); err != nil {
+			return result, err
+		}
 	}
 	mark("routes")
 	if err = ctx.Err(); err != nil {
@@ -867,4 +913,111 @@ func targetGuardFiltersEqual(a, b []targetGuardFilter) bool {
 		}
 	}
 	return true
+}
+
+// managedDNSRouteInstalledInKernel performs a single-entry GetIpForwardEntry2
+// lookup (~0.02ms) to confirm a renewed route was not dropped externally by
+// DHCP or link flap before extending its publication TTL.
+var managedDNSRouteInstalledInKernel = func(luid uint64, route ManagedNetworkRoute) bool {
+	if luid == 0 {
+		return false
+	}
+	prefix, err := netip.ParsePrefix(route.Prefix)
+	if err != nil {
+		return false
+	}
+	hop, err := netip.ParseAddr(route.NextHop)
+	if err != nil {
+		return false
+	}
+	_, err = winipcfg.LUID(luid).Route(prefix, hop)
+	return err == nil
+}
+
+// tryFastRenewManagedDNSPublications extends ExpiresAt for already-prepared,
+// verified entries whose only miss reason was TTL expiration, verifying live
+// kernel route presence and pruning unrelated expired entries before saving.
+func tryFastRenewManagedDNSPublications(ctx context.Context, root string, rules []RouteRule, answers []managedDNSAnswer, routeOp managedRouteOperator, guardOp targetGuardOperator) (bool, error) {
+	unlock, locked := TryLockManagedDNSPublication()
+	if !locked {
+		unlock, locked = awaitManagedDNSPublicationGate(ctx)
+	}
+	if !locked {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if check, ok := ctx.Value(managedDNSPolicyContextKey{}).(func() error); ok {
+		if err := check(); err != nil {
+			return false, err
+		}
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil || len(state.Entries) == 0 {
+		return false, nil
+	}
+	guards, err := managedDNSGuardSnapshot(ctx, guardOp)
+	if err != nil {
+		return false, nil
+	}
+	_, checkKernelRoute := routeOp.(windowsManagedRouteOperator)
+	routes := peekProxyRouteState(filepath.Join(root, proxyRoutesFileName)).Routes
+	now := managedDNSNow()
+	updatedAt := now.UTC().Format(time.RFC3339)
+	touched := false
+	for _, answer := range answers {
+		rule, rErr := matchingManagedDNSRule(rules, answer.domain)
+		if rErr != nil {
+			return false, nil
+		}
+		domain := normalizeManagedDNSDomain(answer.domain)
+		ttl := clampManagedDNSPublicationTTL(answer.ttl)
+		expiresAt := now.Add(ttl).UTC().Format(time.RFC3339)
+		for _, address := range answer.addresses {
+			if !address.Is4() {
+				return false, nil
+			}
+			prefix := netip.PrefixFrom(address, 32).String()
+			idx := -1
+			for i, e := range state.Entries {
+				if e.Prepared && e.RuleID == rule.ID && e.Domain == domain && e.Route.Prefix == prefix {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return false, nil
+			}
+			entry := state.Entries[idx]
+			targetOK := entry.TargetID == rule.TargetID
+			if !targetOK && rule.OfflinePolicy == OfflineBackup && rule.FallbackID != "" && entry.TargetID == rule.FallbackID {
+				targetOK = !managedDNSAdapterOnline(rule.TargetID)
+			}
+			if !targetOK || !managedDNSRouteRecorded(routes, entry.Route) || !managedDNSGuardRecorded(guards, prefix, entry.TargetLUID) {
+				return false, nil
+			}
+			if checkKernelRoute && !managedDNSRouteInstalledInKernel(entry.TargetLUID, entry.Route) {
+				return false, nil
+			}
+			if same, idErr := managedDNSAdapterIdentity(entry.TargetID, entry.TargetLUID); idErr != nil || !same {
+				return false, nil
+			}
+			state.Entries[idx].UpdatedAt = updatedAt
+			state.Entries[idx].ExpiresAt = expiresAt
+			touched = true
+		}
+	}
+	if !touched {
+		return false, nil
+	}
+	state.Entries, _ = pruneManagedDNSPublicationEntries(state.Entries, rules, now)
+	if err = saveVersionedStateFast(filepath.Join(root, managedDNSPublicationFileName), state); err != nil {
+		return false, err
+	}
+	return true, nil
 }

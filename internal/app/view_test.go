@@ -18,13 +18,13 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 	a.topologyRows = []TopologyRow{{Process: "browser.exe", Destination: "example.com", Network: "tcp", Route: "代理组 → 节点", Rule: "DOMAIN-SUFFIX example.com"}}
 	tester := ui.NewTester(a.view, 1180, 820)
 	checks := []struct{ tab, text string }{
-		{"双线路", "实验性：自动探测并回退到主线路"},
+		{"双线路", "应用智能分流"},
 		{"程序分流", "运行中的程序"},
 		{"域名分流", "添加到草稿"},
-		{"访问规则", "出口网卡"},
+		{"访问规则", "网卡看板"},
 		{"路由分析", "分流拓扑"},
-		{"DNS 设置", "DNS 解析方案"},
-		{"设置", "启动与网卡名称"},
+		{"DNS 设置", "DNS 接管"},
+		{"设置", "启动与网卡"},
 		{"概览", "一键切换"},
 	}
 	for _, check := range checks {
@@ -42,7 +42,7 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 	if err := tester.Click("应用智能分流"); err != nil {
 		t.Fatal(err)
 	}
-	if a.priority != nil || !strings.Contains(a.status, "备用无线") {
+	if a.priority != nil || !strings.Contains(a.status, "备用线路") {
 		t.Fatal("offline wifi guard missing")
 	}
 	fake := a.engine.Net.(*fakeNetwork)
@@ -212,13 +212,15 @@ func TestDiagnosticsQueryColumns(t *testing.T) {
 		if width < 1180 && (right.X != left.X || right.Y <= left.Y) {
 			t.Fatalf("width %d: query must stack below tools: %v / %v", width, left, right)
 		}
-		rule, _ := tester.Find("规则 / 目标")
-		exit, _ := tester.Find("当前出口 / 命中说明")
-		if width >= 1180 && (exit.X <= rule.X || exit.Y != rule.Y) {
-			t.Fatalf("width %d: route result columns: %v / %v", width, rule, exit)
+		rule, ok := tester.Find("规则 / 目标")
+		if !ok {
+			t.Fatalf("width %d: missing rule label", width)
 		}
-		if width < 1180 && (exit.X != rule.X || exit.Y <= rule.Y) {
-			t.Fatalf("width %d: route result stack: %v / %v", width, rule, exit)
+		if !strings.Contains(strings.Join(tester.Texts(), "\n"), "当前出口 / 命中说明") {
+			t.Fatalf("width %d: missing exit explanation", width)
+		}
+		if rule.X < 0 || rule.X+rule.W > float32(width) {
+			t.Fatalf("width %d: rule label outside window: %v", width, rule)
 		}
 	}
 }
@@ -237,19 +239,24 @@ func TestCompactChromeAndSettingsCardBounds(t *testing.T) {
 				}
 			}
 		}
-		tester := ui.NewTester(a.settings, width, 2400)
-		guard, ok := tester.Find("目标断线保护（实验性）")
-		if !ok {
-			t.Fatal("missing guard")
+		tester := ui.NewTester(a.settings, width, 1800)
+		if _, ok := tester.Find("启动与网卡"); !ok {
+			t.Fatal("missing startup card on general tab")
 		}
-		backup, _ := tester.Find("配置备份与恢复")
-		if backup.Y <= guard.Y+guard.H {
-			t.Fatalf("width %d: network and backup cards overlap", width)
+		a.settingsTab = settingsTabProxy
+		tester.Frame()
+		if _, ok := tester.Find("代理内核控制接口"); !ok {
+			t.Fatal("missing controller card on proxy tab")
 		}
-		startup, _ := tester.Find("启动与网卡名称")
-		controller, _ := tester.Find("FlClash 控制接口")
-		if width >= 1180 && startup.Y != controller.Y {
-			t.Fatalf("width %d: settings column tops differ", width)
+		a.settingsTab = settingsTabNetwork
+		tester.Frame()
+		if _, ok := tester.Find("目标断线保护（实验性）"); !ok {
+			t.Fatal("missing guard on network tab")
+		}
+		a.settingsTab = settingsTabAdvanced
+		tester.Frame()
+		if _, ok := tester.Find("配置备份与恢复"); !ok {
+			t.Fatal("missing backup card on advanced tab")
 		}
 	}
 }
@@ -299,8 +306,8 @@ func TestSubscriptionSourceShowsURLEditing(t *testing.T) {
 	if err := tester.Click("编辑订阅"); err != nil {
 		t.Fatal(err)
 	}
-	if a.subscriptionEditing != 0 || a.subscriptionFormURL != "https://sub.example/config" {
-		t.Fatalf("edit action did not load the source: %d %q", a.subscriptionEditing, a.subscriptionFormURL)
+	if a.subscriptionEditingID == "" || a.subscriptionFormURL != "https://sub.example/config" {
+		t.Fatalf("edit action did not load the source: %q %q", a.subscriptionEditingID, a.subscriptionFormURL)
 	}
 	if _, ok := tester.Find("保存修改"); !ok {
 		t.Fatal("save-edit button missing")

@@ -27,10 +27,14 @@ import (
 // flush unconfirmed) is a warning so an unavailable domain can never turn a
 // healthy apply into failure or trigger an endless retry loop.
 func refreshRuleResolutionAfterReload(dataRoot string, snapshot network.Snapshot, rules []RouteRule, runtimeName string, fakeRanges []string) ([]ResolvedRouteRule, []string, error) {
+	return refreshRuleResolutionAfterReloadOptions(dataRoot, snapshot, rules, runtimeName, fakeRanges, true)
+}
+
+func refreshRuleResolutionAfterReloadOptions(dataRoot string, snapshot network.Snapshot, rules []RouteRule, runtimeName string, fakeRanges []string, flushCache bool) ([]ResolvedRouteRule, []string, error) {
 	values := flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName, fakeRanges)
 	ranges, rangeWarnings := effectiveFakeIPRanges(values)
 	warnings := append([]string(nil), rangeWarnings...)
-	client := &http.Client{Timeout: 4 * time.Second}
+	client := newFlClashHTTPClient(4 * time.Second)
 	controller, err := configuredFlClashController(dataRoot)
 	if err != nil {
 		warnings = append(warnings, "FlClash DNS 核验不可用："+err.Error())
@@ -39,9 +43,11 @@ func refreshRuleResolutionAfterReload(dataRoot string, snapshot network.Snapshot
 	}
 	// A stale fake-IP lease survives a rule reload in the core's pool; flush it
 	// before asking the live DNS server so the answer reflects the new profile.
-	// The Windows cache is flushed later, after guards are updated.
-	if flushErr := flushFlClashDNSCache(client, controller); flushErr != nil {
-		warnings = append(warnings, "FlClash DNS 缓存刷新未确认："+flushErr.Error())
+	// Skip when the caller already flushed immediately before this step.
+	if flushCache {
+		if flushErr := flushFlClashDNSCache(client, controller); flushErr != nil {
+			warnings = append(warnings, "FlClash DNS 缓存刷新未确认："+flushErr.Error())
+		}
 	}
 	// Older callers may not have a runtime file. Without that evidence the
 	// existing strict verification still runs, with no managed exemption.
@@ -85,14 +91,20 @@ func refreshRuleResolutionAfterReload(dataRoot string, snapshot network.Snapshot
 }
 
 // syncRulesFromFlClash queries every enabled domain rule through the live core
-// and replaces LastAddress with the observed addresses. Fake answers clear the
-// cache instead of being persisted, including for domains with no prior cache.
+// concurrently (preserving deterministic rule/warning order) and replaces
+// LastAddress with the observed addresses. Fake answers clear the cache instead
+// of being persisted, including for domains with no prior cache.
 func syncRulesFromFlClash(client *http.Client, controller flClashController, snapshot network.Snapshot, rules []RouteRule, ranges []netip.Prefix, runtimes ...flClashExpectedRuntime) ([]string, []string, error) {
-	warnings := []string{}
-	fakeDomains := []string{}
-	probed := 0
-	serverFailures := 0
-	degraded := 0
+	type domainProbe struct {
+		index         int
+		rule          RouteRule
+		addresses     []netip.Addr
+		queryErr      error
+		degraded      bool
+		serverFailure bool
+		fatalErr      error
+	}
+	probes := make([]domainProbe, 0, len(rules))
 	for index := range rules {
 		rule := rules[index]
 		if !rule.Enabled || rule.Kind != "domain" || strings.TrimSpace(rule.Match) == "" {
@@ -102,23 +114,64 @@ func syncRulesFromFlClash(client *http.Client, controller flClashController, sna
 		if targetErr != nil || !target.Up {
 			continue
 		}
-		probed++
-		addresses, queryErr := flClashQueryDomainWithRetry(client, controller, rule.Match)
-		if queryErr != nil {
-			if len(runtimes) == 1 && managedDNSDomainFailure(client, controller, runtimes[0], rule.Match, queryErr) {
-				degraded++
-				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, queryErr))
-				continue
-			}
-			if flClashDomainQueryUnavailable(queryErr) {
-				// One upstream timeout only affects one name. Count it; only a
-				// failure of every probe means the core's DNS server is broken.
-				serverFailures++
-				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, queryErr))
-				continue
-			}
-			return warnings, fakeDomains, fmt.Errorf("%w：%s：%v", errFlClashDNSVerification, rule.Match, queryErr)
+		probes = append(probes, domainProbe{index: index, rule: rule})
+	}
+	if len(probes) > 0 {
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		for pIdx := range probes {
+			pIdx := pIdx
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				rule := probes[pIdx].rule
+				addresses, queryErr := flClashQueryDomainWithRetry(client, controller, rule.Match)
+				if queryErr != nil {
+					if len(runtimes) == 1 && managedDNSDomainFailure(client, controller, runtimes[0], rule.Match, queryErr) {
+						probes[pIdx].queryErr = queryErr
+						probes[pIdx].degraded = true
+						return
+					}
+					if flClashDomainQueryUnavailable(queryErr) {
+						probes[pIdx].queryErr = queryErr
+						probes[pIdx].serverFailure = true
+						return
+					}
+					probes[pIdx].fatalErr = fmt.Errorf("%w：%s：%v", errFlClashDNSVerification, rule.Match, queryErr)
+					return
+				}
+				probes[pIdx].addresses = addresses
+			}()
 		}
+		wg.Wait()
+	}
+
+	warnings := []string{}
+	fakeDomains := []string{}
+	probed := len(probes)
+	serverFailures := 0
+	degraded := 0
+	for _, p := range probes {
+		index := p.index
+		rule := p.rule
+		if p.fatalErr != nil {
+			return warnings, fakeDomains, p.fatalErr
+		}
+		if p.queryErr != nil {
+			if p.degraded {
+				degraded++
+				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, p.queryErr))
+				continue
+			}
+			if p.serverFailure {
+				serverFailures++
+				warnings = append(warnings, fmt.Sprintf("域名 %s 暂时无法解析：%v", rule.Match, p.queryErr))
+				continue
+			}
+		}
+		addresses := p.addresses
 		prefixes := []string{}
 		fakeAnswers := []string{}
 		invalidAnswers := []string{}
@@ -180,9 +233,10 @@ type ConfigurationSyncResult struct {
 	CompletedAt     string
 	ResolvedRules   []ResolvedRouteRule
 	EffectiveMode   string
-	DidFetchProfile bool
-	FlClashApplied  bool
-	FallbackReason  string
+	DidFetchProfile      bool
+	FlClashApplied       bool
+	ProxyCoreAutoSkipped bool
+	FallbackReason       string
 }
 
 func SyncConfiguration(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, forceSubscription bool, persistedMode string) (ConfigurationSyncResult, error) {
@@ -219,6 +273,7 @@ type configurationContext struct {
 // false for previews: renaming a damaged route inventory there would forget the
 // routes this program still owns and leave them behind.
 func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, effectiveMode string, repair bool) (configurationContext, error) {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	ctx := configurationContext{}
 	rules, err := (RouteRuleStore{Root: dataRoot}).Load()
 	if err != nil {
@@ -244,15 +299,18 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 	// already answers correctly; using the OS resolver here only produced a burst
 	// of "保留上次已知地址" warnings that the later refresh immediately replaced.
 	var domainLookup func(context.Context, string, string) ([]netip.Addr, error)
-	if controller, controllerErr := configuredFlClashController(dataRoot); controllerErr == nil {
-		client := &http.Client{Timeout: 4 * time.Second}
-		domainLookup = func(_ context.Context, domain, _ string) ([]netip.Addr, error) {
-			return flClashQueryDomain(client, controller, domain)
+	proxyOnline := !settings.ProxyCoreDisabled && ResolveProxyTunnel(dataRoot, snapshot, settings).Online()
+	if proxyOnline {
+		if controller, controllerErr := configuredFlClashController(dataRoot); controllerErr == nil {
+			client := &http.Client{Timeout: 4 * time.Second}
+			domainLookup = func(_ context.Context, domain, _ string) ([]netip.Addr, error) {
+				return flClashQueryDomain(client, controller, domain)
+			}
 		}
-	}
-	if settings.ManagedDNS.Enabled {
-		// A preview must not trigger the live proxy's publication side effects.
-		domainLookup = managedDNSCachedLookup(rules)
+		if settings.ManagedDNS.Enabled {
+			// A preview must not trigger the live proxy's publication side effects.
+			domainLookup = managedDNSCachedLookup(rules)
+		}
 	}
 	ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, rules, domainLookup, RouteResolutionOptions{FakeIPRanges: ruleFakeRanges})
 	policy, err := (RoutingPolicyStore{Root: dataRoot}).Load()
@@ -313,6 +371,7 @@ func mergedRuntimeFakeIPRanges(dataRoot string, extra []string) []string {
 }
 
 func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, forceSubscription bool, persistedMode string, forceFlClashReload bool) (ConfigurationSyncResult, error) {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	result := ConfigurationSyncResult{EffectiveMode: scheme.Mode, CompletedAt: time.Now().Format(time.RFC3339)}
 	if err := requireNetworkResourceWriter(); err != nil {
 		return result, err
@@ -355,7 +414,16 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	// Prepare the listener and the answers it may publish before the apply takes
 	// the publication gate: the core will be pointed at this listener by the
 	// profile, so every rule root must already have protection and routes.
-	if err = prepareManagedDNSRuntime(dataRoot, ctx.Settings, snapshot, ctx.Rules, ctx.Options.CompanyDNS); err != nil {
+	// When local proxy core linkage is disabled, no core queries the listener,
+	// so keep managed DNS disabled and shut down any leftover listener cleanly.
+	proxyWanted := proxyCoreActive(ctx.Settings, scheme)
+	proxyAutoSkipped := proxyWanted && !forceSubscription && !ResolveProxyTunnel(dataRoot, snapshot, ctx.Settings).Online()
+	effectiveManagedDNSSettings := ctx.Settings
+	if effectiveManagedDNSSettings.ProxyCoreDisabled || proxyAutoSkipped {
+		effectiveManagedDNSSettings.ManagedDNS.Enabled = false
+	}
+	pubChanged, err := prepareManagedDNSRuntime(dataRoot, effectiveManagedDNSSettings, snapshot, ctx.Rules, ctx.Options.CompanyDNS)
+	if err != nil {
 		return result, fmt.Errorf("受管 DNS 准备失败：%w", err)
 	}
 	dnsCommitted := false
@@ -392,13 +460,15 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	if err = lockPublication(); err != nil {
 		return result, err
 	}
-	if ctx.Settings.ManagedDNS.Enabled {
-		// Preflight installed resources, so the old input snapshot is stale.
-		fresh, snapshotErr := (network.WindowsNetwork{}).Snapshot()
-		if snapshotErr != nil {
-			return result, snapshotErr
+	if effectiveManagedDNSSettings.ManagedDNS.Enabled {
+		// Only re-snapshot when preflight actually modified published routes/guards.
+		if pubChanged {
+			fresh, snapshotErr := (network.WindowsNetwork{}).Snapshot()
+			if snapshotErr != nil {
+				return result, snapshotErr
+			}
+			snapshot = fresh
 		}
-		snapshot = fresh
 		mergedFakeRanges := flClashRuntimeFakeIPRangeValues(dataRoot, flClashRuntimeName(result.EffectiveMode), ctx.Settings.FakeIPRanges)
 		ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, ctx.Rules, managedDNSCachedLookup(ctx.Rules), RouteResolutionOptions{FakeIPRanges: mergedFakeRanges})
 		ctx.Options.RulePrefixes = nil
@@ -408,7 +478,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		ctx.Options.RulePrefixes = uniqueSortedPrefixes(ctx.Options.RulePrefixes)
 	}
 	ctx.Options.DirectOnly = directOnly
-	ctx.Options.ManagedDNS = ctx.Settings.ManagedDNS
+	ctx.Options.ManagedDNS = effectiveManagedDNSSettings.ManagedDNS
 	result.ResolvedRules = ctx.Resolved
 	// Append so the rules-repair notice recorded above survives.
 	result.Warnings = append(result.Warnings, ctx.Warnings...)
@@ -465,6 +535,12 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			return nil, nil
 		},
 		Cleanup: func() error {
+			// When both ManagedDNS and TargetGuard are explicitly disabled, clear
+			// any leftover managed DNS publication records so stale WFP BLOCK
+			// filters do not survive until their TTL expires (up to 24h).
+			if !settings.ManagedDNS.Enabled && !settings.TargetGuardEnabled {
+				_ = os.Remove(filepath.Join(dataRoot, managedDNSPublicationFileName))
+			}
 			if cleanupErr := CleanupTargetGuards(dataRoot); cleanupErr != nil {
 				return cleanupErr
 			}
@@ -485,7 +561,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			return err
 		}
 		if err = tx.Step("IPv6 出口保护", func() error {
-			return protectIPv6EgressFor(dataRoot, settings, result.EffectiveMode, persisted, scheme, snapshot)
+			return protectIPv6EgressForSync(dataRoot, settings, result.EffectiveMode, persisted, scheme, snapshot, proxyWanted && !proxyAutoSkipped)
 		}); err != nil {
 			return err
 		}
@@ -495,8 +571,19 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		unlockPublication()
 		options := ctx.Options
 		subscription := SubscriptionResult{}
-		if profileConfigured(scheme) {
+		// Auto-detect whether a local proxy TUN is online right now. When no
+		// proxy tunnel is active and the caller did not explicitly request a
+		// subscription push, run cleanly in Windows routing mode without
+		// stalling 5s on an idle controller or popping up proxy warnings.
+		if proxyAutoSkipped {
+			result.ProxyCoreAutoSkipped = true
+		}
+		if proxyWanted && !result.ProxyCoreAutoSkipped {
 			if err = tx.Step("准备订阅", func() error {
+				if forceSubscription {
+					invalidateProxyEndpointCache()
+					invalidateDirectExclusionCache()
+				}
 				prepared, prepErr := prepareSubscriptions(dataRoot, scheme, forceSubscription)
 				subscription = prepared
 				result.Subscription = prepared
@@ -511,35 +598,21 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 				return err
 			}
 			if subscription.Path != "" {
-				var splitOptions, wiredOptions ProfileOptions
-				wifiOptions, wifiErr := profileOptionsForMode(settings, scheme, snapshot, options, "wifi")
-				var wifiSummary ProfileSummary
-				var wifiEndpoints []string
-				splitErr := fmt.Errorf("未配置备用无线网卡，已跳过智能分流配置")
-				if scheme.WifiID != "" && scheme.WifiName != "" {
-					splitOptions, splitErr = profileOptionsForMode(settings, scheme, snapshot, options, "split")
-				}
-				wiredOptions, wiredErr := profileOptionsForMode(settings, scheme, snapshot, options, "wired")
-				var splitSummary, wiredSummary ProfileSummary
-				var endpoints []string
 				if err = tx.Step("生成运行配置", func() error {
-					// 仅无线模式不会加载智能分流配置，生成它只会在每次巡检多解析
-					// 一遍节点和代理提供者；切回分流时这里会重新生成。
-					if splitErr == nil && result.EffectiveMode != "wifi" {
-						splitSummary, endpoints, splitErr = generateFlClashProfile(dataRoot, subscription.Path, splitOptions)
-					}
-					if wiredErr == nil {
-						wiredSummary, _, wiredErr = generateFlClashProfile(dataRoot, subscription.Path, wiredOptions)
-					}
-					if result.EffectiveMode == "wifi" && wifiErr == nil {
-						wifiSummary, wifiEndpoints, wifiErr = generateFlClashProfile(dataRoot, subscription.Path, wifiOptions)
-					}
-					if result.EffectiveMode == "wifi" {
+					// Generate only the target mode synchronously using the already-captured
+					// snapshot so mode switching never blocks on standby profile generation or
+					// unused mode option compilation.
+					switch result.EffectiveMode {
+					case "wifi":
+						wifiOptions, wifiErr := profileOptionsForMode(settings, scheme, snapshot, options, "wifi")
+						var wifiSummary ProfileSummary
+						var wifiEndpoints []string
+						if wifiErr == nil {
+							wifiSummary, wifiEndpoints, wifiErr = generateFlClashProfileWithSnapshot(dataRoot, subscription.Path, wifiOptions, snapshot)
+						}
 						result.Summary = wifiSummary
 						result.Generated = wifiErr == nil
 						result.Warnings = append(result.Warnings, wifiSummary.Warnings...)
-						// 与智能分流一致：配置生成失败不能让整次同步回滚。回滚只会
-						// 把失效有线网关的旧配置和路由装回去，下一轮巡检仍会失败。
 						if wifiErr != nil {
 							result.Warnings = append(result.Warnings, "仅无线运行配置生成失败："+wifiErr.Error())
 							return nil
@@ -547,22 +620,37 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 						if !directOnly {
 							result.ProxyEndpoints = wifiEndpoints
 						}
-					} else if result.EffectiveMode == "split" {
-						// A profile failure is reported as a warning so routes and
-						// rules still apply, matching the behavior before 0.4.0.
-						result.Summary, result.ProxyEndpoints = splitSummary, endpoints
-						result.Generated = splitErr == nil
-						result.Warnings = append(result.Warnings, splitSummary.Warnings...)
-					} else {
+					case "wired":
+						wiredOptions, wiredErr := profileOptionsForMode(settings, scheme, snapshot, options, "wired")
+						var wiredSummary ProfileSummary
+						if wiredErr == nil {
+							wiredSummary, _, wiredErr = generateFlClashProfileWithSnapshot(dataRoot, subscription.Path, wiredOptions, snapshot)
+						}
 						result.Summary = wiredSummary
 						result.Generated = wiredErr == nil
 						result.Warnings = append(result.Warnings, wiredSummary.Warnings...)
-					}
-					if splitErr != nil && result.EffectiveMode != "wifi" {
-						result.Warnings = append(result.Warnings, "智能分流配置生成失败："+splitErr.Error())
-					}
-					if wiredErr != nil && result.EffectiveMode != "wifi" {
-						result.Warnings = append(result.Warnings, "有线应急配置生成失败："+wiredErr.Error())
+						if wiredErr != nil {
+							result.Warnings = append(result.Warnings, "有线应急配置生成失败："+wiredErr.Error())
+						}
+					default: // split
+						splitOptions, splitErr := profileOptionsForMode(settings, scheme, snapshot, options, "split")
+						var splitSummary ProfileSummary
+						var endpoints []string
+						if splitErr == nil {
+							splitSummary, endpoints, splitErr = generateFlClashProfileWithSnapshot(dataRoot, subscription.Path, splitOptions, snapshot)
+						}
+						result.Summary, result.ProxyEndpoints = splitSummary, endpoints
+						result.Generated = splitErr == nil
+						result.Warnings = append(result.Warnings, splitSummary.Warnings...)
+						if splitErr != nil {
+							result.Warnings = append(result.Warnings, "智能分流配置生成失败："+splitErr.Error())
+						}
+						// Refresh standby wired profile if missing so emergency failover stays ready.
+						if _, statErr := os.Stat(filepath.Join(dataRoot, flClashRuntimeName("wired"))); errors.Is(statErr, os.ErrNotExist) {
+							if wiredOptions, wiredErr := profileOptionsForMode(settings, scheme, snapshot, options, "wired"); wiredErr == nil {
+								_, _, _ = generateFlClashProfileWithSnapshot(dataRoot, subscription.Path, wiredOptions, snapshot)
+							}
+						}
 					}
 					return nil
 				}); err != nil {
@@ -587,7 +675,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 							// Keep routes and guards consistent with the wireless line
 							// and report the failure. A fatal error here would roll
 							// everything back and make the inspection retry in a loop.
-							result.Warnings = append(result.Warnings, "FlClash 自动加载失败："+applyErr.Error()+"；已保留生成配置与专用路由，请确认 FlClash 正在运行")
+							result.Warnings = append(result.Warnings, "代理内核自动加载失败："+applyErr.Error()+"；已保留生成配置与专用路由")
 							return nil
 						}
 						result.FlClashApplied = true
@@ -598,7 +686,8 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 				}
 				if result.FlClashApplied && hasEnabledDomainRule(ctx.Rules) {
 					if err = tx.Step("核验域名解析", func() error {
-						resolved, dnsWarnings, fatalErr := refreshRuleResolutionAfterReload(dataRoot, snapshot, ctx.Rules, flClashRuntimeName(result.EffectiveMode), settings.FakeIPRanges)
+						// applyFlClashRuntimeWithDNSMode already flushed FlClash DNS cache on reload.
+						resolved, dnsWarnings, fatalErr := refreshRuleResolutionAfterReloadOptions(dataRoot, snapshot, ctx.Rules, flClashRuntimeName(result.EffectiveMode), settings.FakeIPRanges, false)
 						ctx.Resolved = resolved
 						result.ResolvedRules = resolved
 						result.Warnings = uniqueStrings(append(result.Warnings, dnsWarnings...))
@@ -617,10 +706,14 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		if result.EffectiveMode == "wired" {
 			result.ProxyEndpoints = nil
 		}
-		preserveProxyRoutes := result.EffectiveMode == "split"
+		proxyRouteAdapter := scheme.WifiName
+		if result.EffectiveMode == "split" {
+			_, proxyRouteAdapter, _ = splitProxyAdapter(scheme, snapshot)
+		}
+		preserveProxyRoutes := result.EffectiveMode == "split" && proxyWanted && !result.ProxyCoreAutoSkipped
 		publication := configurationPublishSteps{
 			RebuildRoutes: func() error {
-				routeWarnings, routeErr := ReconcileManagedRoutes(dataRoot, snapshot, result.EffectiveMode, scheme.WifiName, scheme.WiredName, result.ProxyEndpoints, result.ResolvedRules, preserveProxyRoutes)
+				routeWarnings, routeErr := ReconcileManagedRoutes(dataRoot, snapshot, result.EffectiveMode, proxyRouteAdapter, scheme.WiredName, result.ProxyEndpoints, result.ResolvedRules, preserveProxyRoutes)
 				result.Warnings = uniqueStrings(append(result.Warnings, routeWarnings...))
 				if routeErr != nil {
 					return fmt.Errorf("应用 Windows 专用路由失败：%w", routeErr)
@@ -662,7 +755,9 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		unlockPublication()
 		if result.FlClashApplied {
 			if err = tx.Step("核验系统 DNS 路径", func() error {
-				warnings, verifyErr := completeDeferredFlClashDNS(dataRoot, flClashRuntimeName(result.EffectiveMode), ctx.Rules, settings.FakeIPRanges)
+				// FlClash controller DNS was already verified in the reload + rule-resolution
+				// steps above; finish by verifying OS DNS resolution and recording the applied hash.
+				warnings, verifyErr := completeDeferredFlClashDNSWithOptions(dataRoot, flClashRuntimeName(result.EffectiveMode), ctx.Rules, settings.FakeIPRanges, false)
 				result.Warnings = uniqueStrings(append(result.Warnings, warnings...))
 				if verifyErr != nil {
 					result.FlClashApplied = false
@@ -688,7 +783,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		return fail(err)
 	}
 	dnsCommitted = true
-	if scheme.WiredID != "" {
+	if scheme.WiredID != "" || scheme.WifiID != "" {
 		profileSyncedAt := scheme.LastProfileSync
 		if result.DidFetchProfile {
 			profileSyncedAt = result.Subscription.UpdatedAt
@@ -845,6 +940,10 @@ func firstFakeIPv4(addresses []netip.Addr, ranges []netip.Prefix) (netip.Addr, b
 // so a failure cannot leave a success checkpoint behind. A core PUT may already
 // publish new answers before this point; the ordering narrows that window.
 func completeDeferredFlClashDNS(dataRoot, runtimeName string, rules []RouteRule, fakeRanges []string) ([]string, error) {
+	return completeDeferredFlClashDNSWithOptions(dataRoot, runtimeName, rules, fakeRanges, true)
+}
+
+func completeDeferredFlClashDNSWithOptions(dataRoot, runtimeName string, rules []RouteRule, fakeRanges []string, recheckController bool) ([]string, error) {
 	path := filepath.Join(dataRoot, runtimeName)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -859,31 +958,50 @@ func completeDeferredFlClashDNS(dataRoot, runtimeName string, rules []RouteRule,
 	// Reading the runtime first keeps the OS gate from accepting an address the
 	// controller gate would reject.
 	values := flClashFakeIPRangeValues(expected, fakeRanges)
-	warnings, verifyErr := verifySystemRuleDomains(rules, values)
+	// Intersect with expected.DomainRules so domains intentionally stripped from
+	// the active runtime (e.g. wired public domains during Wi-Fi fallback) do not
+	// fail system DNS verification and trigger rollback loops.
+	verifyRules := rules
+	if len(expected.DomainRules) > 0 {
+		allowed := make(map[string]bool, len(expected.DomainRules))
+		for _, d := range expected.DomainRules {
+			allowed[strings.ToLower(strings.TrimSpace(d))] = true
+		}
+		filtered := make([]RouteRule, 0, len(rules))
+		for _, r := range rules {
+			if r.Kind != "domain" || allowed[strings.ToLower(strings.TrimSpace(r.Match))] {
+				filtered = append(filtered, r)
+			}
+		}
+		verifyRules = filtered
+	}
+	warnings, verifyErr := verifySystemRuleDomains(verifyRules, values)
 	if verifyErr != nil {
 		return warnings, verifyErr
 	}
-	client := &http.Client{Timeout: 4 * time.Second}
-	controller, err := configuredFlClashController(dataRoot)
-	if err != nil {
-		return warnings, fmt.Errorf("FlClash DNS 核验不可用：%w", err)
-	}
-	if flushErr := flushFlClashDNSCache(client, controller); flushErr != nil {
-		warnings = append(warnings, "FlClash DNS 缓存刷新未确认："+flushErr.Error())
-	}
-	expected.DomainRules = nil
-	for _, rule := range rules {
-		if rule.Enabled && rule.Kind == "domain" && strings.TrimSpace(rule.Match) != "" {
-			expected.DomainRules = append(expected.DomainRules, strings.TrimSpace(rule.Match))
+	if recheckController {
+		client := newFlClashHTTPClient(4 * time.Second)
+		controller, err := configuredFlClashController(dataRoot)
+		if err != nil {
+			return warnings, fmt.Errorf("FlClash DNS 核验不可用：%w", err)
 		}
-	}
-	// The OS gate above uses the same merged values; the controller helper also
-	// merges defensively so a caller that passes only settings stays protected.
-	expected.managedDNSRoot = dataRoot
-	controllerWarnings, controllerErr := verifyFlClashDomainDNS(client, controller, expected, values, false)
-	warnings = uniqueStrings(append(warnings, controllerWarnings...))
-	if controllerErr != nil {
-		return warnings, controllerErr
+		if flushErr := flushFlClashDNSCache(client, controller); flushErr != nil {
+			warnings = append(warnings, "FlClash DNS 缓存刷新未确认："+flushErr.Error())
+		}
+		expected.DomainRules = nil
+		for _, rule := range rules {
+			if rule.Enabled && rule.Kind == "domain" && strings.TrimSpace(rule.Match) != "" {
+				expected.DomainRules = append(expected.DomainRules, strings.TrimSpace(rule.Match))
+			}
+		}
+		// The OS gate above uses the same merged values; the controller helper also
+		// merges defensively so a caller that passes only settings stays protected.
+		expected.managedDNSRoot = dataRoot
+		controllerWarnings, controllerErr := verifyFlClashDomainDNS(client, controller, expected, values, false)
+		warnings = uniqueStrings(append(warnings, controllerWarnings...))
+		if controllerErr != nil {
+			return warnings, controllerErr
+		}
 	}
 	sum := sha256.Sum256(raw)
 	return warnings, saveFlClashAppliedRuntime(
@@ -915,23 +1033,17 @@ func applyConfigurationWithTargetGuard(tx *applyTransaction, enabled bool, guard
 }
 
 func saveSchemeSyncMetadata(store SchemeStore, effective DesktopScheme, persistedMode, completedAt string) error {
-	persisted := effective
-	// The startup setting may have changed after the caller read the scheme.
+	// The scheme on disk is authoritative for user-owned fields (adapter IDs,
+	// DefaultEgress, subscriptions, startup, DNS, exclusions). Sync only owns
+	// the mode and the profile sync timestamp, so transient adapter resolution
+	// never overwrites saved adapter bindings or drops DefaultEgress.
 	current, err := store.Load()
 	if err != nil {
 		return err
 	}
+	persisted := effective
 	if current != nil {
-		// Keep fields the UI may have changed while this sync ran; the sync
-		// only owns the mode and the profile sync time.
-		persisted.StartOnLogin = current.StartOnLogin
-		persisted.Subscriptions = current.Subscriptions
-		persisted.SubscriptionURL = current.SubscriptionURL
-		persisted.ProfileSource = current.ProfileSource
-		persisted.ProfileMode = current.ProfileMode
-		persisted.CompanyDNS = current.CompanyDNS
-		persisted.CompanyDNSManual = current.CompanyDNSManual
-		persisted.ProfileExclusions = current.ProfileExclusions
+		persisted = *current
 	}
 	switch persistedMode {
 	case "split", "wired":
@@ -971,15 +1083,20 @@ func profileConfigured(scheme DesktopScheme) bool {
 	return false
 }
 
+// proxyCoreActive reports whether Net Router should synchronize with a local
+// Mihomo/Clash-compatible proxy core. When ProxyCoreDisabled is true, Net
+// Router operates purely on Windows routes, metrics, DNS and guards without
+// requiring FlClash or any external proxy client.
+func proxyCoreActive(settings AppSettings, scheme DesktopScheme) bool {
+	return !settings.ProxyCoreDisabled && profileConfigured(scheme)
+}
+
 func bindBuiltInRules(rules []RouteRule, snapshot network.Snapshot, scheme DesktopScheme) []RouteRule {
 	targetID, targetName := scheme.WiredID, scheme.WiredName
 	if targetID == "" {
 		targetName = ""
-		for _, adapter := range snapshot.Adapters {
-			if adapter.Kind == "Ethernet" && adapter.Up {
-				targetID, targetName = adapter.ID, adapter.Name
-				break
-			}
+		if active, ok := defaultPhysicalEgressAdapter(snapshot); ok {
+			targetID, targetName = active.ID, active.Name
 		}
 	}
 	next := append([]RouteRule(nil), rules...)

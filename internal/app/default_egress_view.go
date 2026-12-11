@@ -29,7 +29,12 @@ func defaultEgressCard(c *ui.Context, editor *DefaultEgressEditor, snapshot netw
 	active := make([]EgressRow, 0, len(rows))
 	var inactiveNames, inactiveReasons []string
 	for _, item := range rows {
-		if item.Selected || CheckDefaultEgressAdd(snapshot, item.Preference.ID) == nil {
+		if item.Selected {
+			active = append(active, item)
+			continue
+		}
+		addErr := CheckDefaultEgressAdd(snapshot, item.Preference.ID)
+		if addErr == nil {
 			active = append(active, item)
 			continue
 		}
@@ -38,13 +43,9 @@ func defaultEgressCard(c *ui.Context, editor *DefaultEgressEditor, snapshot netw
 			name = item.Preference.ID
 		}
 		inactiveNames = append(inactiveNames, name)
-		reason := "不可加入"
-		if err := CheckDefaultEgressAdd(snapshot, item.Preference.ID); err != nil {
-			reason = err.Error()
-		}
-		inactiveReasons = append(inactiveReasons, name+"："+reason)
+		inactiveReasons = append(inactiveReasons, name+"："+addErr.Error())
 	}
-	card(c, "默认上网出口优先级", "只调整跃点顺序，不改变目标规则绑定", func() {
+	card(c, "默认出口优先级", "", func() {
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
 			if len(active) == 0 {
 				ui.Text(c, "未发现可排序的物理网卡或 VPN。").TextColor(muted)
@@ -68,7 +69,7 @@ func defaultEgressCard(c *ui.Context, editor *DefaultEgressEditor, snapshot netw
 					if row.Selected {
 						position = fmt.Sprintf("%d", row.Order)
 					}
-					ui.Text(c, position).FontSize(11).TextColor(muted)
+					ui.Text(c, position).FontSize(fontCaption).TextColor(muted)
 					handle := iconButton(c, iconDrag, "拖动排序").Disabled(busy || !row.Selected)
 					if !busy && row.Selected {
 						handle.Drag(defaultEgressDrag{ID: row.Preference.ID})
@@ -85,16 +86,16 @@ func defaultEgressCard(c *ui.Context, editor *DefaultEgressEditor, snapshot netw
 					case !row.Found:
 						role = "已移除"
 					}
-					ui.Text(c, role).FontSize(11).TextColor(muted)
+					ui.Text(c, role).FontSize(fontCaption).TextColor(muted)
 					state, color := "离线", warning
 					if row.Found && row.Online && row.HasDefault {
 						state, color = "在线", teal
 					} else if row.Found && row.Online {
 						state = "无默认路由"
 					}
-					ui.Text(c, state).FontSize(11).TextColor(color)
+					ui.Text(c, state).FontSize(fontCaption).TextColor(color)
 					if row.Note != "" {
-						ui.Text(c, row.Note).FontSize(10).TextColor(warning).SingleLine().Tooltip(row.Note)
+						ui.Text(c, row.Note).FontSize(fontCaption).TextColor(warning).SingleLine().Tooltip(row.Note)
 					}
 					if row.Selected {
 						iconButton(c, iconUp, "上移").Disabled(busy || row.Order <= 1).OnClick(func() {
@@ -114,14 +115,7 @@ func defaultEgressCard(c *ui.Context, editor *DefaultEgressEditor, snapshot netw
 						}
 						return
 					}
-					if row.Role == egressRolePhysical {
-						ui.Text(c, "未列出时默认排在物理网卡末尾").FontSize(10).TextColor(muted)
-					}
-					addErr := CheckDefaultEgressAdd(snapshot, row.Preference.ID)
-					add := ui.Button(c, "加入").Tooltip("加入默认出口排序").Disabled(busy || addErr != nil)
-					if addErr != nil {
-						add.Tooltip(addErr.Error())
-					}
+					add := ui.Button(c, "加入").Tooltip("加入默认出口排序").Disabled(busy)
 					add.OnClick(func() {
 						if err := CheckDefaultEgressAdd(snapshot, row.Preference.ID); err != nil {
 							defaultEgressReport(report, err.Error())
@@ -137,13 +131,12 @@ func defaultEgressCard(c *ui.Context, editor *DefaultEgressEditor, snapshot netw
 			}
 		})
 		if len(inactiveNames) > 0 {
-			line := "不可参与排序：" + strings.Join(inactiveNames, "、")
-			ui.Text(c, line).FontSize(10).TextColor(muted).SingleLine().Tooltip(strings.Join(inactiveReasons, "\n"))
+			line := fmt.Sprintf("另有 %d 个网卡不可排序", len(inactiveNames))
+			ui.Text(c, line).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(strings.Join(inactiveReasons, "\n"))
 		}
-		ui.Text(c, "离线或缺少默认路由的条目保留位置，应用时自动跳过").FontSize(10).TextColor(muted).SingleLine()
 		if editor.Dirty {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "排序草稿未应用").FontSize(11).TextColor(warning).Tooltip("点击“应用智能分流”后保存，并在每次启动时按此顺序恢复")
+				ui.Text(c, "排序草稿未应用").FontSize(fontCaption).TextColor(warning).Tooltip("点击“应用智能分流”后保存，并在每次启动时按此顺序恢复")
 				ui.Button(c, "恢复").Tooltip("恢复已应用顺序").Disabled(busy).OnClick(func() {
 					if err := editor.Reset(); err != nil {
 						defaultEgressReport(report, "恢复失败："+err.Error())

@@ -81,29 +81,42 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	} else {
 		add("管理员权限", "warn", "当前未提权，写入类诊断和修复不可用")
 	}
+	var resolvedScheme *DesktopScheme
 	if scheme == nil {
-		add("网络方案", "warn", "没有已保存的双线路方案")
+		add("网络方案", "warn", "尚未配置网络方案")
 	} else {
-		add("网络方案", "ok", fmt.Sprintf("%s · %s", scheme.Name, scheme.Mode))
-		checkAdapter(&report, snapshot, "主有线", scheme.WiredID)
-		checkAdapter(&report, snapshot, "备用无线", scheme.WifiID)
+		resolved := resolveSchemeAdapters(*scheme, snapshot)
+		resolvedScheme = &resolved
+		add("网络方案", "ok", fmt.Sprintf("%s · %s", resolved.Name, resolved.Mode))
+		if resolved.WiredID != "" {
+			checkAdapter(&report, snapshot, "主线路", resolved.WiredID)
+		}
+		if resolved.WifiID != "" && resolved.WifiID != resolved.WiredID && hasPhysicalWifiAdapter(snapshot, resolved) {
+			checkAdapter(&report, snapshot, "备用无线", resolved.WifiID)
+		}
 	}
-	checkIPv6(&report, dataRoot, snapshot, scheme, settings)
-	checkDNS(&report, snapshot, scheme, settings)
+	checkIPv6(&report, dataRoot, snapshot, resolvedScheme, settings)
+	checkDNS(&report, snapshot, resolvedScheme, settings)
 	checkManagedRoutes(&report, dataRoot, snapshot)
-	_, config, controllerErr := controllerConfig(dataRoot)
-	if controllerErr != nil {
-		add("FlClash 控制器", "warn", controllerErr.Error())
+	if settings.ProxyCoreDisabled {
+		add("代理内核", "ok", "已关闭联动（纯路由模式）")
 	} else {
-		add("FlClash 控制器", "ok", "控制器可访问")
+		_, config, controllerErr := controllerConfig(dataRoot)
+		if controllerErr != nil {
+			add("代理内核控制器", "warn", controllerErr.Error())
+		} else {
+			add("代理内核控制器", "ok", "控制器可访问")
+		}
+		checkFakeIPFromConfig(&report, config, controllerErr)
 	}
-	checkFakeIPFromConfig(&report, config, controllerErr)
-	if scheme != nil {
-		for _, conflict := range DetectNetworkConflictsWithSettings(dataRoot, snapshot, *scheme, settings) {
+	if resolvedScheme != nil {
+		for _, conflict := range DetectNetworkConflictsWithSettings(dataRoot, snapshot, *resolvedScheme, settings) {
 			add("VPN / TUN 冲突", conflict.Severity, conflict.Adapter+"："+conflict.Detail)
 		}
 	}
-	add("TUN MTU", "info", fmt.Sprintf("配置 MTU=%s，栈=%s；请结合下方路径 MTU 探测判断是否过大", tunMTUText(settings), tunStackText(settings)))
+	if !settings.ProxyCoreDisabled {
+		add("TUN MTU", "info", fmt.Sprintf("配置 MTU=%s，栈=%s；请结合下方路径 MTU 探测判断是否过大", tunMTUText(settings), tunStackText(settings)))
+	}
 	return report
 }
 
@@ -149,7 +162,7 @@ func checkIPv6(report *DiagnosticReport, dataRoot string, snapshot network.Snaps
 	}
 	// 保护按已保存的分流方案启用，临时的仅无线模式同样受保护；保存的方案
 	// 本身是主线路优先时不需要 IPv6 保护。
-	if settings.BlockIPv6Egress && scheme != nil && scheme.Mode == "split" && profileConfigured(*scheme) {
+	if settings.BlockIPv6Egress && scheme != nil && scheme.Mode == "split" && proxyCoreActive(settings, *scheme) {
 		if guardExists {
 			report.Items = append(report.Items, DiagnosticItem{Name: "IPv6 默认路由", Status: "warn", Detail: "保护状态存在但默认路由仍在，存在直连风险：" + detail})
 		} else {
@@ -537,7 +550,7 @@ func tunStackText(settings AppSettings) string {
 
 func controllerReachableInReport(report DiagnosticReport) bool {
 	for _, item := range report.Items {
-		if item.Name == "FlClash 控制器" {
+		if item.Name == "代理内核控制器" || item.Name == "FlClash 控制器" {
 			return item.Status == "ok"
 		}
 	}
@@ -558,10 +571,12 @@ func (a *App) runNetworkDiagnostics() {
 			report.Items = append(report.Items, DiagnosticItem{Name: "网络快照", Status: "error", Detail: snapshotErr.Error()})
 		} else {
 			report = RunNetworkDiagnostics(a.engine.Store.Root, scheme, settings, snapshot)
-			if controllerReachableInReport(report) {
-				report.Items = append(report.Items, probeProxyDelay(a.engine.Store.Root))
-			} else {
-				report.Items = append(report.Items, DiagnosticItem{Name: "代理延迟", Status: "info", Detail: "控制器不可访问，已跳过代理延迟测试"})
+			if !settings.ProxyCoreDisabled {
+				if controllerReachableInReport(report) {
+					report.Items = append(report.Items, probeProxyDelay(a.engine.Store.Root))
+				} else {
+					report.Items = append(report.Items, DiagnosticItem{Name: "代理延迟", Status: "info", Detail: "控制器不可访问，已跳过代理延迟测试"})
+				}
 			}
 		}
 		finish := func() {
@@ -594,13 +609,18 @@ func (a *App) runSpeedProbe() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
+		settings, _ := a.appSettingsStore.Load()
 		direct := ProbeDownload(ctx, target, 5*1024*1024)
-		proxyURL, proxyErr := proxyProbeConfig(a.engine.Store.Root)
-		proxy := SpeedProbe{URL: target}
-		if proxyErr != nil {
-			proxy.Error = proxyErr.Error()
-		} else {
-			proxy = probeDownloadWithProxy(ctx, target, 5*1024*1024, proxyURL)
+		var proxy SpeedProbe
+		includeProxy := !settings.ProxyCoreDisabled
+		if includeProxy {
+			proxyURL, proxyErr := proxyProbeConfig(a.engine.Store.Root)
+			proxy = SpeedProbe{URL: target}
+			if proxyErr != nil {
+				proxy.Error = proxyErr.Error()
+			} else {
+				proxy = probeDownloadWithProxy(ctx, target, 5*1024*1024, proxyURL)
+			}
 		}
 		finish := func() {
 			a.speedProbe = direct
@@ -611,9 +631,14 @@ func (a *App) runSpeedProbe() {
 					items = append(items, item)
 				}
 			}
-			a.diagnosticReport.Items = append(items,
-				speedProbeItem("系统路由测速", direct), speedProbeItem("显式代理测速", proxy))
-			a.status = "两条路径测速完成（结果见网络诊断）"
+			items = append(items, speedProbeItem("系统路由测速", direct))
+			if includeProxy {
+				items = append(items, speedProbeItem("显式代理测速", proxy))
+				a.status = "两条路径测速完成（结果见网络诊断）"
+			} else {
+				a.status = "系统路由测速完成（结果见网络诊断）"
+			}
+			a.diagnosticReport.Items = items
 		}
 		if a.win != nil {
 			a.win.Update(finish)

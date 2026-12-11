@@ -100,6 +100,15 @@ func containsTaskXML(raw []byte) bool {
 }
 
 func queryStartupTask() ([]byte, bool, error) {
+	// Fast path: read the Task Scheduler XML directly from System32\Tasks
+	// (~0.1ms) instead of spawning schtasks.exe (~200-400ms) on every check.
+	if taskPath, pathErr := system32Path(filepath.Join("Tasks", startupTaskName)); pathErr == nil {
+		if raw, readErr := os.ReadFile(taskPath); readErr == nil && containsTaskXML(raw) {
+			return raw, true, nil
+		} else if errors.Is(readErr, os.ErrNotExist) {
+			return nil, false, nil
+		}
+	}
 	result, runErr := runSchtasks("/Query", "/TN", startupTaskName, "/XML")
 	if runErr == nil && containsTaskXML(result.stdout) {
 		return result.stdout, true, nil

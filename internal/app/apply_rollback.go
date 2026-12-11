@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,10 @@ type applyRollbackContext struct {
 }
 
 func newApplyRollbackContext(root string, scheme DesktopScheme, settings AppSettings, previousMode, effectiveMode string, snapshot network.Snapshot) applyRollbackContext {
+	previousRuntime := ""
+	if !settings.ProxyCoreDisabled {
+		previousRuntime = activeFlClashRuntime(root)
+	}
 	ctx := applyRollbackContext{
 		root:            root,
 		scheme:          scheme,
@@ -43,7 +48,7 @@ func newApplyRollbackContext(root string, scheme DesktopScheme, settings AppSett
 		previousMode:    previousMode,
 		effectiveMode:   effectiveMode,
 		previousProxy:   peekProxyRouteState(filepath.Join(root, proxyRoutesFileName)),
-		previousRuntime: activeFlClashRuntime(root),
+		previousRuntime: previousRuntime,
 	}
 	if previousMode == "" {
 		ctx.previousMode = scheme.Mode
@@ -75,20 +80,53 @@ func (c *applyRollbackContext) captureAppliedState() {
 	c.appliedIPv6, _, _ = peekIPv6EgressGuardState(filepath.Join(c.root, ipv6EgressGuardFileName))
 }
 
+var persistedRuntimeNameCache = struct {
+	mu      sync.Mutex
+	path    string
+	size    int64
+	modNano int64
+	name    string
+	valid   bool
+}{}
+
 // persistedFlClashRuntimeName returns the runtime recorded as active without
 // touching the controller. It is used when a caller already knows which
 // runtime it is judging and only needs a fallback when that file is absent.
 func persistedFlClashRuntimeName(root string) string {
-	state, err := loadFlClashAppliedRuntimes(filepath.Join(root, flClashAppliedRuntimeFileName))
-	if err != nil || len(state.Runtimes) == 0 {
+	path := filepath.Join(root, flClashAppliedRuntimeFileName)
+	info, statErr := os.Stat(path)
+	if statErr != nil {
 		return ""
 	}
-	if isFlClashRuntimeName(state.CurrentRuntime) {
-		if state.Runtimes[state.CurrentRuntime].SHA256 != "" {
-			return state.CurrentRuntime
-		}
+	size, modNano := info.Size(), info.ModTime().UnixNano()
+	persistedRuntimeNameCache.mu.Lock()
+	if persistedRuntimeNameCache.valid &&
+		persistedRuntimeNameCache.path == path &&
+		persistedRuntimeNameCache.size == size &&
+		persistedRuntimeNameCache.modNano == modNano {
+		name := persistedRuntimeNameCache.name
+		persistedRuntimeNameCache.mu.Unlock()
+		return name
 	}
-	return ""
+	persistedRuntimeNameCache.mu.Unlock()
+
+	state, err := loadFlClashAppliedRuntimes(path)
+	if err != nil {
+		// Do not poison the cache on transient file read/sharing errors.
+		return ""
+	}
+	name := ""
+	if len(state.Runtimes) > 0 && isFlClashRuntimeName(state.CurrentRuntime) && state.Runtimes[state.CurrentRuntime].SHA256 != "" {
+		name = state.CurrentRuntime
+	}
+	persistedRuntimeNameCache.mu.Lock()
+	persistedRuntimeNameCache.path = path
+	persistedRuntimeNameCache.size = size
+	persistedRuntimeNameCache.modNano = modNano
+	persistedRuntimeNameCache.name = name
+	persistedRuntimeNameCache.valid = true
+	persistedRuntimeNameCache.mu.Unlock()
+	return name
 }
 
 func existingFlClashRuntimeName(root, preferred string) string {

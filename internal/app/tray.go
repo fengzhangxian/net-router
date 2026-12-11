@@ -2,6 +2,8 @@ package app
 
 import (
 	"errors"
+	"sync"
+
 	"github.com/egoist/mygo"
 )
 
@@ -60,23 +62,14 @@ func (a *App) startTray() error {
 			a.win.Hide()
 		}
 	})
-	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
-		if a.busy {
-			event.PreventDefault()
-			a.status = "正在处理任务，请完成后再退出"
-			a.showWindow()
-			if a.win != nil {
-				a.win.Invalidate()
-			}
-		}
-	})
 	return nil
 }
 
 func (a *App) newTrayMenu() *mygo.Menu {
 	a.startupItem = &mygo.MenuItem{Label: "开机启动", Type: mygo.MenuItemCheckbox, Checked: a.startupEnabled, Click: func(*mygo.MenuItem, *mygo.Window) { a.toggleStartupFromTray() }}
 	a.ipv6GuardItem = &mygo.MenuItem{Label: "IPv6 出口保护：" + a.ipv6GuardStatus, Click: func(*mygo.MenuItem, *mygo.Window) {
-		a.page = pageSettings
+		a.settingsTab = settingsTabNetwork
+		a.switchPage(pageSettings)
 		a.showWindow()
 	}}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
@@ -152,7 +145,9 @@ func (a *App) toggleStartupFromTray() {
 		a.win.Invalidate()
 	}
 	run := func() {
-		defer a.startupMu.Unlock()
+		var unlockOnce sync.Once
+		releaseStartupLock := func() { unlockOnce.Do(func() { a.startupMu.Unlock() }) }
+		defer releaseStartupLock()
 		current, err := startup.Enabled()
 		if err != nil {
 			a.postUI(func() {
@@ -164,7 +159,7 @@ func (a *App) toggleStartupFromTray() {
 			})
 			return
 		}
-		a.applyStartupLocked(startup, !current, schemeCopy, dataRoot)
+		a.applyStartupLocked(startup, !current, schemeCopy, dataRoot, releaseStartupLock)
 	}
 	if a.win == nil {
 		run()
@@ -221,8 +216,10 @@ func (a *App) setStartup(enabled bool) {
 		a.win.Invalidate()
 	}
 	run := func() {
-		defer a.startupMu.Unlock()
-		a.applyStartupLocked(startup, enabled, schemeCopy, dataRoot)
+		var unlockOnce sync.Once
+		releaseStartupLock := func() { unlockOnce.Do(func() { a.startupMu.Unlock() }) }
+		defer releaseStartupLock()
+		a.applyStartupLocked(startup, enabled, schemeCopy, dataRoot, releaseStartupLock)
 	}
 	if a.win == nil {
 		run()
@@ -231,7 +228,7 @@ func (a *App) setStartup(enabled bool) {
 	go run()
 }
 
-func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *DesktopScheme, dataRoot string) {
+func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *DesktopScheme, dataRoot string, releaseStartupLock func()) {
 	if enabled && (schemeCopy == nil || !schemeCopy.Enabled) {
 		a.postUI(func() {
 			a.startupEnabled = false
@@ -268,19 +265,43 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 		return
 	}
 	current, readErr := startup.Enabled()
+	// Release startupMu BEFORE entering networkRunner so lock order never inverts
+	// against syncConfigurationLocked (which acquires startupMu inside networkRunner).
+	if releaseStartupLock != nil {
+		releaseStartupLock()
+	}
 	schemeSaved := true
 	var updatedScheme *DesktopScheme
 	startupNote := ""
 	hasNoteUpdate := false
 	if err == nil && readErr == nil && current == enabled && schemeCopy != nil {
-		scheme := *schemeCopy
-		scheme.StartOnLogin = enabled
 		hasNoteUpdate = true
-		if saveErr := a.schemeStore.Save(scheme); saveErr != nil {
+		saveStartOnLogin := func() error {
+			latest, loadErr := a.schemeStore.Load()
+			if loadErr != nil {
+				return loadErr
+			}
+			scheme := *schemeCopy
+			if latest != nil {
+				scheme = *latest
+			}
+			scheme.StartOnLogin = enabled
+			if saveErr := a.schemeStore.Save(scheme); saveErr != nil {
+				return saveErr
+			}
+			updatedScheme = &scheme
+			return nil
+		}
+		var saveErr error
+		if a.networkRunner != nil {
+			saveErr = a.networkRunner.Do("更新开机启动状态", saveStartOnLogin)
+		} else {
+			saveErr = saveStartOnLogin()
+		}
+		if saveErr != nil {
 			schemeSaved = false
 			startupNote = "开机任务已更新，但方案保存失败：" + saveErr.Error()
 		} else {
-			updatedScheme = &scheme
 			startupNote = ""
 		}
 	}

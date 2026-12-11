@@ -41,6 +41,9 @@ type AppSettings struct {
 	ProtectProxyEgress          bool
 	BlockIPv6Egress             bool
 	AutoStartFlClash            bool
+	// ProxyCoreDisabled 为 true 时关闭本地代理内核（Mihomo/Clash API）联动，
+	// Net Router 以纯系统路由/网卡/DNS/保护模式独立运行，不依赖 FlClash。
+	ProxyCoreDisabled           bool
 	FlClashExePath              string
 	AutoConnectWifi             bool
 	WifiAutoConnectSSID         string

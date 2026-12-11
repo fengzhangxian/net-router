@@ -2,6 +2,9 @@ package app
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,13 +61,13 @@ func TestFallbackUnknownTunnelKeepsSplit(t *testing.T) {
 	}
 }
 
-func TestResolveEffectiveModeFallsBackWhenWifiIsDown(t *testing.T) {
+func TestResolveEffectiveModeStaysSplitWhenWifiIsDown(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters[1].Up = false
 	scheme := DesktopScheme{Mode: "split", WifiID: "wifi", WiredID: "wired"}
 	mode, reason := resolveEffectiveMode(t.TempDir(), scheme, snapshot, AppSettings{AutoFallback: true})
-	if mode != "wired" || reason == "" {
-		t.Fatalf("mode=%s reason=%s", mode, reason)
+	if mode != "split" || reason != "" {
+		t.Fatalf("single-NIC wired split should stay split without fallback: mode=%s reason=%q", mode, reason)
 	}
 }
 
@@ -161,8 +164,12 @@ func TestProxyRestartOnlyWhenSplitFallsBack(t *testing.T) {
 		t.Fatal("healthy split mode should not restart the proxy")
 	}
 	snapshot.Adapters[1].Up = false
+	if !proxyRestartDue(scheme, snapshot, settings, "wired", now, time.Time{}) {
+		t.Fatal("single-NIC wired proxy outage must still be retried")
+	}
+	snapshot.Adapters[0].Up = false
 	if proxyRestartDue(scheme, snapshot, settings, "wired", now, time.Time{}) {
-		t.Fatal("a Wi-Fi outage is not a proxy process outage")
+		t.Fatal("when no physical line is usable, proxy restart should wait")
 	}
 }
 
@@ -235,24 +242,23 @@ func TestStartupApplyModeKeepsPersistedModeWhenLinesAreUp(t *testing.T) {
 	}
 }
 
-func TestStartupApplyModeFallsBackToWiredWhenWifiIsDown(t *testing.T) {
+func TestStartupApplyModeStaysSplitOnSingleWiredNIC(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters[1].Up = false
 	scheme := DesktopScheme{Mode: "split", WifiID: "wifi", WiredID: "wired", FailoverToWired: true}
 	root := t.TempDir()
-	if err := (AppSettingsStore{Root: root}).Save(AppSettings{AutoFallback: true}); err != nil {
-		t.Fatal(err)
+	for _, autoFallback := range []bool{true, false} {
+		if err := (AppSettingsStore{Root: root}).Save(AppSettings{AutoFallback: autoFallback}); err != nil {
+			t.Fatal(err)
+		}
+		mode, err := startupApplyMode(root, scheme, snapshot)
+		if err != nil || mode != "split" {
+			t.Fatalf("autoFallback=%t: mode=%s err=%v, want split", autoFallback, mode, err)
+		}
 	}
-	mode, err := startupApplyMode(root, scheme, snapshot)
-	if err != nil || mode != "wired" {
-		t.Fatalf("mode=%s err=%v", mode, err)
-	}
-	// 用户在界面关闭自动回退后，登录任务不能仍然切到主线路。
-	if err = (AppSettingsStore{Root: root}).Save(AppSettings{AutoFallback: false}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = startupApplyMode(root, scheme, snapshot); err == nil {
-		t.Fatal("自动回退已关闭时仍然切到了主线路")
+	snapshot.Adapters[0].Up = false
+	if _, err := startupApplyMode(root, scheme, snapshot); err == nil {
+		t.Fatal("expected error when neither line is usable")
 	}
 }
 
@@ -458,5 +464,161 @@ func TestApplyModeMetricsRequiresWiredAdapter(t *testing.T) {
 	}
 	if fake.Sets != 0 {
 		t.Fatalf("missing wired adapter still changed metrics: %d", fake.Sets)
+	}
+}
+
+func TestSingleNICWiredSplitProfilePlanAndDNS(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source.yaml")
+	raw := []byte("proxies:\n  - name: node\n    type: ss\n    server: 203.0.113.8\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\n")
+	if err := os.WriteFile(source, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := network.Snapshot{
+		Elevated: true,
+		Adapters: []network.Adapter{
+			{ID: "wired-new", Name: "以太网", Kind: "Ethernet", Up: true, Metric: 25, DNS: []string{"192.168.30.1"}, Addresses: []string{"192.168.30.133/24"}},
+		},
+		Routes: []network.Route{
+			{InterfaceID: "wired-new", InterfaceName: "以太网", Prefix: "0.0.0.0/0", NextHop: "192.168.30.1", Metric: 0},
+		},
+	}
+	// Saved scheme has stale WiredID GUID and no Wi-Fi adapter on this machine.
+	scheme := DesktopScheme{
+		ID: "default", Name: "智能分流", Mode: "split", Enabled: true,
+		WiredID: "{stale-old-guid}", WiredName: "以太网",
+		WifiID: "{missing-wifi-guid}", WifiName: "WLAN",
+		CompanyDNS:    "192.168.30.1",
+		Subscriptions: []SubscriptionSource{{Name: "本地", ProfileSource: source, Enabled: true}},
+	}
+	if !hasUsableLine(snapshot, scheme) {
+		t.Fatal("stale WiredID GUID matching live WiredName must be recognized as usable")
+	}
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	if resolved.WiredID != "wired-new" {
+		t.Fatalf("resolved WiredID = %q, want wired-new", resolved.WiredID)
+	}
+	mode, reason := resolveEffectiveMode(root, scheme, snapshot, AppSettings{AutoFallback: true})
+	if mode != "split" {
+		t.Fatalf("single-NIC split resolved to mode=%q reason=%q, want split", mode, reason)
+	}
+	noSub := scheme
+	noSub.Subscriptions = nil
+	if m2, r2 := resolveEffectiveMode(root, noSub, snapshot, AppSettings{AutoFallback: true}); m2 != "split" || r2 != "" {
+		t.Fatalf("single-NIC split without fallback trigger resolved to mode=%q reason=%q", m2, r2)
+	}
+	if wifiReconnectDue(scheme, snapshot, AppSettings{AutoConnectWifi: true, WifiAutoConnectSSID: "office-5g"}, time.Now(), time.Time{}) {
+		t.Fatal("desktop without any Wi-Fi hardware must not trigger Wi-Fi reconnect spam")
+	}
+	// Managed DNS overrides should transparently use the sole wired adapter.
+	dnsCfg := defaultDNSSettings()
+	dnsCfg.Enabled = true
+	overrides, err := settingsProfileOverrides(AppSettings{DNS: &dnsCfg}, scheme, snapshot)
+	if err != nil {
+		t.Fatalf("single-NIC DNS overrides failed: %v", err)
+	}
+	if overrides == "" {
+		t.Fatal("expected non-empty single-NIC DNS overrides")
+	}
+	plan, err := BuildApplyPlan(root, scheme, snapshot, "split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.CanApply {
+		t.Fatalf("single-NIC split plan should be applicable: warnings=%v", plan.Warnings)
+	}
+	if !plan.Profile.Available || plan.Profile.Runtime != "flclash-split-runtime.yaml" {
+		t.Fatalf("single-NIC split profile=%+v", plan.Profile)
+	}
+	if plan.MetricChanged {
+		t.Fatalf("single-NIC split should not alter metrics: desired=%d", plan.DesiredMetric)
+	}
+	// Verify TransformProfile binds both root and proxy node to the sole NIC.
+	out, summary, err := TransformProfile(raw, ProfileOptions{
+		Mode: "split", Wired: "以太网", Wifi: "", CompanyDNS: "192.168.30.1",
+	})
+	if err != nil {
+		t.Fatalf("single-NIC TransformProfile failed: %v", err)
+	}
+	if summary.Bound != 1 {
+		t.Fatalf("expected 1 bound proxy node, got %d", summary.Bound)
+	}
+	text := string(out)
+	if !strings.Contains(text, "interface-name: 以太网") || !strings.Contains(text, "enable: true") || strings.Contains(text, "0.0.0.0/0") {
+		t.Fatalf("unexpected single-NIC profile:\n%s", text)
+	}
+}
+
+func TestProxyCoreDisabledRunsPureRoutingWithoutFlClash(t *testing.T) {
+	root := t.TempDir()
+	snapshot := network.Snapshot{
+		Elevated: true,
+		Adapters: []network.Adapter{
+			{ID: "wired-1", Name: "以太网", Kind: "Ethernet", Up: true, Metric: 25, DNS: []string{"192.168.30.1"}, Addresses: []string{"192.168.30.133/24"}},
+		},
+		Routes: []network.Route{
+			{InterfaceID: "wired-1", InterfaceName: "以太网", Prefix: "0.0.0.0/0", NextHop: "192.168.30.1", Metric: 0},
+		},
+	}
+	scheme := DesktopScheme{
+		ID: "default", Name: "智能分流", Mode: "split", Enabled: true,
+		WiredID: "wired-1", WiredName: "以太网",
+		Subscriptions: []SubscriptionSource{{Name: "主订阅", URL: "https://sub.example/config", Enabled: true}},
+	}
+	settings := AppSettings{
+		Version:                   appSettingsVersion,
+		ConfigurationHistoryLimit: 50,
+		ProxyCoreDisabled:         true,
+		AutoFallback:         true,
+		AutoStartFlClash:     true,
+		BlockIPv6Egress:      true,
+		ProtectProxyEgress:   true,
+		ProxyTunnelInterface: "missing-tunnel",
+	}
+	if err := (AppSettingsStore{Root: root}).Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	if proxyCoreActive(settings, scheme) {
+		t.Fatal("proxy core must be inactive when ProxyCoreDisabled is true")
+	}
+	if mode, reason := resolveEffectiveMode(root, scheme, snapshot, settings); mode != "split" || reason != "" {
+		t.Fatalf("pure routing mode fell back: mode=%q reason=%q", mode, reason)
+	}
+	if proxyRestartDue(scheme, snapshot, settings, "wired", time.Now(), time.Time{}) {
+		t.Fatal("proxyRestartDue must stay false when proxy core is disabled")
+	}
+	if ipv6GuardRequired(settings, "split", "split", scheme) {
+		t.Fatal("IPv6 guard must not block IPv6 when no local proxy TUN is active")
+	}
+	if adapters, err := forwardingGuardTargetAdapters(settings, scheme, snapshot, "split"); err != nil || len(adapters) != 0 {
+		t.Fatalf("forwarding guard should be inactive when proxy core is disabled: %+v %v", adapters, err)
+	}
+	plan, err := BuildApplyPlan(root, scheme, snapshot, "split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.CanApply || plan.Profile.Warning != "" {
+		t.Fatalf("pure routing plan failed or warned: canApply=%t warning=%q warnings=%v", plan.CanApply, plan.Profile.Warning, plan.Warnings)
+	}
+	report := RunNetworkDiagnostics(root, &scheme, settings, snapshot)
+	sawPureProxy := false
+	for _, item := range report.Items {
+		if item.Name == "备用无线" {
+			t.Fatalf("single-NIC diagnostics reported missing secondary Wi-Fi: %+v", item)
+		}
+		if item.Name == "代理内核" && item.Status == "ok" {
+			sawPureProxy = true
+		}
+	}
+	if !sawPureProxy {
+		t.Fatalf("diagnostics missing pure-routing proxy status: %+v", report.Items)
+	}
+	// Disabled proxy core must not block saving settings over invalid proxy fields.
+	a := newApp(Engine{Net: &fakeNetwork{State: snapshot}, Store: Store{Root: root}})
+	a.applyAppSettings(settings)
+	a.controllerURL = "ftp://invalid"
+	a.subscriptionInterval = "bad"
+	if issues := a.settingsValidation(); len(issues) != 0 {
+		t.Fatalf("disabled proxy core still reported proxy validation issues: %+v", issues)
 	}
 }

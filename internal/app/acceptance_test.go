@@ -96,13 +96,13 @@ func TestAcceptanceEveryPageRendersOwnContent(t *testing.T) {
 		marker string
 	}{
 		{pageOverview, "Windows IPv4"},
-		{pageDualNetwork, "flclash-split-runtime.yaml"},
+		{pageDualNetwork, "订阅源"},
 		{pagePrograms, "GameViewerServer.exe"},
 		{pageDomainRouting, "uuyc.163.com"},
 		{pageRules, "172.30.0.0/16"},
-		{pageDiagnostics, "FlClash / Windows"},
-		{pageDNS, "DNS 解析方案"},
-		{pageSettings, "backups"},
+		{pageDiagnostics, "代理内核 / Windows"},
+		{pageDNS, "DNS 接管"},
+		{pageSettings, "启动与网卡"},
 	}
 	rendered := make([]string, 0, len(cases))
 	for _, item := range cases {
@@ -137,13 +137,19 @@ func TestAcceptanceEveryPageRendersOwnContent(t *testing.T) {
 // reflects what was persisted, including the force reload switch.
 func TestAcceptanceSettingsPageShowsPersistedValues(t *testing.T) {
 	a := newAcceptanceApp(t)
+	a.autoConnectWifi = true
 	tester := ui.NewTester(a.view, 1180, 820)
 	a.page = pageSettings
-	tester.Frame()
-	joined := strings.Join(tester.Texts(), "\n")
+	var allTexts []string
+	for tab := 0; tab < len(settingsTabTitles); tab++ {
+		a.settingsTab = tab
+		tester.Frame()
+		allTexts = append(allTexts, tester.Texts()...)
+	}
+	joined := strings.Join(allTexts, "\n")
 	for _, want := range []string{
-		"backups", Version, "MyGo",
-		"FlClash 程序路径", "自动应用时若 FlClash 未运行则自动启动",
+		"配置备份与恢复", Version, "MyGo",
+		"代理程序路径", "自动应用时若代理程序未运行则自动启动",
 		"自动连接指定的无线网络", "开机自动连接的无线网络",
 	} {
 		if !strings.Contains(joined, want) {

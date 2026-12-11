@@ -55,22 +55,35 @@ func subscriptionDiffSummary(diff SubscriptionDiff) string {
 	return strings.Join(parts, " · ")
 }
 
+func (a *App) subscriptionIndexByID(id string) int {
+	if id == "" {
+		return -1
+	}
+	for i := range a.subscriptions {
+		if a.subscriptions[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
 func (a *App) addSubscriptionSource() {
 	name := strings.TrimSpace(a.subscriptionFormName)
 	url := strings.TrimSpace(a.subscriptionFormURL)
 	local := strings.TrimSpace(a.subscriptionFormSource)
+	if url != "" && local != "" {
+		if a.subscriptionFormIsLocal {
+			url = ""
+		} else {
+			local = ""
+		}
+	}
 	if url == "" && local == "" {
 		a.ruleFormError = "请填写订阅地址或本地 YAML 路径"
 		a.status = a.ruleFormError
 		return
 	}
-	if url != "" && local != "" {
-		a.ruleFormError = "订阅地址和本地 YAML 只能填写一项"
-		a.status = a.ruleFormError
-		return
-	}
-	editing := a.subscriptionEditing
-	if editing >= 0 && editing < len(a.subscriptions) {
+	if editing := a.subscriptionIndexByID(a.subscriptionEditingID); editing >= 0 {
 		entry := a.subscriptions[editing]
 		entry.Name, entry.URL, entry.ProfileSource = name, url, local
 		if _, err := a.UpdateSubscriptionDraft(entry.ID, entry); err != nil {
@@ -83,6 +96,12 @@ func (a *App) addSubscriptionSource() {
 		a.status = "订阅源修改已加入草稿，待预览后统一应用"
 		return
 	}
+	if a.subscriptionEditingID != "" {
+		a.cancelSubscriptionEdit()
+		a.ruleFormError = "正在编辑的订阅源已不存在，请重新选择"
+		a.status = a.ruleFormError
+		return
+	}
 	if _, err := a.AddSubscriptionDraft(SubscriptionSource{
 		Name: name, URL: url, ProfileSource: local, Enabled: true,
 	}); err != nil {
@@ -91,6 +110,8 @@ func (a *App) addSubscriptionSource() {
 		return
 	}
 	a.subscriptionFormName, a.subscriptionFormURL, a.subscriptionFormSource = "", "", ""
+	a.subscriptionFormOpen = false
+	a.subscriptionFormIsLocal = false
 	a.ruleFormError = ""
 	a.status = "订阅源已加入草稿，待预览后统一应用"
 }
@@ -100,7 +121,9 @@ func (a *App) editSubscriptionSource(index int) {
 		return
 	}
 	source := a.subscriptions[index]
-	a.subscriptionEditing = index
+	a.subscriptionEditingID = source.ID
+	a.subscriptionFormOpen = true
+	a.subscriptionFormIsLocal = source.URL == "" && source.ProfileSource != ""
 	a.subscriptionFormName = source.Name
 	a.subscriptionFormURL = source.URL
 	a.subscriptionFormSource = source.ProfileSource
@@ -109,7 +132,9 @@ func (a *App) editSubscriptionSource(index int) {
 }
 
 func (a *App) cancelSubscriptionEdit() {
-	a.subscriptionEditing = -1
+	a.subscriptionEditingID = ""
+	a.subscriptionFormOpen = false
+	a.subscriptionFormIsLocal = false
 	a.subscriptionFormName, a.subscriptionFormURL, a.subscriptionFormSource = "", "", ""
 	a.ruleFormError = ""
 }
@@ -124,10 +149,8 @@ func (a *App) removeSubscriptionSource(index int) {
 		a.status = a.ruleFormError
 		return
 	}
-	if a.subscriptionEditing == index {
+	if a.subscriptionEditingID == source.ID {
 		a.cancelSubscriptionEdit()
-	} else if a.subscriptionEditing > index {
-		a.subscriptionEditing--
 	}
 	if len(a.subscriptions) == 0 {
 		a.subscriptionURL, a.source = "", ""
@@ -160,13 +183,22 @@ func (a *App) rollbackSubscription() {
 	if a.busy {
 		return
 	}
-	scheme, err := a.saveCurrentSchemeSettings()
+	if a.proxyCoreDisabled {
+		a.status = "未启用代理内核联动，无需回滚订阅"
+		return
+	}
+	scheme, err := a.currentSchemeFromForm()
 	if err != nil {
 		a.status = err.Error()
 		return
 	}
 	a.operation(operationSubscription, "回滚订阅并重新应用", func() error {
 		return a.networkRunner.Do("回滚订阅", func() (returnErr error) {
+			if saveErr := a.schemeStore.Save(scheme); saveErr != nil {
+				return fmt.Errorf("保存网络方案失败：%w", saveErr)
+			}
+			saved := scheme
+			a.postUI(func() { a.scheme = &saved })
 			root := a.engine.Store.Root
 			before, readErr := os.ReadFile(filepath.Join(root, subscriptionCacheFileName))
 			if readErr != nil {
@@ -209,10 +241,10 @@ func (a *App) rollbackSubscription() {
 				return syncErr
 			}
 			if !result.Generated {
-				return fmt.Errorf("订阅已回滚，但未生成 FlClash 运行配置")
+				return fmt.Errorf("订阅已回滚，但未生成代理内核运行配置")
 			}
 			applied = true
-			a.win.Update(func() { a.subscriptionDiff = "已回滚：" + subscriptionDiffSummary(diff) })
+			a.postUI(func() { a.subscriptionDiff = "已回滚：" + subscriptionDiffSummary(diff) })
 			return nil
 		})
 	})

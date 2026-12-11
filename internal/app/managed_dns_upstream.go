@@ -252,15 +252,23 @@ func managedDoHDialContext(ctx context.Context, network, address string) (net.Co
 	if _, parseErr := netip.ParseAddr(host); parseErr == nil {
 		return dialer.DialContext(ctx, network, address)
 	}
-	answers, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	real := make([]netip.Addr, 0, len(answers))
+	answers, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	real := make([]netip.Addr, 0, len(answers)+1)
 	for _, answer := range answers {
+		answer = answer.Unmap()
 		if !managedDNSIsFakeAddress(answer) {
 			real = append(real, answer)
 		}
 	}
-	if len(real) == 0 {
-		if ip, ok := managedDoHPublicIP(host); ok && !managedDNSIsFakeAddress(ip) {
+	if ip, ok := managedDoHPublicIP(host); ok && !managedDNSIsFakeAddress(ip) {
+		already := false
+		for _, existing := range real {
+			if existing == ip {
+				already = true
+				break
+			}
+		}
+		if !already {
 			real = append(real, ip)
 		}
 	}

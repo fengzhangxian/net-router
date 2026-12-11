@@ -24,16 +24,15 @@ func (a *App) adapterBoardOfflineTools(c *ui.Context) {
 	if b.OfflineChoice == "" {
 		b.OfflineChoice = "暂停访问"
 	}
-	groups := buildAdapterBoard(a.snapshot, a.routeRules)
-	options := []string{}
-	adapters := map[string]network.Adapter{}
-	for _, g := range groups {
-		if g.Adapter.ID == "" || !a.adapterBoard.isTarget(g.Adapter) {
+	options := make([]string, 0, len(a.snapshot.Adapters))
+	adapters := make(map[string]network.Adapter, len(a.snapshot.Adapters))
+	for _, adapter := range a.snapshot.Adapters {
+		if adapter.ID == "" || !a.adapterBoard.isTarget(adapter) {
 			continue
 		}
-		label := g.Adapter.Name + " · " + g.Adapter.ID
+		label := adapter.Name + " · " + adapter.ID
 		options = append(options, label)
-		adapters[label] = g.Adapter
+		adapters[label] = adapter
 	}
 	ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 		formSelect(c, &b.OfflineChoice, "所选目标断线时", []string{"暂停访问", "回退默认出口", "使用备用网卡"}, 180)
@@ -52,7 +51,6 @@ func (a *App) adapterBoardOfflineTools(c *ui.Context) {
 			a.ruleActionResult(a.setAdapterBoardOffline(ids, policy, adapters[b.BackupChoice]))
 		})
 	})
-	ui.Text(c, "新目标默认暂停访问。断线策略保存到草稿，统一应用后生效。").FontSize(11).TextColor(muted)
 }
 
 func (a *App) setAdapterBoardOffline(ids []string, policy string, backup network.Adapter) (int, error) {

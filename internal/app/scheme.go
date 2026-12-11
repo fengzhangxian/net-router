@@ -42,6 +42,10 @@ type DesktopScheme struct {
 	ProfileExclusions string
 	FailoverToWired   bool
 	StartOnLogin      bool
+	// AutoAdaptNICs enables automatic topology adaptation: newly connected
+	// physical uplinks (e.g. plugging in Wi-Fi or docking a laptop) are adopted
+	// automatically unless the user explicitly pinned single-NIC mode.
+	AutoAdaptNICs     bool `json:"AutoAdaptNICs,omitempty"`
 	// DefaultEgress is the user-ordered default egress priority. Adapter IDs
 	// are authoritative; Name only keeps an offline adapter recognizable.
 	// An empty list keeps the legacy wired/Wi-Fi priority plan in charge.
@@ -68,10 +72,12 @@ func (s SchemeStore) Load() (*DesktopScheme, error) {
 	}
 	var scheme DesktopScheme
 	if err = json.Unmarshal(raw, &scheme); err != nil {
-		return nil, errors.New("已保存的双网卡方案损坏")
+		return nil, errors.New("已保存的网络方案损坏")
 	}
-	if (scheme.Version < 1 || scheme.Version > 4) || scheme.WiredID == "" || scheme.WiredID == scheme.WifiID {
-		return nil, errors.New("已保存的双网卡方案校验失败")
+	if (scheme.Version < 1 || scheme.Version > 4) ||
+		(scheme.WiredID == "" && scheme.WifiID == "") ||
+		(scheme.WiredID != "" && scheme.WiredID == scheme.WifiID) {
+		return nil, errors.New("已保存的网络方案校验失败")
 	}
 	if scheme.Mode == "" {
 		scheme.Mode = "split"
@@ -94,9 +100,6 @@ func (s SchemeStore) Load() (*DesktopScheme, error) {
 	}
 	if scheme.Version < 4 && len(scheme.Subscriptions) == 0 {
 		scheme.Subscriptions = legacySubscriptionSources(scheme)
-	}
-	if scheme.Mode == "split" && scheme.WifiID == "" {
-		return nil, errors.New("智能分流方案缺少 Wi-Fi 网卡")
 	}
 	scheme.DefaultEgress = normalizeEgressPreferences(scheme.DefaultEgress)
 	return &scheme, nil

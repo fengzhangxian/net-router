@@ -398,17 +398,19 @@ func commitMergedSubscription(dataRoot string, merged []byte, identity string, f
 		diff = computeSubscriptionDiff(old, merged)
 		if !bytes.Equal(old, merged) {
 			oldIdentity, readErr := os.ReadFile(filepath.Join(dataRoot, subscriptionSourceFileName))
-			if readErr != nil {
+			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 				return SubscriptionDiff{}, readErr
 			}
 			if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName), nil); err != nil {
 				return SubscriptionDiff{}, err
 			}
-			if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousFileName), old); err != nil {
-				return SubscriptionDiff{}, err
-			}
-			if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName), oldIdentity); err != nil {
-				return SubscriptionDiff{}, err
+			if readErr == nil && len(bytes.TrimSpace(oldIdentity)) > 0 {
+				if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousFileName), old); err != nil {
+					return SubscriptionDiff{}, err
+				}
+				if err := storage.WritePrivateFileAtomic(filepath.Join(dataRoot, subscriptionPreviousIdentityFileName), oldIdentity); err != nil {
+					return SubscriptionDiff{}, err
+				}
 			}
 		}
 	}

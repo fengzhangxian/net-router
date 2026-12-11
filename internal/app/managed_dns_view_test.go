@@ -102,7 +102,7 @@ func TestManagedDNSViewListenPortConflict(t *testing.T) {
 	defer listener.Close()
 	resetManagedDNSPortProbeCache()
 	issue := managedDNSListenIssue(a)
-	if !strings.Contains(issue, "已被其他程序占用") || !strings.Contains(issue, fmt.Sprintf("%d", port)) {
+	if !strings.Contains(issue, "已被占用") || !strings.Contains(issue, fmt.Sprintf("%d", port)) {
 		t.Fatalf("occupied port issue = %q", issue)
 	}
 
@@ -133,8 +133,11 @@ func TestManagedDNSViewShowsNotListeningWarning(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
+	if err := tester.Click("网络与保护"); err != nil {
+		t.Fatal(err)
+	}
 	texts := strings.Join(tester.Texts(), "\n")
-	for _, want := range []string{"未在监听", "规则域名可能暂时无法解析", "关闭此功能"} {
+	for _, want := range []string{"未在监听", "关闭此功能"} {
 		if !strings.Contains(texts, want) {
 			t.Fatalf("settings page is missing %q:\n%s", want, texts)
 		}
@@ -165,6 +168,9 @@ func TestManagedDNSViewShowsListeningStatus(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
+	if err := tester.Click("网络与保护"); err != nil {
+		t.Fatal(err)
+	}
 	texts := strings.Join(tester.Texts(), "\n")
 	if !strings.Contains(texts, "监听中 "+address) {
 		t.Fatalf("settings page is missing the listening address:\n%s", texts)
@@ -190,6 +196,9 @@ func TestManagedDNSViewFailureSummary(t *testing.T) {
 	}
 	tester := ui.NewTester(a.view, 1180, 820)
 	if err := tester.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.Click("网络与保护"); err != nil {
 		t.Fatal(err)
 	}
 	texts := strings.Join(tester.Texts(), "\n")

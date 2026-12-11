@@ -131,7 +131,24 @@ type programVerifyCache struct {
 	entries map[string]programVerifyEntry
 }
 
+func fileTimeAge(ft int64) time.Duration {
+	if ft <= 0 {
+		return 0
+	}
+	t := (&windows.Filetime{LowDateTime: uint32(ft), HighDateTime: uint32(uint64(ft) >> 32)}).Nanoseconds()
+	return time.Since(time.Unix(0, t))
+}
+
 func (c *programVerifyCache) get(key string, identity fileIdentity) (any, bool) {
+	// Avoid racy-stat false hits when a file is overwritten with the same size
+	// within the same Windows filesystem timestamp tick (~15.6ms), including
+	// minor negative clock skew.
+	if age := fileTimeAge(identity.lastWrite); age > -50*time.Millisecond && age < 50*time.Millisecond {
+		return nil, false
+	}
+	if age := fileTimeAge(identity.changeTime); age > -50*time.Millisecond && age < 50*time.Millisecond {
+		return nil, false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]

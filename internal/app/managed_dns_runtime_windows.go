@@ -228,22 +228,33 @@ func (r *managedDNSRuntime) exchange(ctx context.Context, wire []byte) (answer [
 	if len(servers) == 0 {
 		return nil, fmt.Errorf("managed DNS upstream is not configured")
 	}
-	upstream := strings.TrimSuffix(servers[0], "#DIRECT")
-	if err = managedDNSCheckUpstream(upstream, r.settings.ListenAddress); err != nil {
-		return nil, err
-	}
 	exchange := r.exchangeUpstream
 	if exchange == nil {
 		exchange = exchangeManagedDNS
 	}
-	answer, err = exchange(ctx, wire, upstream)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for _, rawServer := range servers {
+		if ctx.Err() != nil {
+			break
+		}
+		upstream := strings.TrimSuffix(rawServer, "#DIRECT")
+		if err = managedDNSCheckUpstream(upstream, r.settings.ListenAddress); err != nil {
+			lastErr = err
+			continue
+		}
+		answer, err = exchange(ctx, wire, upstream)
+		if err == nil {
+			if err = ctx.Err(); err != nil {
+				return nil, err
+			}
+			return answer, nil
+		}
+		lastErr = err
 	}
-	if err = ctx.Err(); err != nil {
-		return nil, err
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	return answer, nil
+	return nil, ctx.Err()
 }
 
 func managedDNSValidateAddresses(addresses []netip.Addr, settings AppSettings, extraFakeIPRanges ...string) error {
@@ -287,11 +298,8 @@ func (r *managedDNSRuntime) prepare(ctx context.Context, domain string, addresse
 	}
 	ctx, rules, settings := r.publicationPolicy(ctx)
 	ctx = context.WithValue(ctx, managedDNSTTLContextKey{}, ttl)
-	if err := managedDNSValidateAddresses(addresses, settings, mergedRuntimeFakeIPRanges(r.root, nil)...); err != nil {
-		return err
-	}
-	// The publisher reads its own fresh snapshot under the gate, so taking one
-	// here would only add a second full enumeration to every cold query.
+	// publishAddresses validates addresses against merged runtime fake-IP ranges
+	// once; avoid duplicating the validation pass here.
 	return r.publishAddresses(ctx, network.Snapshot{}, rules, domain, addresses, settings)
 }
 
@@ -412,11 +420,12 @@ func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRul
 }
 
 // 先维持在线监听，再用独立候选准备。失败时保留监听及台账，单查询仍严格校验。
-func prepareManagedDNSRuntime(root string, settings AppSettings, snapshot network.Snapshot, rules []RouteRule, companyDNS string) error {
-	resetManagedDoHConnections()
+// 返回 mutated 表示本次预备是否实际运行了 prepareRoots（可能写入新路由/保护），
+// 供调用方精确决定是否需要重新采样网络快照。
+func prepareManagedDNSRuntime(root string, settings AppSettings, snapshot network.Snapshot, rules []RouteRule, companyDNS string) (bool, error) {
 	normalized, err := normalizeManagedDNSSettings(settings.ManagedDNS)
 	if err != nil {
-		return err
+		return false, err
 	}
 	settings.ManagedDNS = normalized
 	// DoH upstreams must never be dialed at a fake-IP answer: under TUN
@@ -425,23 +434,131 @@ func prepareManagedDNSRuntime(root string, settings AppSettings, snapshot networ
 	setManagedDNSFakeIPRanges(mergedRuntimeFakeIPRanges(root, settings.FakeIPRanges))
 	if !normalized.Enabled {
 		_, err = ensureManagedDNSRuntime(root, settings, rules, companyDNS)
-		return err
+		return false, err
 	}
-	if _, _, _, active := activeManagedDNSPolicy(root); !active {
+	prevSettings, prevRules, prevCompany, active := activeManagedDNSPolicy(root)
+	if !active || prevSettings.ManagedDNS != normalized || prevCompany != companyDNS {
+		resetManagedDoHConnections()
+	}
+	if !active {
 		// 冷启动先使用空策略提供 fail-closed 应答，候选准备成功后才切换。
 		if _, err = ensureManagedDNSRuntime(root, settings, nil, companyDNS); err != nil {
-			return err
+			return false, err
 		}
+	}
+	// Fast path for warm mode switches: if the listener is already running with
+	// matching settings and unchanged domain rule DNS/targets, and every enabled
+	// domain rule already has a non-expired, domain-matching prepared ledger entry
+	// whose route is present in the live snapshot on the current target LUID,
+	// update the registered runtime in-place with zero extra goroutines and zero
+	// upstream DNS blocking.
+	if active && prevSettings.ManagedDNS == normalized && prevCompany == companyDNS &&
+		managedDNSDomainRulesUnchanged(prevRules, rules) && managedDNSRootsReady(root, snapshot, rules) {
+		if _, err = ensureManagedDNSRuntime(root, settings, rules, companyDNS); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
 	candidate := &managedDNSRuntime{root: root, settings: normalized, rules: append([]RouteRule(nil), rules...), companyDNS: companyDNS, appSettings: settings}
 	if err = candidate.prepareRoots(snapshot); err != nil {
-		return err
+		return true, err
 	}
 	if _, err = ensureManagedDNSRuntime(root, settings, candidate.rules, companyDNS); err != nil {
-		return err
+		return true, err
 	}
 	copy(rules, candidate.rules)
-	return nil
+	return true, nil
+}
+
+// managedDNSDomainRulesUnchanged reports whether every enabled domain rule's
+// upstream DNS and routing identity matches the previously active runtime so
+// warm applies never skip re-resolving after a rule.DNS or target edit.
+func managedDNSDomainRulesUnchanged(prev, next []RouteRule) bool {
+	type domainKey struct {
+		match, dns, targetID, fallbackID, offlinePolicy string
+	}
+	prevMap := make(map[string]domainKey, len(prev))
+	for _, r := range prev {
+		if !r.Enabled || r.Kind != "domain" {
+			continue
+		}
+		prevMap[r.ID] = domainKey{
+			match:         normalizeManagedDNSDomain(r.Match),
+			dns:           strings.TrimSpace(r.DNS),
+			targetID:      r.TargetID,
+			fallbackID:    r.FallbackID,
+			offlinePolicy: r.OfflinePolicy,
+		}
+	}
+	count := 0
+	for _, r := range next {
+		if !r.Enabled || r.Kind != "domain" {
+			continue
+		}
+		count++
+		want := domainKey{
+			match:         normalizeManagedDNSDomain(r.Match),
+			dns:           strings.TrimSpace(r.DNS),
+			targetID:      r.TargetID,
+			fallbackID:    r.FallbackID,
+			offlinePolicy: r.OfflinePolicy,
+		}
+		if got, ok := prevMap[r.ID]; !ok || got != want {
+			return false
+		}
+	}
+	return count == len(prevMap)
+}
+
+// managedDNSRootsReady reports whether every enabled domain rule whose target
+// is currently online already has a non-expired, domain-matching prepared
+// publication entry whose route is actively present in the live snapshot on
+// the adapter's current LUID.
+func managedDNSRootsReady(root string, snapshot network.Snapshot, rules []RouteRule) bool {
+	if len(snapshot.Adapters) == 0 {
+		return false
+	}
+	state, err := loadManagedDNSPublications(root)
+	if err != nil {
+		return false
+	}
+	now := managedDNSNow()
+	byRule := make(map[string][]managedDNSPublication, len(state.Entries))
+	for _, e := range state.Entries {
+		if e.Prepared && !managedDNSPublicationExpired(e, now) {
+			byRule[e.RuleID] = append(byRule[e.RuleID], e)
+		}
+	}
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Kind != "domain" || strings.TrimSpace(rule.Match) == "" {
+			continue
+		}
+		target, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
+		if err != nil {
+			return false
+		}
+		if !target.Up && rule.OfflinePolicy == OfflineBackup {
+			target, err = adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName)
+			if err != nil {
+				return false
+			}
+		}
+		if !target.Up || target.LUID == 0 {
+			continue
+		}
+		wantDomain := normalizeManagedDNSDomain(rule.Match)
+		matched := false
+		for _, e := range byRule[rule.ID] {
+			if e.Domain == wantDomain && e.TargetID == target.ID && e.TargetLUID == target.LUID && routeInSnapshot(snapshot, e.Route) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // snapshotOrDefault 只在发布器需要时枚举一次网络状态。

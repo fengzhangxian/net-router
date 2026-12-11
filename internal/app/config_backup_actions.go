@@ -20,7 +20,7 @@ func (a *App) createConfigurationBackupNow() {
 			path, err = createConfigurationBackup(a.engine.Store.Root)
 			return err
 		})
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.busy = false
 			if err != nil {
 				a.configBackupInfo = "备份失败：" + err.Error()
@@ -53,7 +53,7 @@ func (a *App) exportConfigurationBackup() {
 				return err
 			})
 		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.busy = false
 			switch {
 			case err != nil:
@@ -82,6 +82,7 @@ func (a *App) importConfigurationBackup() {
 		var safetyBackup string
 		var syncResult ConfigurationSyncResult
 		var syncErr error
+		var proxyCoreDisabled bool
 		if err == nil && len(paths) > 0 {
 			_ = a.networkRunner.Do("导入配置", func() error {
 				if histErr := a.saveConfigurationHistoryBeforeApplyLocked("导入配置"); histErr != nil {
@@ -90,18 +91,20 @@ func (a *App) importConfigurationBackup() {
 				}
 				safetyBackup, err = restoreConfigurationBundle(a.engine.Store.Root, paths[0])
 				if err == nil {
+					loadedSettings, _ := a.appSettingsStore.Load()
+					proxyCoreDisabled = loadedSettings.ProxyCoreDisabled
 					scheme, loadErr := a.schemeStore.Load()
 					if loadErr != nil {
 						syncErr = loadErr
 					} else if scheme != nil {
 						syncResult, syncErr = a.synchronizeSavedSchemeLocked(true, true)
-						syncErr = configurationApplyError(syncResult, syncErr, profileConfigured(*scheme))
+						syncErr = configurationApplyError(syncResult, syncErr, proxyCoreActive(loadedSettings, *scheme))
 					}
 				}
 				return nil
 			})
 		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.busy = false
 			switch {
 			case err != nil:
@@ -110,7 +113,7 @@ func (a *App) importConfigurationBackup() {
 			case len(paths) == 0:
 				a.status = "已取消导入配置"
 			case syncErr != nil:
-				a.configBackupInfo = "配置已恢复，但自动应用到 FlClash 失败：" + syncErr.Error()
+				a.configBackupInfo = "配置已恢复，但自动应用失败：" + syncErr.Error()
 				a.status = a.configBackupInfo
 				a.refresh()
 			default:
@@ -118,10 +121,12 @@ func (a *App) importConfigurationBackup() {
 				if safetyBackup != "" {
 					a.configBackupInfo += "；恢复前备份：" + safetyBackup
 				}
-				if !syncResult.FlClashApplied {
-					a.configBackupInfo += "；FlClash 未运行，恢复后将在下次可用时应用"
-				} else {
-					a.configBackupInfo += "；FlClash 配置已同步"
+				if !proxyCoreDisabled {
+					if !syncResult.FlClashApplied {
+						a.configBackupInfo += "；代理内核未就绪，将在代理隧道可用后自动同步"
+					} else {
+						a.configBackupInfo += "；代理内核配置已同步"
+					}
 				}
 				a.status = "配置已恢复并重新读取"
 				a.refresh()

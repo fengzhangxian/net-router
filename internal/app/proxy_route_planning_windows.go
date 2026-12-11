@@ -212,15 +212,25 @@ func DetectManagedRouteConflicts(snapshot network.Snapshot, desired, owned []Man
 	for _, adapter := range snapshot.Adapters {
 		metrics[adapter.ID] = uint64(adapter.Metric)
 	}
+	type parsedExternalRoute struct {
+		route  network.Route
+		prefix netip.Prefix
+	}
+	extRoutes := make([]parsedExternalRoute, 0, len(external.Routes))
+	for _, route := range external.Routes {
+		if other, err := netip.ParsePrefix(route.Prefix); err == nil {
+			extRoutes = append(extRoutes, parsedExternalRoute{route: route, prefix: other})
+		}
+	}
 	conflicts := []ManagedRouteConflict{}
 	for _, want := range desired {
 		prefix, err := netip.ParsePrefix(want.Prefix)
 		if err != nil {
 			continue
 		}
-		for _, route := range external.Routes {
-			other, err := netip.ParsePrefix(route.Prefix)
-			if err != nil || !prefix.Overlaps(other) {
+		for _, ext := range extRoutes {
+			route, other := ext.route, ext.prefix
+			if !prefix.Overlaps(other) {
 				continue
 			}
 			if route.InterfaceID == want.InterfaceID && route.NextHop == want.NextHop {

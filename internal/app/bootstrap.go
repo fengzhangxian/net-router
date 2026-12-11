@@ -155,18 +155,34 @@ func Run() {
 			fmt.Fprintln(os.Stderr, "同名网卡不止一块，请先在网络连接中重命名后重试")
 			os.Exit(1)
 		}
-		if wired == nil || wifi == nil || wired.Kind != "Ethernet" || wifi.Kind != "Wi-Fi" {
-			fmt.Fprintln(os.Stderr, "未找到选择的有线或 Wi-Fi 物理网卡")
+		isPhysical := func(a *network.Adapter) bool {
+			return a != nil && a.Kind != "Virtual" && !network.IsTunnel(*a)
+		}
+		if (*wiredName != "" && !isPhysical(wired)) || (*wifiName != "" && !isPhysical(wifi)) || (wired == nil && wifi == nil) {
+			fmt.Fprintln(os.Stderr, "未找到所选的物理网卡（支持单网卡或双网卡）")
+			os.Exit(1)
+		}
+		if wired != nil && wifi != nil && wired.ID == wifi.ID {
+			fmt.Fprintln(os.Stderr, "主线路和备用线路不能选择同一块网卡")
 			os.Exit(1)
 		}
 		scheme := DesktopScheme{
 			ID: "default", Name: "智能分流", Mode: "split", Enabled: true,
-			WiredID: wired.ID, WiredName: wired.Name, WifiID: wifi.ID, WifiName: wifi.Name,
 			ProfileSource: *profileSource, CompanyDNS: *companyDNS, ProfileExclusions: *exclusions,
 			FailoverToWired: true, StartOnLogin: true,
 		}
+		if wired != nil {
+			scheme.WiredID, scheme.WiredName = wired.ID, wired.Name
+		}
+		if wifi != nil {
+			scheme.WifiID, scheme.WifiName = wifi.ID, wifi.Name
+		}
 		if scheme.CompanyDNS == "" {
-			for _, address := range wired.DNS {
+			primary := wired
+			if primary == nil {
+				primary = wifi
+			}
+			for _, address := range primary.DNS {
 				if address != "" && !strings.HasPrefix(address, "fe80:") {
 					scheme.CompanyDNS = address
 					break
@@ -177,7 +193,7 @@ func Run() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Printf("saved scheme: wired=%s wifi=%s profile=%s\n", wired.Name, wifi.Name, scheme.ProfileSource)
+		fmt.Printf("saved scheme: wired=%s wifi=%s profile=%s\n", scheme.WiredName, scheme.WifiName, scheme.ProfileSource)
 		return
 	}
 	if *applyScheme {
@@ -214,13 +230,14 @@ func Run() {
 			os.Exit(1)
 		}
 		if err == nil {
+			effective = resolveSchemeAdapters(*scheme, s)
 			var appliedMode string
-			appliedMode, err = startupApplyMode(*dataDir, *scheme, s)
+			appliedMode, err = startupApplyMode(*dataDir, effective, s)
 			if err == nil {
 				effective.Mode = appliedMode
 				// 跃点变更与同步放在同一回滚范围内：同步失败时恢复原跃点，
 				// 避免命令行路径留下半应用状态。
-				original, adapterErr := s.Adapter(scheme.WiredID)
+				original, adapterErr := s.Adapter(effective.WiredID)
 				apply := func() error {
 					fresh, snapErr := engine.Net.Snapshot()
 					if snapErr != nil {
@@ -232,8 +249,7 @@ func Run() {
 				setMetric := engine.Net.SetMetric
 				switch appliedMode {
 				case "wifi":
-					// Temporary wireless line: leave NIC metrics untouched so the
-					// persisted mode resumes once the wired adapter recovers.
+					// Wireless-only mode: leave NIC metrics untouched.
 					err = apply()
 				case "wired":
 					if adapterErr != nil {
@@ -241,13 +257,17 @@ func Run() {
 						break
 					}
 					err = applyWithMetricRollback(original, setMetric, func() error {
-						if metricErr := engine.ApplyAdapterMetric(scheme.WiredID, 1); metricErr != nil {
+						if metricErr := engine.ApplyAdapterMetric(effective.WiredID, 1); metricErr != nil {
 							return metricErr
 						}
 						return apply()
 					})
 				default:
-					plan, planErr := network.MakePriorityPlan(s, scheme.WiredID, scheme.WifiID)
+					if _, _, dualNIC := splitProxyAdapter(effective, s); !dualNIC {
+						err = apply()
+						break
+					}
+					plan, planErr := network.MakePriorityPlan(s, effective.WiredID, effective.WifiID)
 					if planErr != nil {
 						err = planErr
 						break
@@ -336,14 +356,7 @@ func Run() {
 	// settings, so first paint and Acrylic edges match the saved appearance.
 	savedSettings, settingsErr := (AppSettingsStore{Root: *dataDir}).Load()
 	if settingsErr == nil {
-		app.appSettings = savedSettings
-		app.settingsBaseline = savedSettings
-		app.settingsBaselineSet = true
-		app.tableDensity = savedSettings.TableDensity
-		if app.tableDensity == "" {
-			app.tableDensity = defaultTableDensity
-		}
-		app.uiTheme = skinByID(savedSettings.UITheme).ID
+		app.applyAppSettings(savedSettings)
 		setHighContrastRendering(savedSettings.HighContrastBackground)
 	}
 	savedWindow := WindowState{
@@ -396,12 +409,30 @@ func Run() {
 		if err := app.win.SetIcon(iconPNG); err != nil {
 			app.status = "窗口图标加载失败：" + err.Error()
 		}
+		mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
+			if app.busy {
+				event.PreventDefault()
+				app.status = "正在处理任务，请完成后再退出"
+				app.showWindow()
+				if app.win != nil {
+					app.win.Invalidate()
+				}
+				return
+			}
+			app.autoRetry.mu.Lock()
+			app.quitting = true
+			app.autoRetry.mu.Unlock()
+			app.stopAutoApplyRetry()
+			app.stopBackground()
+			app.restoreTempFailoverMetric()
+		})
 		if err := app.startTray(); err != nil {
 			app.status = "托盘初始化失败：" + err.Error()
 			app.win.Show()
 		}
 		app.startInstanceSignalMonitor()
 		app.startTopologyWatch()
+		app.startRouteWatch()
 		app.refresh()
 		// The login task is only one way to open the application. A manual
 		// launch must also reconcile an enabled scheme and keep its network
@@ -436,28 +467,20 @@ func startupApplyMode(dataRoot string, scheme DesktopScheme, snapshot network.Sn
 	if scheme.Mode == "wifi" {
 		return "wifi", nil
 	}
-	autoFallback := scheme.FailoverToWired
-	if settings, err := (AppSettingsStore{Root: dataRoot}).Load(); err == nil {
-		autoFallback = settings.AutoFallback
-	}
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	wiredUsable := adapterCarriesTraffic(snapshot, scheme.WiredID)
-	wifiUsable := adapterCarriesTraffic(snapshot, scheme.WifiID)
+	wifiUsable := scheme.WifiID != "" && scheme.WifiID != scheme.WiredID && adapterCarriesTraffic(snapshot, scheme.WifiID)
 	if !wiredUsable && wifiUsable {
 		return "wifi", nil
 	}
 	if scheme.Mode == "wired" {
 		return "wired", nil
 	}
-	if wifiUsable {
+	// Single-NIC wired split is a first-class operating mode, not a fallback.
+	if wiredUsable {
 		return "split", nil
 	}
-	if autoFallback {
-		return "wired", nil
-	}
-	if _, wifiErr := snapshot.Adapter(scheme.WifiID); wifiErr != nil {
-		return "", wifiErr
-	}
-	return "", fmt.Errorf("备用无线网卡未连接")
+	return "", fmt.Errorf("暂无可用网络")
 }
 
 func defaultDataDir(executable string) string {

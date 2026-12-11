@@ -21,6 +21,8 @@ type SimulationResult struct {
 }
 
 func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, rawInput, requestedKind string) SimulationResult {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
+	settings := schemeSettingsOrDefault(dataRoot)
 	result := SimulationResult{Input: strings.TrimSpace(rawInput)}
 	input := result.Input
 	kind := strings.ToLower(strings.TrimSpace(requestedKind))
@@ -30,43 +32,54 @@ func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Sna
 	result.Kind = kind
 	switch kind {
 	case "process", "程序":
-		simulateProcess(&result, dataRoot, input)
+		if settings.ProxyCoreDisabled {
+			result.Matched = "未启用代理内核"
+			result.Line = "直连"
+			result.Note = "当前未启用本地代理内核联动（纯路由模式），进程分流不会生效；流量按 Windows 路由表直连。"
+		} else {
+			simulateProcess(&result, dataRoot, input)
+		}
 	case "ip":
 		simulateIP(&result, dataRoot, scheme, snapshot, input)
 	default:
 		simulateDomain(&result, dataRoot, scheme, snapshot, input)
 	}
 	// The simulation must describe the line that actually carries traffic,
-	// including the temporary wireless mode.
-	settings := schemeSettingsOrDefault(dataRoot)
+	// including the temporary wireless mode and pure-routing mode.
 	effectiveMode, _ := resolveEffectiveMode(dataRoot, scheme, snapshot, settings)
-	direct := effectiveModeDirect(scheme.Mode, effectiveMode)
+	direct := effectiveModeDirect(scheme.Mode, effectiveMode) || settings.ProxyCoreDisabled
 	if result.Line == "" {
-		// No Net Router rule matched, so the subscription's MATCH rule decides.
-		// Name the configured default group when the runtime still has it;
-		// otherwise say so instead of naming a group the subscription dropped.
-		// The subscription's MATCH rule decides unmatched traffic; the saved
-		// default group only seeds new rules and cannot stand in for it.
-		target := runtimeMatchTarget(dataRoot)
-		switch {
-		case strings.EqualFold(target, "DIRECT"):
-			result.Line = "直连"
-		case target != "" && isBuiltinRuleTarget(target):
-			result.Line = "拒绝（订阅默认）"
-		case target != "":
-			result.Line, result.ProxyGroup = target, target
-		default:
-			if group := strings.TrimSpace(settings.DefaultProxyGroup); group != "" && runtimeHasProxyGroup(dataRoot, group) {
-				result.Line, result.ProxyGroup = group, group
-			} else {
-				result.Line, result.ProxyGroup = "代理（订阅默认）", ""
-			}
-		}
-		result.Matched = "MATCH"
-		result.Note = "未命中 Net Router 自定义规则；订阅规则、当前节点选择和操作系统路由仍可能改变实际出口。"
-		if direct {
+		if settings.ProxyCoreDisabled {
 			result.Line, result.ProxyGroup = "直连", ""
-			result.Note = "主线路优先的 MATCH,DIRECT 优先于订阅规则。"
+			result.Matched = "系统路由"
+			result.Note = "当前未启用本地代理内核联动（纯路由模式），未命中访问规则的流量按 Windows 路由表直连。"
+		} else {
+			// No Net Router rule matched, so the subscription's MATCH rule decides.
+			// Name the configured default group when the runtime still has it;
+			// otherwise say so instead of naming a group the subscription dropped.
+			// The subscription's MATCH rule decides unmatched traffic; the saved
+			// default group only seeds new rules and cannot stand in for it.
+			target := runtimeMatchTarget(dataRoot)
+			switch {
+			case strings.EqualFold(target, "DIRECT"):
+				result.Line = "直连"
+			case target != "" && isBuiltinRuleTarget(target):
+				result.Line = "拒绝（订阅默认）"
+			case target != "":
+				result.Line, result.ProxyGroup = target, target
+			default:
+				if group := strings.TrimSpace(settings.DefaultProxyGroup); group != "" && runtimeHasProxyGroup(dataRoot, group) {
+					result.Line, result.ProxyGroup = group, group
+				} else {
+					result.Line, result.ProxyGroup = "代理（订阅默认）", ""
+				}
+			}
+			result.Matched = "MATCH"
+			result.Note = "未命中 Net Router 自定义规则；订阅规则、当前节点选择和操作系统路由仍可能改变实际出口。"
+			if direct {
+				result.Line, result.ProxyGroup = "直连", ""
+				result.Note = "主线路优先的 MATCH,DIRECT 优先于订阅规则。"
+			}
 		}
 	}
 	// Proxy nodes are bound to a physical adapter by the generated runtime, so
@@ -75,11 +88,17 @@ func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Sna
 	proxyLine := result.Line != "" && result.Line != "直连"
 	if result.Adapter == "" || result.Adapter == "主线路" || result.Adapter == "无线线路" {
 		if proxyLine {
-			result.Adapter = proxyUplinkName(scheme, effectiveMode)
+			if effectiveMode == "split" {
+				_, result.Adapter, _ = splitProxyAdapter(scheme, snapshot)
+			} else {
+				result.Adapter = proxyUplinkName(scheme, effectiveMode)
+			}
 		} else if effectiveMode == "wifi" {
 			result.Adapter = scheme.WifiName
-		} else {
+		} else if scheme.WiredName != "" {
 			result.Adapter = scheme.WiredName
+		} else {
+			result.Adapter = scheme.WifiName
 		}
 	}
 	return result
@@ -296,14 +315,14 @@ func (a *App) runSimulation() {
 	go func() {
 		snapshot, snapshotErr := a.engine.Net.Snapshot()
 		if snapshotErr != nil {
-			a.win.Update(func() {
+			a.postUI(func() {
 				a.simulationRunning = false
 				a.status = snapshotErr.Error()
 			})
 			return
 		}
 		result := SimulateRouting(a.engine.Store.Root, saved, snapshot, input, kind)
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.simulationRunning = false
 			a.simulationResult = result
 			a.status = simulationSummary(result)

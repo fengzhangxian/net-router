@@ -328,7 +328,10 @@ func proxyUplinkName(scheme DesktopScheme, mode string) string {
 	if mode == "wired" {
 		return scheme.WiredName
 	}
-	return scheme.WifiName
+	if strings.TrimSpace(scheme.WifiName) != "" {
+		return scheme.WifiName
+	}
+	return scheme.WiredName
 }
 
 // proxyUplinkAdapter resolves the configured proxy uplink. A name that cannot

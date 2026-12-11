@@ -377,12 +377,40 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 	if err := validateDNSSettings(*s.DNS); err != nil {
 		return "", err
 	}
-	resolve := func(auto bool, manual string, wifi bool) ([]string, error) {
-		if wifi && scheme.Mode == "wired" {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
+	wiredUsable := adapterCarriesTraffic(snapshot, scheme.WiredID)
+	wifiUsable := scheme.WifiID != "" && scheme.WifiID != scheme.WiredID && adapterCarriesTraffic(snapshot, scheme.WifiID)
+	singleNIC := scheme.WifiID == "" || scheme.WifiID == scheme.WiredID || !hasPhysicalWifiAdapter(snapshot, scheme)
+	resolve := func(auto bool, manual string, wantWifi bool) ([]string, error) {
+		origWantWifi := wantWifi
+		useWifi := wantWifi && scheme.Mode != "wired"
+		if scheme.Mode == "wifi" {
+			useWifi = true
+		}
+		// Single-NIC adaptation: when only one physical line is active, route
+		// both direct and node DNS over that sole active line cleanly. Only
+		// switch to DHCP auto-DNS when a dual-NIC machine falls back from a
+		// missing secondary line; on a single-NIC machine preserve explicit
+		// manual DNS servers configured by the user.
+		if useWifi && !wifiUsable && wiredUsable {
+			useWifi = false
+			if !singleNIC {
+				auto = true
+			}
+		} else if !useWifi && !wiredUsable && wifiUsable {
+			useWifi = true
+			if !singleNIC {
+				auto = true
+			}
+		}
+		if origWantWifi && scheme.Mode == "wired" {
+			auto = true
+		}
+		if !origWantWifi && scheme.Mode == "wifi" && !singleNIC {
 			auto = true
 		}
 		id, name := scheme.WiredID, scheme.WiredName
-		if wifi && scheme.Mode != "wired" {
+		if useWifi {
 			id, name = scheme.WifiID, scheme.WifiName
 		}
 		adapter, err := adapterByIDOrName(snapshot, id, name)
@@ -405,8 +433,8 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 			return nil, fmt.Errorf("线路 %s 没有可用 DNS，请填写服务器地址", name)
 		}
 		suffix := "#DIRECT"
-		if wifi && scheme.Mode != "wired" {
-			suffix = "#" + name
+		if useWifi {
+			suffix = "#" + adapter.Name
 		}
 		for i := range servers {
 			servers[i] += suffix
@@ -414,14 +442,11 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 		return servers, nil
 	}
 	d := s.DNS
-	// Wi-Fi 临时模式没有可用的有线出口，直连与节点 DNS 都必须走 Wi-Fi。
-	directViaWifi := d.DirectViaWifi || scheme.Mode == "wifi"
-	nodeViaWifi := !d.NodeViaWired || scheme.Mode == "wifi"
-	direct, err := resolve(d.DirectAuto, d.DirectServers, directViaWifi)
+	direct, err := resolve(d.DirectAuto, d.DirectServers, d.DirectViaWifi)
 	if err != nil {
 		return "", err
 	}
-	node, err := resolve(d.NodeAuto, d.NodeServers, nodeViaWifi)
+	node, err := resolve(d.NodeAuto, d.NodeServers, !d.NodeViaWired)
 	if err != nil {
 		return "", err
 	}
@@ -460,8 +485,24 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 }
 
 func profileOptionsForMode(settings AppSettings, scheme DesktopScheme, snapshot network.Snapshot, base ProfileOptions, mode string) (ProfileOptions, error) {
+	scheme = resolveSchemeAdapters(scheme, snapshot)
 	scheme.Mode = mode
 	base.Mode = mode
+	if mode == "split" {
+		_, proxyName, _ := splitProxyAdapter(scheme, snapshot)
+		if strings.TrimSpace(scheme.WiredName) != "" {
+			base.Wired = scheme.WiredName
+		} else {
+			base.Wired = proxyName
+		}
+		// On single-NIC machines proxyName equals base.Wired, binding both
+		// direct and proxy egress to the sole active adapter.
+		base.Wifi = proxyName
+	} else if mode == "wired" && strings.TrimSpace(scheme.WiredName) != "" {
+		base.Wired = scheme.WiredName
+	} else if mode == "wifi" && strings.TrimSpace(scheme.WifiName) != "" {
+		base.Wifi = scheme.WifiName
+	}
 	if mode == "wifi" {
 		// 外出或有线异常时办公室有线 DNS 不可达，nameserver-policy 的回退 DNS 必须来自 Wi-Fi。
 		// 直连策略不使用 FlClash DNS，缺少 Wi-Fi DNS 时沿用已保存的回退地址。

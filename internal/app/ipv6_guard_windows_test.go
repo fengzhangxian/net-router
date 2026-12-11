@@ -639,7 +639,7 @@ func TestIPv6GuardStatusDistinguishesMissingLedger(t *testing.T) {
 	if a.ipv6GuardStatus != "已启用 · 仍有 IPv6 默认路由未受保护" {
 		t.Fatalf("missing ledger with default route: %q", a.ipv6GuardStatus)
 	}
-	if got := a.ipv6GuardDetail(); got != "保护未应用：仍有 IPv6 默认路由未受保护，请重新应用配置" {
+	if got := a.ipv6GuardDetail(); got != "仍有默认路由未保护" {
 		t.Fatalf("missing ledger detail: %q", got)
 	}
 
@@ -649,7 +649,7 @@ func TestIPv6GuardStatusDistinguishesMissingLedger(t *testing.T) {
 	if a.ipv6GuardStatus != "已启用 · 保护未应用，状态未知" {
 		t.Fatalf("missing ledger without default route: %q", a.ipv6GuardStatus)
 	}
-	if got := a.ipv6GuardDetail(); got != "保护未应用：未找到有效的保护记录，当前状态未知" {
+	if got := a.ipv6GuardDetail(); got != "尚未应用" {
 		t.Fatalf("missing ledger unknown detail: %q", got)
 	}
 
@@ -677,7 +677,7 @@ func TestIPv6GuardStatusDistinguishesMissingLedger(t *testing.T) {
 	if a.ipv6GuardStatus != "已启用 · 已移除 IPv6 默认路由" {
 		t.Fatalf("valid ledger with routes: %q", a.ipv6GuardStatus)
 	}
-	if got := a.ipv6GuardDetail(); got != "已移除默认路由并关闭 IPv6 路由发现" {
+	if got := a.ipv6GuardDetail(); got != "已拦截默认路由" {
 		t.Fatalf("valid ledger detail: %q", got)
 	}
 

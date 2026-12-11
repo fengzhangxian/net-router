@@ -328,10 +328,10 @@ func waitForServiceState(service *mgr.Service, want svc.State, timeout time.Dura
 	}
 }
 
-// connectWifiProfile asks Windows to join a saved wireless profile. The
-// network shell is tried first because it understands profile keys and
-// roaming; the native wireless API is the fallback for machines where the
-// location service is disabled by policy.
+// connectWifiProfile asks Windows to join a saved wireless profile. The native
+// WLAN API is tried first (<1ms, fails immediately when wlansvc is stopped);
+// netsh is kept only as a fallback when native connect returns an error other
+// than service-not-active.
 func connectWifiProfile(ssid string, interfaceGUID string) error {
 	ssid = strings.TrimSpace(ssid)
 	if ssid == "" {
@@ -340,10 +340,16 @@ func connectWifiProfile(ssid string, interfaceGUID string) error {
 	if !isElevated() {
 		return ErrElevationRequired
 	}
+	apiErr := wlanConnectProfile(interfaceGUID, ssid)
+	if apiErr == nil {
+		return nil
+	}
+	if errors.Is(apiErr, windows.ERROR_SERVICE_NOT_ACTIVE) {
+		return fmt.Errorf("连接无线网络 %s 失败：%w", ssid, classifyWifiConnectError(apiErr, desktopLocationAccessEnabled()))
+	}
 	// netsh only accepts the saved profile label. It is usually the SSID, but
 	// imported enterprise profiles can be labelled differently, so resolve the
-	// label from the profile's declared SSID first and let the native API fall
-	// back to discovery.
+	// label from the profile's declared SSID first.
 	profileName := ssid
 	if name, ok := wlanSavedProfileName(interfaceGUID, ssid); ok {
 		profileName = name
@@ -362,12 +368,6 @@ func connectWifiProfile(ssid string, interfaceGUID string) error {
 		message := strings.TrimSpace(decodeWindowsConsoleText(output))
 		if message == "" {
 			message = err.Error()
-		}
-		// netsh exit codes are not WLAN status codes. Any unsuccessful shell
-		// request falls back to the native API, whose DWORD status is preserved.
-		apiErr := wlanConnectProfile(interfaceGUID, ssid)
-		if apiErr == nil {
-			return nil
 		}
 		return fmt.Errorf("连接无线网络 %s 失败：%s；%w", ssid, message, classifyWifiConnectError(apiErr, desktopLocationAccessEnabled()))
 	}
@@ -388,22 +388,28 @@ func wifiLocationUsable() bool {
 	return desktopLocationAccessEnabled()
 }
 
-// waitForWifiAdapter waits until the wireless adapter reports an active link.
+// waitForWifiAdapter waits until the wireless adapter reports an active link,
+// using direct LUID checks and fast backoff instead of 1s full Snapshot polls.
 func waitForWifiAdapter(adapterID string, timeout time.Duration) bool {
 	if strings.TrimSpace(adapterID) == "" {
 		return false
 	}
+	netWin := network.WindowsNetwork{}
 	deadline := time.Now().Add(timeout)
+	step := 100 * time.Millisecond
 	for {
-		snapshot, err := (network.WindowsNetwork{}).Snapshot()
-		if err == nil {
-			if adapter, adapterErr := snapshot.Adapter(adapterID); adapterErr == nil && adapter.Up {
-				return true
-			}
+		if up, err := netWin.AdapterUp(adapterID); err == nil && up {
+			return true
 		}
 		if time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(time.Second)
+		time.Sleep(step)
+		if step < 500*time.Millisecond {
+			step *= 2
+			if step > 500*time.Millisecond {
+				step = 500 * time.Millisecond
+			}
+		}
 	}
 }

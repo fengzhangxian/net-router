@@ -229,6 +229,7 @@ func (a *App) settingsDraft() AppSettings {
 		}
 	}
 	draft.ManagedDNS = managedDNS
+	draft.ProxyCoreDisabled = a.proxyCoreDisabled
 	draft.AutoStartFlClash = a.autoStartFlClash
 	draft.FlClashExePath = strings.TrimSpace(a.flClashExePath)
 	draft.AutoConnectWifi = a.autoConnectWifi
@@ -271,6 +272,28 @@ func (a *App) settingsDraft() AppSettings {
 	draft.UITheme = a.uiTheme
 	draft.HighContrastBackground = a.highContrastBackground()
 	draft.TableDensity = a.effectiveTableDensity()
+	// When proxy core linkage is disabled, proxy-only inputs are hidden and
+	// excluded from validation; preserve saved baseline values so hidden
+	// unvalidated edits never make normalizeAppSettings reject the save.
+	if a.proxyCoreDisabled && a.settingsBaselineSet {
+		base := a.settingsBaseline
+		draft.ControllerURL = base.ControllerURL
+		draft.ControllerSecret = base.ControllerSecret
+		draft.DefaultProxyGroup = base.DefaultProxyGroup
+		draft.AutoUpdateSubscription = base.AutoUpdateSubscription
+		draft.ForceReloadUnchanged = base.ForceReloadUnchanged
+		draft.AutoStartFlClash = base.AutoStartFlClash
+		draft.FlClashExePath = base.FlClashExePath
+		draft.SubscriptionIntervalMinutes = base.SubscriptionIntervalMinutes
+		draft.ProfileOverrides = base.ProfileOverrides
+		draft.ProxyTunnelInterface = base.ProxyTunnelInterface
+		draft.ProxyExecutablePath = base.ProxyExecutablePath
+		draft.ProxyExecutableName = base.ProxyExecutableName
+		draft.ProxyDataDirectory = base.ProxyDataDirectory
+		draft.TunMTU = base.TunMTU
+		draft.TunStack = base.TunStack
+		draft.ManagedDNS = base.ManagedDNS
+	}
 	return draft
 }
 
@@ -295,35 +318,39 @@ func (a *App) settingsValidation() []settingsIssue {
 	if _, err := normalizeAdditionalDirectExclusions(a.additionalDirectExclusions); err != nil {
 		add("additionalDirectExclusions", "额外直连排除", err.Error())
 	}
-	if _, err := normalizeProxyTunnelSettings(AppSettings{
-		ProxyTunnelInterface: a.proxyTunnelInterface,
-		ProxyExecutablePath:  a.proxyExecutablePath,
-		ProxyExecutableName:  a.proxyExecutableName,
-		ProxyDataDirectory:   a.proxyDataDirectory,
-	}); err != nil {
-		add("proxyDiscovery", "代理隧道与程序", err.Error())
-	} else if path := strings.TrimSpace(a.proxyExecutablePath); path != "" {
-		if !proxyExecutableExists(path) {
-			add("proxyDiscovery", "代理隧道与程序", "指定的代理程序不存在："+filepath.Base(path))
+	if !a.proxyCoreDisabled {
+		if _, err := normalizeProxyTunnelSettings(AppSettings{
+			ProxyTunnelInterface: a.proxyTunnelInterface,
+			ProxyExecutablePath:  a.proxyExecutablePath,
+			ProxyExecutableName:  a.proxyExecutableName,
+			ProxyDataDirectory:   a.proxyDataDirectory,
+		}); err != nil {
+			add("proxyDiscovery", "代理隧道与程序", err.Error())
+		} else if path := strings.TrimSpace(a.proxyExecutablePath); path != "" {
+			if !proxyExecutableExists(path) {
+				add("proxyDiscovery", "代理隧道与程序", "指定的代理程序不存在："+filepath.Base(path))
+			}
 		}
 	}
 	checkName("wiredName", "主有线显示名称", a.wiredDisplayName)
 	checkName("wifiName", "无线显示名称", a.wifiDisplayName)
 	checkName("wifiSSID", "自动连接 SSID", a.wifiAutoConnectSSID)
-	if _, err := validateControllerURL(a.controllerURL); err != nil {
-		add("controllerURL", "FlClash 控制地址", err.Error())
-	}
-	if utf8.RuneCountInString(strings.TrimSpace(a.defaultProxyGroup)) > 200 {
-		add("proxyGroup", "默认代理组", "不能超过 200 个字符")
-	}
-	if utf8.RuneCountInString(a.flClashExePath) > 1024 {
-		add("flclashPath", "FlClash 程序路径", "不能超过 1024 个字符")
-	}
-	interval, err := strconv.Atoi(strings.TrimSpace(a.subscriptionInterval))
-	if err != nil {
-		add("subscriptionInterval", "订阅更新间隔", "请填写整数分钟")
-	} else if interval < 5 || interval > 1440 {
-		add("subscriptionInterval", "订阅更新间隔", "需在 5 到 1440 分钟之间")
+	if !a.proxyCoreDisabled {
+		if _, err := validateControllerURL(a.controllerURL); err != nil {
+			add("controllerURL", "代理内核控制地址", err.Error())
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(a.defaultProxyGroup)) > 200 {
+			add("proxyGroup", "默认代理组", "不能超过 200 个字符")
+		}
+		if utf8.RuneCountInString(a.flClashExePath) > 1024 {
+			add("flclashPath", "代理程序路径", "不能超过 1024 个字符")
+		}
+		interval, err := strconv.Atoi(strings.TrimSpace(a.subscriptionInterval))
+		if err != nil {
+			add("subscriptionInterval", "订阅更新间隔", "请填写整数分钟")
+		} else if interval < 5 || interval > 1440 {
+			add("subscriptionInterval", "订阅更新间隔", "需在 5 到 1440 分钟之间")
+		}
 	}
 	if limitRaw := strings.TrimSpace(a.configurationHistoryLimit); limitRaw != "" {
 		limit, err := strconv.Atoi(limitRaw)
@@ -331,10 +358,19 @@ func (a *App) settingsValidation() []settingsIssue {
 			add("historyLimit", "配置历史保留数量", "需为 1 到 1000 的整数")
 		}
 	}
-	if len(a.profileOverrides) > 1<<20 {
-		add("profileOverrides", "配置覆盖 YAML", "不能超过 1 MiB")
-	} else if err := validateProfileOverridesYAML(a.profileOverrides); err != nil {
-		add("profileOverrides", "配置覆盖 YAML", err.Error())
+	if !a.proxyCoreDisabled {
+		if len(a.profileOverrides) > 1<<20 {
+			add("profileOverrides", "配置覆盖 YAML", "不能超过 1 MiB")
+		} else {
+			if !a.profileOverridesCacheValid || a.profileOverridesCacheInput != a.profileOverrides {
+				a.profileOverridesCacheInput = a.profileOverrides
+				a.profileOverridesCacheErr = validateProfileOverridesYAML(a.profileOverrides)
+				a.profileOverridesCacheValid = true
+			}
+			if a.profileOverridesCacheErr != nil {
+				add("profileOverrides", "配置覆盖 YAML", a.profileOverridesCacheErr.Error())
+			}
+		}
 	}
 	if _, err := normalizeDiagnosticsSettings(AppSettings{
 		DiagnosticsDNSHost:  a.diagnosticsDNSHost,
@@ -342,35 +378,37 @@ func (a *App) settingsValidation() []settingsIssue {
 	}); err != nil {
 		add("diagnosticsTargets", "诊断目标", err.Error())
 	}
-	if a.managedDNS {
+	if !a.proxyCoreDisabled && a.managedDNS {
 		draft := a.settingsDraft().ManagedDNS
 		if _, err := normalizeManagedDNSSettings(draft); err != nil {
-			add("managedDNSListen", "域名解析代理监听地址", managedDNSListenMessage(draft.ListenAddress))
+			add("managedDNSListen", "监听地址", managedDNSListenMessage(draft.ListenAddress))
 		} else if a.managedDNSListenConflicts(draft.ListenAddress) {
 			_, port, _ := net.SplitHostPort(draft.ListenAddress)
-			add("managedDNSListen", "域名解析代理监听地址", "端口 "+port+" 已被其他程序占用，请更换端口或先关闭占用程序")
+			add("managedDNSListen", "监听地址", "端口 "+port+" 已被占用")
 		}
 	}
 	if a.companyDNSManual {
 		if value := strings.TrimSpace(a.companyDNS); value != "" {
 			addr, err := netip.ParseAddr(value)
 			if err != nil || !addr.Is4() {
-				add("companyDNS", "公司内网 DNS", "请填写有效的 IPv4 地址")
+				add("companyDNS", "回退 DNS", "无效的 IPv4 地址")
 			}
 		}
 	}
-	if raw := strings.TrimSpace(a.tunMTU); raw != "" {
-		mtu, err := strconv.Atoi(raw)
-		if err != nil {
-			add("tunMTU", "TUN MTU", "请填写整数")
-		} else if mtu < 576 || mtu > 9000 {
-			add("tunMTU", "TUN MTU", "需在 576 到 9000 之间")
+	if !a.proxyCoreDisabled {
+		if raw := strings.TrimSpace(a.tunMTU); raw != "" {
+			mtu, err := strconv.Atoi(raw)
+			if err != nil {
+				add("tunMTU", "TUN MTU", "请填写整数")
+			} else if mtu < 576 || mtu > 9000 {
+				add("tunMTU", "TUN MTU", "需在 576 到 9000 之间")
+			}
 		}
-	}
-	switch strings.ToLower(strings.TrimSpace(a.tunStack)) {
-	case "", "system", "gvisor", "mixed":
-	default:
-		add("tunStack", "TUN 协议栈", "可选 system、gvisor、mixed 或留空")
+		switch strings.ToLower(strings.TrimSpace(a.tunStack)) {
+		case "", "system", "gvisor", "mixed":
+		default:
+			add("tunStack", "TUN 协议栈", "可选 system、gvisor、mixed 或留空")
+		}
 	}
 	return issues
 }
@@ -385,6 +423,15 @@ func (a *App) settingsDirtyGiven(issues []settingsIssue) bool {
 	draft, baseline := a.settingsDraft(), a.settingsBaseline
 	draft.WindowX, draft.WindowY, draft.WindowWidth, draft.WindowHeight = 0, 0, 0, 0
 	baseline.WindowX, baseline.WindowY, baseline.WindowWidth, baseline.WindowHeight = 0, 0, 0, 0
+	// Instant-apply visual skin/opacity/contrast changes persist immediately
+	// without requiring the manual "保存设置" button, and diagnostics-only
+	// fields (speed URL, MTU host) are edited on the Diagnostics page rather
+	// than on Settings.
+	draft.UITheme, baseline.UITheme = "", ""
+	draft.UIOverlayOpacity, baseline.UIOverlayOpacity = 0, 0
+	draft.HighContrastBackground, baseline.HighContrastBackground = false, false
+	draft.DiagnosticsSpeedURL, baseline.DiagnosticsSpeedURL = "", ""
+	draft.DiagnosticsMTUHost, baseline.DiagnosticsMTUHost = "", ""
 	if !reflect.DeepEqual(draft, baseline) {
 		return true
 	}
@@ -427,7 +474,7 @@ func settingsInput(c *ui.Context, value *string, label, example string, width fl
 	}
 	var input ui.Element
 	column.Children(func() {
-		ui.Text(c, label).FontSize(11).TextColor(muted)
+		ui.Text(c, label).FontSize(fontCaption).TextColor(muted)
 		input = ui.TextInput(c, value).Label(label).Placeholder(example)
 		if width > 0 {
 			input.Width(width)
@@ -435,7 +482,7 @@ func settingsInput(c *ui.Context, value *string, label, example string, width fl
 			input.FillWidth()
 		}
 		if message != "" {
-			ui.Text(c, message).FontSize(10).TextColor(danger).Tooltip(label + "：" + message)
+			ui.Text(c, message).FontSize(fontCaption).TextColor(danger).Tooltip(label + "：" + message)
 		}
 	})
 	if message != "" {
@@ -453,7 +500,7 @@ func settingsSelect(c *ui.Context, value *string, label string, options []string
 	}
 	var selectElement ui.Element
 	column.Children(func() {
-		ui.Text(c, label).FontSize(11).TextColor(muted)
+		ui.Text(c, label).FontSize(fontCaption).TextColor(muted)
 		selectElement = ui.Select(c, value, options).Label(label)
 		if width > 0 {
 			selectElement.Width(width)
@@ -461,25 +508,44 @@ func settingsSelect(c *ui.Context, value *string, label string, options []string
 			selectElement.FillWidth()
 		}
 		if message != "" {
-			ui.Text(c, message).FontSize(10).TextColor(danger).Tooltip(label + "：" + message)
+			ui.Text(c, message).FontSize(fontCaption).TextColor(danger).Tooltip(label + "：" + message)
 		}
 	})
 	return selectElement
 }
 
+// settingsSummary renders a single compact clickable jump bar only when an
+// issue belongs to another tab, avoiding redundant banner noise when the user
+// is already looking directly at the offending field.
 func (a *App) settingsSummary(c *ui.Context, issues []settingsIssue) {
 	if len(issues) == 0 {
 		return
 	}
-	ui.Column(c).FillWidth().Padding(10, 12).Gap(5).Radius(10).
-		Background(danger.Alpha(0.08)).Border(1, danger.Alpha(0.35)).Children(func() {
-		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, iconWarning).Size(15, 15).TextColor(danger)
-			ui.Text(c, fmt.Sprintf("%d 项设置需要修正，保存已被阻止", len(issues))).FontSize(12).Bold().TextColor(danger)
-		})
-		for _, issue := range issues {
-			ui.Text(c, "· "+issue.Label+"："+issue.Message).FontSize(11).TextColor(danger)
+	var offTab *settingsIssue
+	for i := range issues {
+		if settingsIssueTab(issues[i].Key) != a.settingsTab {
+			offTab = &issues[i]
+			break
 		}
+	}
+	if offTab == nil {
+		return
+	}
+	targetTab := settingsIssueTab(offTab.Key)
+	summary := fmt.Sprintf("%d 项设置需要修正：%s（%s）", len(issues), offTab.Label, offTab.Message)
+	if len(issues) > 1 {
+		summary += fmt.Sprintf(" 等 %d 项", len(issues))
+	}
+	ui.Row(c).FillWidth().Shrink(0).Padding(6, 10).Gap(7).Radius(8).
+		Background(danger.Alpha(0.08)).Border(1, danger.Alpha(0.30)).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer).
+		OnClick(func() {
+			a.settingsTab = targetTab
+			a.pageScroll.Y = 0
+		}).Children(func() {
+		ui.Icon(c, iconWarning).Size(14, 14).TextColor(danger).Shrink(0)
+		ui.Text(c, summary).FontSize(fontCaption).TextColor(danger).Grow(1).MinWidth(0).SingleLine().Tooltip(summary)
+		ui.Text(c, "前往 →").FontSize(fontCaption).TextColor(danger).Shrink(0)
 	})
 }
 
@@ -487,17 +553,17 @@ func (a *App) settingsSummary(c *ui.Context, issues []settingsIssue) {
 // framework's minimum row height; comfortable mode adds vertical breathing
 // room so both densities are visibly distinct.
 func (a *App) tableCell(c *ui.Context, text string) {
-	size, padding := float32(13), float32(9)
+	size, padding := fontBody, float32(9)
 	if a.effectiveTableDensity() == tableDensityCompact {
-		size, padding = 12, 0
+		size, padding = fontSmall, 0
 	}
 	ui.Text(c, text).FontSize(size).Padding(padding, 0).SingleLine().Tooltip(text).Selectable()
 }
 
 func (a *App) tableCellColored(c *ui.Context, text string, color ui.Color) {
-	size, padding := float32(13), float32(9)
+	size, padding := fontBody, float32(9)
 	if a.effectiveTableDensity() == tableDensityCompact {
-		size, padding = 12, 0
+		size, padding = fontSmall, 0
 	}
 	ui.Text(c, text).FontSize(size).Padding(padding, 0).TextColor(color).SingleLine().Tooltip(text).Selectable()
 }
@@ -539,7 +605,7 @@ func (a *App) managedDNSListenConflicts(address string) bool {
 	return managedDNSPortBusy(address)
 }
 
-const managedDNSPortProbeTTL = 2 * time.Second
+const managedDNSPortProbeTTL = 5 * time.Second
 
 var managedDNSPortProbes = struct {
 	sync.Mutex
@@ -585,7 +651,7 @@ func probeManagedDNSPort(address string) bool {
 	return false
 }
 
-const proxyExeStatTTL = 2 * time.Second
+const proxyExeStatTTL = 5 * time.Second
 
 var proxyExeStatCache = struct {
 	sync.Mutex

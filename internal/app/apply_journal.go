@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"net-router/internal/logging"
@@ -62,8 +63,21 @@ func beginApplyTransaction(root string, files []string) (*applyTransaction, erro
 			Files:     append([]string(nil), files...),
 		},
 	}
-	for _, name := range files {
-		if err := backupTransactionFile(filepath.Join(root, name), filepath.Join(backupDir, name)); err != nil {
+	// Copy rollback files concurrently with full durability so crash recovery
+	// never observes an unflushed backup while avoiding serial fsync latency.
+	copyErrs := make([]error, len(files))
+	var wg sync.WaitGroup
+	for i, name := range files {
+		i, name := i, name
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			copyErrs[i] = backupTransactionFile(filepath.Join(root, name), filepath.Join(backupDir, name))
+		}()
+	}
+	wg.Wait()
+	for _, err := range copyErrs {
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -99,6 +113,10 @@ func (t *applyTransaction) save() error {
 	return saveVersionedState(filepath.Join(t.root, applyJournalFileName), t.state)
 }
 
+func (t *applyTransaction) saveFast() error {
+	return saveVersionedStateFast(filepath.Join(t.root, applyJournalFileName), t.state)
+}
+
 // saveBestEffort records a journal write failure instead of discarding it.
 // These writes happen on failure and rollback paths, where a silently lost
 // journal update would make the next startup replay an outdated transaction.
@@ -111,7 +129,7 @@ func (t *applyTransaction) saveBestEffort(stage string) {
 func (t *applyTransaction) Step(name string, fn func() error) error {
 	record := applyStepRecord{Name: name, Status: "running", StartedAt: time.Now().Format(time.RFC3339)}
 	t.state.Steps = append(t.state.Steps, record)
-	if err := t.save(); err != nil {
+	if err := t.saveFast(); err != nil {
 		return err
 	}
 	err := fn()
@@ -126,7 +144,7 @@ func (t *applyTransaction) Step(name string, fn func() error) error {
 		return err
 	}
 	t.state.Steps[index].Status = "ok"
-	if err = t.save(); err != nil {
+	if err = t.saveFast(); err != nil {
 		return err
 	}
 	return nil
@@ -190,6 +208,8 @@ func (t *applyTransaction) Rollback(cause error) error {
 			rollbackErrors = append(rollbackErrors, err)
 		}
 	}
+	invalidateIPv6GuardCache(filepath.Join(t.root, ipv6EgressGuardFileName))
+	invalidateAppliedFlClashRuntimeCache()
 	for index := len(t.postRestore) - 1; index >= 0; index-- {
 		if err := t.postRestore[index](); err != nil {
 			rollbackErrors = append(rollbackErrors, err)
@@ -300,8 +320,12 @@ func recoverInterruptedApply(root string) (bool, error) {
 		}
 	}
 	if len(errs) > 0 {
+		invalidateIPv6GuardCache(filepath.Join(root, ipv6EgressGuardFileName))
+		invalidateAppliedFlClashRuntimeCache()
 		return false, errors.Join(errs...)
 	}
+	invalidateIPv6GuardCache(filepath.Join(root, ipv6EgressGuardFileName))
+	invalidateAppliedFlClashRuntimeCache()
 	state.Result = "recovered"
 	state.FinishedAt = time.Now().Format(time.RFC3339)
 	return true, saveVersionedState(filepath.Join(root, applyJournalFileName), state)

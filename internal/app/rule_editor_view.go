@@ -26,7 +26,7 @@ func formInput(c *ui.Context, value *string, label, example string, width float3
 		box.Grow(1).MinWidth(100)
 	}
 	box.Children(func() {
-		ui.Text(c, label).FontSize(11).TextColor(muted)
+		ui.Text(c, label).FontSize(fontCaption).TextColor(muted)
 		input = sizeFormField(ui.TextInput(c, value).Label(label).Placeholder(example), width)
 	})
 	return input
@@ -40,7 +40,7 @@ func formSelect(c *ui.Context, value *string, label string, options []string, wi
 		box.Grow(1).MinWidth(100)
 	}
 	box.Children(func() {
-		ui.Text(c, label).FontSize(11).TextColor(muted)
+		ui.Text(c, label).FontSize(fontCaption).TextColor(muted)
 		sizeFormField(ui.Select(c, value, options).Label(label), width)
 	})
 }
@@ -94,8 +94,8 @@ func (a *App) ruleBatchBar(c *ui.Context, kind RuleKind, visible []string) {
 				a.ruleSelection[kind][id] = true
 			}
 		})
-		iconButton(c, iconClose, "清空选择").Disabled(len(ids) == 0).OnClick(func() { delete(a.ruleSelection, kind) })
-		ui.Text(c, fmt.Sprintf("选中 %d 项（含筛选外）", len(ids))).FontSize(11).TextColor(muted)
+		iconButton(c, iconUndo, "清空选择").Disabled(len(ids) == 0).OnClick(func() { delete(a.ruleSelection, kind) })
+		ui.Text(c, fmt.Sprintf("已选 %d 项", len(ids))).FontSize(fontCaption).TextColor(muted)
 		iconButton(c, iconPlay, "启用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, true)) })
 		iconButton(c, iconPower, "停用").Disabled(a.busy || len(ids) == 0).OnClick(func() { a.ruleActionResult(a.BatchSetRulesEnabled(kind, ids, false)) })
 		iconButton(c, iconClose, "删除").TextColor(danger).Disabled(a.busy || len(ids) == 0).OnClick(func() {
@@ -191,12 +191,12 @@ func (a *App) ruleFormSection(c *ui.Context, title, subtitle string, body func()
 				if open {
 					label = "收起编辑表单"
 				}
-				ui.Text(c, title).Bold().FontSize(14).SingleLine()
+				ui.Text(c, title).Bold().FontSize(fontBody).SingleLine()
 				detail := subtitle
 				if a.ruleEditingID != "" {
 					detail = "正在编辑：" + a.ruleEditingLabel
 				}
-				ui.Text(c, detail).Grow(1).MinWidth(0).FontSize(11).TextColor(muted).SingleLine().Tooltip(detail)
+				ui.Text(c, detail).Grow(1).MinWidth(0).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(detail)
 				toggle := iconPlus
 				if open {
 					toggle = iconUp
@@ -218,22 +218,22 @@ func (a *App) ruleFormSection(c *ui.Context, title, subtitle string, body func()
 func (a *App) ruleDraftBar(c *ui.Context) {
 	state := a.RuleEditorSnapshot()
 	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-		text := fmt.Sprintf("待应用 %d 项（全部规则与订阅）", state.Draft.PendingCount)
+		text := fmt.Sprintf("待应用 %d 项", state.Draft.PendingCount)
 		if state.Draft.PendingCount == 0 {
-			text = "没有待应用的规则变更"
+			text = "无待应用变更"
 		}
 		if state.Status.Applying {
-			text = "正在应用配置…"
+			text = "正在应用…"
 		} else if state.Status.LastError != "" {
 			text = "应用失败：" + state.Status.LastError
 		} else if state.Draft.PendingCount == 0 && state.Status.LastResult == "saved" {
-			text = "已保存，尚未应用网络方案"
+			text = "已保存"
 		} else if state.Draft.PendingCount == 0 && state.Status.LastAppliedAt != "" {
 			text = "已生效 · " + state.Status.LastAppliedAt
 		}
-		ui.Text(c, text).Grow(1).FontSize(12).Tooltip(text)
+		ui.Text(c, text).Grow(1).FontSize(fontSmall).SingleLine().Tooltip(text)
 		if state.Status.LastError != "" && !state.Status.Applying {
-			ui.Button(c, "关闭应用错误").OnClick(func() {
+			iconButton(c, iconClose, "关闭应用错误").OnClick(func() {
 				a.ruleEditMu.Lock()
 				a.ruleEditStatus.LastError = ""
 				a.publishRuleEditorLocked()
@@ -262,8 +262,8 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 	})
 	if a.ruleFormError != "" {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, a.ruleFormError).Grow(1).TextColor(danger).Selectable()
-			ui.Button(c, "关闭错误提示").OnClick(func() {
+			ui.Text(c, a.ruleFormError).Grow(1).FontSize(fontCaption).TextColor(danger).SingleLine().Tooltip(a.ruleFormError).Selectable()
+			iconButton(c, iconClose, "关闭错误提示").OnClick(func() {
 				if a.status == a.ruleFormError {
 					a.status = ""
 				}
@@ -273,8 +273,8 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 	}
 	if a.ruleFormNotice != "" {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, a.ruleFormNotice).Grow(1).FontSize(11).TextColor(warning)
-			ui.Button(c, "关闭提示").OnClick(func() { a.ruleFormNotice = "" })
+			ui.Text(c, a.ruleFormNotice).Grow(1).FontSize(fontCaption).TextColor(warning).SingleLine().Tooltip(a.ruleFormNotice)
+			iconButton(c, iconClose, "关闭提示").OnClick(func() { a.ruleFormNotice = "" })
 		})
 	}
 	// 草稿被清空（应用成功、撤销到初始状态等）后预览没有内容可展示，
@@ -285,7 +285,7 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 	if !a.rulePreviewOpen {
 		return
 	}
-	card(c, "应用前预览", "变更会同步 Windows 路由与代理配置；配置重载可能影响现有连接。草稿保存不会改变当前网络。", func() {
+	card(c, "应用前预览", "", func() {
 		preview := a.RuleEditorSnapshot().Preview
 		ui.Text(c, fmt.Sprintf("新增 %d · 修改 %d · 删除 %d", preview.Adds, preview.Updates, preview.Deletes)).Bold()
 		listHeight := float32(62)
@@ -295,7 +295,7 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 		ui.Scroll(c).Height(listHeight).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Gap(4).Children(func() {
 				for _, change := range preview.Changes {
-					ui.Text(c, fmt.Sprintf("%s · %s · %s", ruleChangeActionLabel(change.Action), change.Name, change.Detail)).FontSize(11).Selectable()
+					ui.Text(c, fmt.Sprintf("%s · %s · %s", ruleChangeActionLabel(change.Action), change.Name, change.Detail)).FontSize(fontCaption).Selectable()
 				}
 			})
 		})
@@ -308,7 +308,7 @@ func (a *App) ruleDraftBar(c *ui.Context) {
 			if conflict.Severity == "error" {
 				color = danger
 			}
-			ui.Text(c, conflict.Target+"："+conflict.Detail).FontSize(11).TextColor(color).Selectable()
+			ui.Text(c, conflict.Target+"："+conflict.Detail).FontSize(fontCaption).TextColor(color).Selectable()
 		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			if !preview.CanApply || preview.Pending == 0 {
@@ -464,9 +464,9 @@ func (a *App) ruleSaveButtons(c *ui.Context, kind RuleKind) {
 
 func ruleEmpty(c *ui.Context, kind, filter string) {
 	if strings.TrimSpace(filter) != "" {
-		emptyState(c, "没有匹配的"+kind, "调整或清空筛选条件后重试。")
+		emptyState(c, "无匹配的"+kind, "")
 	} else {
-		emptyState(c, "还没有"+kind, "填写上方表单后添加到草稿，预览并统一应用。")
+		emptyState(c, "暂无"+kind, "")
 	}
 }
 
@@ -476,7 +476,7 @@ func (a *App) programsPage(c *ui.Context) {
 	a.ensureRunningPrograms()
 	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
-		a.ruleFormSection(c, "添加或编辑程序分流", "路径留空匹配同名进程", func() {
+		a.ruleFormSection(c, "添加或编辑程序分流", "", func() {
 			if wide {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 					formInput(c, &a.programProcess, "程序名称", "例如 app.exe", 170)
@@ -519,13 +519,13 @@ func (a *App) programsPage(c *ui.Context) {
 			}
 			switch {
 			case a.programsLoading:
-				ui.Text(c, "正在读取运行中的程序…").FontSize(11).TextColor(muted)
+				ui.Text(c, "正在读取运行中的程序…").FontSize(fontCaption).TextColor(muted)
 			case len(a.windowChoices) == 0:
-				ui.Text(c, "未读取到程序，点击“刷新程序”重试；也可以直接填写程序名或浏览可执行文件。").FontSize(11).TextColor(warning)
+				ui.Text(c, "未检测到运行程序").FontSize(fontCaption).TextColor(muted)
 			}
 		})
 		if a.ruleEditorTakesPriority(c) {
-			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
+			ui.Text(c, "收起表单查看列表").FontSize(fontCaption).TextColor(muted)
 			return
 		}
 		rules := a.filteredPrograms()
@@ -536,7 +536,7 @@ func (a *App) programsPage(c *ui.Context) {
 		a.ruleListTools(c, RuleKindProgram, &a.programFilter, "筛选程序、路径、线路或代理组…", ids)
 		a.ruleDraftBar(c)
 		if len(rules) == 0 && a.ruleFormVisible(c) {
-			ui.Text(c, "还没有程序规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
+			ui.Text(c, "暂无程序规则").FontSize(fontCaption).TextColor(muted)
 			return
 		}
 		compact := compactChrome(c)
@@ -558,15 +558,35 @@ func (a *App) programsPage(c *ui.Context) {
 				a.ruleCheck(c, RuleKindProgram, r.ID)
 				return
 			}
-			line := r.Mode
-			if r.Mode == "proxy" && r.ProxyGroup != "" {
-				line += " · " + r.ProxyGroup
-			}
 			if compact {
-				a.ruleCell(c, []string{r.Process, fallbackText(r.Path, "按名称匹配"), line, enabledText(r.Enabled)}[col-1])
+				switch col {
+				case 1:
+					a.ruleCell(c, r.Process)
+				case 2:
+					a.ruleCell(c, fallbackText(r.Path, "按名称匹配"))
+				case 3:
+					line := r.Mode
+					if r.Mode == "proxy" && r.ProxyGroup != "" {
+						line += " · " + r.ProxyGroup
+					}
+					a.ruleCell(c, line)
+				case 4:
+					a.ruleCell(c, enabledText(r.Enabled))
+				}
 				return
 			}
-			a.ruleCell(c, []string{r.Process, fallbackText(r.Path, "按名称匹配"), r.Mode, r.ProxyGroup, enabledText(r.Enabled)}[col-1])
+			switch col {
+			case 1:
+				a.ruleCell(c, r.Process)
+			case 2:
+				a.ruleCell(c, fallbackText(r.Path, "按名称匹配"))
+			case 3:
+				a.ruleCell(c, r.Mode)
+			case 4:
+				a.ruleCell(c, r.ProxyGroup)
+			case 5:
+				a.ruleCell(c, enabledText(r.Enabled))
+			}
 		}).FillWidth().MinHeight(100).Grow(1)
 		if len(rules) == 0 {
 			table.Height(100)
@@ -578,7 +598,7 @@ func (a *App) programsPage(c *ui.Context) {
 func (a *App) domainRulesPage(c *ui.Context) {
 	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
-		a.ruleFormSection(c, "添加或编辑域名分流", "含子域名 · 支持网址、IPv4 / CIDR", func() {
+		a.ruleFormSection(c, "添加或编辑域名分流", "", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 				formInput(c, &a.domainTarget, "域名、网址或 IP", "api.example.com 或粘贴完整网址", 280)
 				formSelect(c, &a.domainMode, "线路", []string{"direct", "proxy"}, 110)
@@ -598,7 +618,7 @@ func (a *App) domainRulesPage(c *ui.Context) {
 			}
 		})
 		if a.ruleEditorTakesPriority(c) {
-			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
+			ui.Text(c, "收起表单查看列表").FontSize(fontCaption).TextColor(muted)
 			return
 		}
 		rules := a.filteredDomainRules()
@@ -609,7 +629,7 @@ func (a *App) domainRulesPage(c *ui.Context) {
 		a.ruleListTools(c, RuleKindDomain, &a.domainFilter, "筛选域名、IP、线路或代理组…", ids)
 		a.ruleDraftBar(c)
 		if len(rules) == 0 && a.ruleFormVisible(c) {
-			ui.Text(c, "还没有域名规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
+			ui.Text(c, "暂无域名规则").FontSize(fontCaption).TextColor(muted)
 			return
 		}
 		compact := compactChrome(c)
@@ -631,15 +651,35 @@ func (a *App) domainRulesPage(c *ui.Context) {
 				a.ruleCheck(c, RuleKindDomain, r.ID)
 				return
 			}
-			line := r.Mode
-			if r.Mode == "proxy" && r.ProxyGroup != "" {
-				line += " · " + r.ProxyGroup
-			}
 			if compact {
-				a.ruleCell(c, []string{r.Target, r.Kind, line, enabledText(r.Enabled)}[col-1])
+				switch col {
+				case 1:
+					a.ruleCell(c, r.Target)
+				case 2:
+					a.ruleCell(c, r.Kind)
+				case 3:
+					line := r.Mode
+					if r.Mode == "proxy" && r.ProxyGroup != "" {
+						line += " · " + r.ProxyGroup
+					}
+					a.ruleCell(c, line)
+				case 4:
+					a.ruleCell(c, enabledText(r.Enabled))
+				}
 				return
 			}
-			a.ruleCell(c, []string{r.Target, r.Kind, r.Mode, r.ProxyGroup, enabledText(r.Enabled)}[col-1])
+			switch col {
+			case 1:
+				a.ruleCell(c, r.Target)
+			case 2:
+				a.ruleCell(c, r.Kind)
+			case 3:
+				a.ruleCell(c, r.Mode)
+			case 4:
+				a.ruleCell(c, r.ProxyGroup)
+			case 5:
+				a.ruleCell(c, enabledText(r.Enabled))
+			}
 		}).FillWidth().MinHeight(100).Grow(1)
 		if len(rules) == 0 {
 			table.Height(100)
@@ -651,7 +691,7 @@ func (a *App) domainRulesPage(c *ui.Context) {
 func (a *App) rulesPage(c *ui.Context) {
 	wide := wideRuleForm(c)
 	ui.Column(c).Fill().Gap(10).Children(func() {
-		a.ruleFormSection(c, "添加或编辑访问规则", "指定出口网卡 · 预置规则仅可停用", func() {
+		a.ruleFormSection(c, "添加或编辑访问规则", "", func() {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 				formInput(c, &a.ruleMatch, "域名或 IP", "域名、单个 IPv4 或 CIDR", 240)
 				formSelect(c, &a.ruleTarget, "出口网卡", a.routeTargetNames(), 180)
@@ -670,7 +710,7 @@ func (a *App) rulesPage(c *ui.Context) {
 			ui.Checkbox(c, &a.ruleAutoNetwork, "添加单个 IPv4 时自动补全网络位")
 		})
 		if a.ruleEditorTakesPriority(c) {
-			ui.Text(c, "短窗口下列表和草稿操作暂时隐藏；收起编辑表单后恢复。").FontSize(11).TextColor(muted)
+			ui.Text(c, "收起表单查看列表").FontSize(fontCaption).TextColor(muted)
 			return
 		}
 		rules := a.filteredRules()
@@ -681,7 +721,7 @@ func (a *App) rulesPage(c *ui.Context) {
 		a.ruleListTools(c, RuleKindAccess, &a.ruleFilter, "筛选目标或出口网卡…", ids)
 		a.ruleDraftBar(c)
 		if len(rules) == 0 && a.ruleFormVisible(c) {
-			ui.Text(c, "还没有访问规则，填写上方表单后添加到草稿。").FontSize(11).TextColor(muted)
+			ui.Text(c, "暂无访问规则").FontSize(fontCaption).TextColor(muted)
 			return
 		}
 		compact := compactChrome(c)
@@ -703,7 +743,18 @@ func (a *App) rulesPage(c *ui.Context) {
 				a.ruleCheck(c, RuleKindAccess, r.ID)
 				return
 			}
-			a.ruleCell(c, []string{r.Match, r.Kind, a.displayAdapterName(r.TargetName), ruleLine(r), enabledText(r.Enabled)}[col-1])
+			switch col {
+			case 1:
+				a.ruleCell(c, r.Match)
+			case 2:
+				a.ruleCell(c, r.Kind)
+			case 3:
+				a.ruleCell(c, a.displayAdapterName(r.TargetName))
+			case 4:
+				a.ruleCell(c, ruleLine(r))
+			case 5:
+				a.ruleCell(c, enabledText(r.Enabled))
+			}
 		}).FillWidth().MinHeight(100).Grow(1)
 		if len(rules) == 0 {
 			table.Height(100)

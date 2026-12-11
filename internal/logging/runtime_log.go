@@ -8,7 +8,10 @@ import (
 	"time"
 )
 
-var runtimeLogMu sync.Mutex
+var (
+	runtimeLogMu   sync.Mutex
+	knownLogDirs   = make(map[string]struct{})
+)
 
 func AppendRuntimeLog(dataRoot, message string) {
 	appendRuntimeLog(dataRoot, message, true)
@@ -25,9 +28,6 @@ func appendRuntimeLog(dataRoot, message string, singleLine bool) {
 	if strings.TrimSpace(dataRoot) == "" || strings.TrimSpace(message) == "" {
 		return
 	}
-	if err := os.MkdirAll(dataRoot, 0700); err != nil {
-		return
-	}
 	// Every caller passes untrusted error text; scrub it here so no caller can
 	// leak a controller secret, Authorization header or subscription token.
 	if singleLine {
@@ -39,9 +39,23 @@ func appendRuntimeLog(dataRoot, message string, singleLine bool) {
 	path := filepath.Join(dataRoot, "net-router.log")
 	runtimeLogMu.Lock()
 	defer runtimeLogMu.Unlock()
+	if _, ok := knownLogDirs[dataRoot]; !ok {
+		if err := os.MkdirAll(dataRoot, 0700); err != nil {
+			return
+		}
+		knownLogDirs[dataRoot] = struct{}{}
+	}
 	file, err := openRuntimeLog(path)
 	if err != nil {
-		return
+		delete(knownLogDirs, dataRoot)
+		if mkErr := os.MkdirAll(dataRoot, 0700); mkErr != nil {
+			return
+		}
+		file, err = openRuntimeLog(path)
+		if err != nil {
+			return
+		}
+		knownLogDirs[dataRoot] = struct{}{}
 	}
 	_, _ = file.WriteString(line)
 	_ = file.Close()

@@ -27,6 +27,11 @@ type builtFlClashProfile struct {
 }
 
 func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (builtFlClashProfile, error) {
+	snapshot, snapshotErr := (network.WindowsNetwork{}).Snapshot()
+	return buildFlClashProfileWithSnapshot(dataRoot, source, options, snapshot, snapshotErr)
+}
+
+func buildFlClashProfileWithSnapshot(dataRoot, source string, options ProfileOptions, snapshot network.Snapshot, snapshotErr error) (builtFlClashProfile, error) {
 	if strings.TrimSpace(options.Mode) == "" {
 		options.Mode = "split"
 	}
@@ -34,7 +39,6 @@ func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (built
 	if err != nil {
 		return builtFlClashProfile{}, err
 	}
-	snapshot, snapshotErr := (network.WindowsNetwork{}).Snapshot()
 	exclusions, warnings := resolveDirectExclusions(snapshot, settings.AdditionalDirectExclusions, nil)
 	if snapshotErr != nil {
 		warnings = append(warnings, "读取网络快照失败，自动直连排除暂不可用："+snapshotErr.Error())
@@ -57,7 +61,7 @@ func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (built
 	}
 	endpoints := []string{}
 	if options.Mode == "split" || options.Mode == "wifi" {
-		options, endpoints = includeProxyEndpoints(options, raw, dataRoot)
+		options, endpoints = includeProxyEndpointsWithSnapshot(options, raw, dataRoot, snapshot, snapshotErr)
 	}
 	transformed, summary, err := TransformProfile(raw, options)
 	summary.Warnings = append(summary.Warnings, warnings...)
@@ -95,36 +99,61 @@ func isFlClashRuntimeName(name string) bool {
 }
 
 var (
-	appliedRuntimeMu    sync.Mutex
-	appliedRuntimeKey   string
-	appliedRuntimeValue string
+	appliedRuntimeMu      sync.Mutex
+	appliedRuntimePath    string
+	appliedRuntimeKey     string
+	appliedRuntimeValue   string
+	appliedRuntimeChecked time.Time
 )
 
+func invalidateAppliedFlClashRuntimeCache() {
+	appliedRuntimeMu.Lock()
+	appliedRuntimePath, appliedRuntimeKey, appliedRuntimeValue = "", "", ""
+	appliedRuntimeChecked = time.Time{}
+	appliedRuntimeMu.Unlock()
+}
+
 // appliedFlClashRuntimeName returns the runtime the program last loaded. It is
-// read without repairing, and cached by size and mtime: status text calls it on
-// every render.
+// read without repairing, and cached briefly so status renders avoid repeated
+// os.Stat calls on every immediate-mode frame.
 func appliedFlClashRuntimeName(dataRoot string) string {
 	path := filepath.Join(dataRoot, flClashAppliedRuntimeFileName)
+	now := time.Now()
+	appliedRuntimeMu.Lock()
+	if path == appliedRuntimePath && now.Sub(appliedRuntimeChecked) < 300*time.Millisecond {
+		val := appliedRuntimeValue
+		appliedRuntimeMu.Unlock()
+		return val
+	}
+	appliedRuntimeMu.Unlock()
 	key := path
 	info, statErr := os.Stat(path)
 	if statErr != nil {
+		appliedRuntimeMu.Lock()
+		appliedRuntimePath, appliedRuntimeKey, appliedRuntimeValue, appliedRuntimeChecked = path, "", "", now
+		appliedRuntimeMu.Unlock()
 		return ""
 	}
 	key += fmt.Sprintf(":%d:%d", info.Size(), info.ModTime().UnixNano())
 	appliedRuntimeMu.Lock()
 	defer appliedRuntimeMu.Unlock()
 	if key == appliedRuntimeKey {
+		appliedRuntimePath = path
+		appliedRuntimeChecked = now
 		return appliedRuntimeValue
 	}
-	value := ""
 	raw, err := os.ReadFile(path)
-	if err == nil {
-		var state flClashAppliedRuntimes
-		if json.Unmarshal(raw, &state) == nil && state.Version == 1 && isFlClashRuntimeName(state.CurrentRuntime) {
-			value = state.CurrentRuntime
-		}
+	if err != nil {
+		// Transient read errors (e.g. sharing violation) must not poison the
+		// (size, mtime) cache permanently with an empty value.
+		return ""
 	}
-	appliedRuntimeKey, appliedRuntimeValue = key, value
+	value := ""
+	var state flClashAppliedRuntimes
+	if json.Unmarshal(raw, &state) == nil && state.Version == 1 && isFlClashRuntimeName(state.CurrentRuntime) {
+		value = state.CurrentRuntime
+	}
+	appliedRuntimePath, appliedRuntimeKey, appliedRuntimeValue, appliedRuntimeChecked = path, key, value, now
 	return value
 }
 
@@ -147,8 +176,24 @@ func generateFlClashProfile(dataRoot, source string, options ProfileOptions) (Pr
 	if err != nil {
 		return built.Summary, built.Endpoints, err
 	}
+	return writeBuiltFlClashProfile(dataRoot, built)
+}
+
+func generateFlClashProfileWithSnapshot(dataRoot, source string, options ProfileOptions, snapshot network.Snapshot) (ProfileSummary, []string, error) {
+	built, err := buildFlClashProfileWithSnapshot(dataRoot, source, options, snapshot, nil)
+	if err != nil {
+		return built.Summary, built.Endpoints, err
+	}
+	return writeBuiltFlClashProfile(dataRoot, built)
+}
+
+func writeBuiltFlClashProfile(dataRoot string, built builtFlClashProfile) (ProfileSummary, []string, error) {
 	runtimeProfile := filepath.Join(dataRoot, built.RuntimeName)
-	if err = storage.WritePrivateFileAtomic(runtimeProfile, built.Data); err != nil {
+	// Skip disk write+fsync when the generated runtime YAML is byte-identical.
+	if existing, err := os.ReadFile(runtimeProfile); err == nil && bytes.Equal(existing, built.Data) {
+		return built.Summary, built.Endpoints, nil
+	}
+	if err := storage.WritePrivateFileAtomic(runtimeProfile, built.Data); err != nil {
 		return built.Summary, built.Endpoints, err
 	}
 	return built.Summary, built.Endpoints, nil
@@ -177,6 +222,11 @@ func includeWifiNetworks(options ProfileOptions) ProfileOptions {
 }
 
 func includeProxyEndpoints(options ProfileOptions, raw []byte, dataRoot string) (ProfileOptions, []string) {
+	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	return includeProxyEndpointsWithSnapshot(options, raw, dataRoot, snapshot, err)
+}
+
+func includeProxyEndpointsWithSnapshot(options ProfileOptions, raw []byte, dataRoot string, snapshot network.Snapshot, snapshotErr error) (ProfileOptions, []string) {
 	servers, err := proxyServersFromYAML(raw)
 	if err != nil {
 		servers = nil
@@ -186,15 +236,15 @@ func includeProxyEndpoints(options ProfileOptions, raw []byte, dataRoot string) 
 	if len(servers) == 0 {
 		return options, nil
 	}
-	snapshot, err := (network.WindowsNetwork{}).Snapshot()
-	if err != nil {
+	if snapshotErr != nil {
 		return options, nil
 	}
 	dns := wifiDNS(options.Wifi, snapshot)
 	if dns == "" {
 		dns = strings.TrimSpace(options.CompanyDNS)
 	}
-	endpoints := resolveProxyEndpoints(servers, dns)
+	networkScope := wifiNetworkCacheScope(options.Wifi, snapshot)
+	endpoints := resolveProxyEndpointsCached(servers, dns, networkScope)
 	lines := strings.Fields(options.Exclusions)
 	seen := make(map[string]bool, len(lines)+len(endpoints))
 	for _, line := range lines {
@@ -208,6 +258,91 @@ func includeProxyEndpoints(options ProfileOptions, raw []byte, dataRoot string) 
 	}
 	options.Exclusions = strings.Join(lines, "\n")
 	return options, endpoints
+}
+
+type proxyEndpointCacheEntry struct {
+	endpoints []string
+	fetchedAt time.Time
+	refreshing bool
+}
+
+var (
+	proxyEndpointCacheMu sync.Mutex
+	proxyEndpointCache   = make(map[string]*proxyEndpointCacheEntry)
+)
+
+const (
+	proxyEndpointCacheTTL        = 10 * time.Minute
+	proxyEndpointCacheRefreshAge = 5 * time.Minute
+)
+
+func wifiNetworkCacheScope(wifi string, snapshot network.Snapshot) string {
+	for _, adapter := range snapshot.Adapters {
+		if adapter.Name != wifi {
+			continue
+		}
+		return fmt.Sprintf("%d|%s", adapter.LUID, strings.Join(adapter.Addresses, ","))
+	}
+	return ""
+}
+
+func invalidateProxyEndpointCache() {
+	proxyEndpointCacheMu.Lock()
+	proxyEndpointCache = make(map[string]*proxyEndpointCacheEntry)
+	proxyEndpointCacheMu.Unlock()
+}
+
+func proxyEndpointCacheKey(servers []string, dns, networkScope string) string {
+	sorted := append([]string(nil), servers...)
+	sort.Strings(sorted)
+	return dns + "\x00" + networkScope + "\x00" + strings.Join(sorted, "\x00")
+}
+
+// resolveProxyEndpointsCached returns recently resolved proxy server IPs
+// immediately (eliminating 2–4s of cold DNS resolution on every mode switch)
+// and refreshes stale entries asynchronously in the background.
+func resolveProxyEndpointsCached(servers []string, dns, networkScope string) []string {
+	key := proxyEndpointCacheKey(servers, dns, networkScope)
+	now := time.Now()
+	proxyEndpointCacheMu.Lock()
+	entry, ok := proxyEndpointCache[key]
+	if ok && now.Sub(entry.fetchedAt) < proxyEndpointCacheTTL {
+		out := append([]string(nil), entry.endpoints...)
+		shouldRefresh := !entry.refreshing && now.Sub(entry.fetchedAt) >= proxyEndpointCacheRefreshAge
+		if shouldRefresh {
+			entry.refreshing = true
+		}
+		proxyEndpointCacheMu.Unlock()
+		if shouldRefresh {
+			serversCopy := append([]string(nil), servers...)
+			go func() {
+				fresh := resolveProxyEndpoints(serversCopy, dns)
+				proxyEndpointCacheMu.Lock()
+				if len(fresh) > 0 {
+					proxyEndpointCache[key] = &proxyEndpointCacheEntry{endpoints: fresh, fetchedAt: time.Now()}
+				} else if cur, exists := proxyEndpointCache[key]; exists {
+					cur.refreshing = false
+				}
+				proxyEndpointCacheMu.Unlock()
+			}()
+		}
+		return out
+	}
+	proxyEndpointCacheMu.Unlock()
+
+	endpoints := resolveProxyEndpoints(servers, dns)
+	if len(endpoints) > 0 {
+		proxyEndpointCacheMu.Lock()
+		if len(proxyEndpointCache) > 32 {
+			proxyEndpointCache = make(map[string]*proxyEndpointCacheEntry)
+		}
+		proxyEndpointCache[key] = &proxyEndpointCacheEntry{
+			endpoints: append([]string(nil), endpoints...),
+			fetchedAt: time.Now(),
+		}
+		proxyEndpointCacheMu.Unlock()
+	}
+	return endpoints
 }
 
 func mergeServerLists(groups ...[]string) []string {
