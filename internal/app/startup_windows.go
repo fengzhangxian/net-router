@@ -221,7 +221,7 @@ func (s WindowsStartup) taskXMLContent() (string, error) {
 	content := `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Net Router 登录后启动并在管理员权限下应用已保存的双网卡分流方案</Description>
+    <Description>Net Router 登录后启动并在管理员权限下应用已保存的网络方案</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

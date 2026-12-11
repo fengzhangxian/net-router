@@ -2,12 +2,12 @@
   "name": "Net Router",
   "slug": "net-router",
   "identifier": "local.netrouter.desktop",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "icon": "assets/icon.png",
   "main": "./cmd/net-router",
   "out": "build",
   "windows": {
-    "displayName": "Net Router 双线路智能分流",
+    "displayName": "Net Router",
     "installerInclude": "assets/installer.nsh"
   }
 }

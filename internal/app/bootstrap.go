@@ -20,7 +20,7 @@ func Run() {
 	trayOnly := flag.Bool("tray", false, "启动到系统托盘")
 	autoApply := flag.Bool("auto-apply", false, "启动后自动应用已保存方案")
 	applyScheme := flag.Bool("apply-scheme", false, "以管理员权限应用已保存方案")
-	saveScheme := flag.Bool("save-scheme", false, "保存双网卡分流方案")
+	saveScheme := flag.Bool("save-scheme", false, "保存网络方案")
 	wiredName := flag.String("wired", "", "主有线网卡名称")
 	wifiName := flag.String("wifi", "", "备用无线网卡名称")
 	profileSource := flag.String("profile", "", "展开节点后的代理 YAML 文件")
@@ -382,7 +382,7 @@ func Run() {
 		}
 		minWidth, minHeight := minimumWindowSize(work)
 		app.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:     "Net Router · 网络与路由管理",
+			Title:     "Net Router",
 			X:         bounds.X,
 			Y:         bounds.Y,
 			Width:     bounds.Width,

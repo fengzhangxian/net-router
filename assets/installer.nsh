@@ -4,6 +4,11 @@
 ; process fails with 740 on such an executable, which would leave the finish
 ; page unable to start the app and the uninstall cleanup below unable to run.
 RequestExecutionLevel admin
+; 清理旧版带“双线路智能分流”后缀的开始菜单与桌面快捷方式，避免升级后出现重复入口。
+!macro customInstall
+  Delete "$SMPROGRAMS\Net Router 双线路智能分流.lnk"
+  Delete "$DESKTOP\Net Router 双线路智能分流.lnk"
+!macroend
 ; Undo routes, forwarding and IPv6 guard state before the files are removed.
 ; 清理失败时不能静默删除程序：程序删除后就没有能恢复这些网络设置的执行文件了。
 !macro customUnInstall

@@ -48,7 +48,7 @@ func (a *App) quit() {
 
 func (a *App) startTray() error {
 	menu := a.newTrayMenu()
-	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "net-router-main", Icon: trayPNG, ToolTip: "Net Router · 网络与路由管理", Menu: menu})
+	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "net-router-main", Icon: trayPNG, ToolTip: "Net Router", Menu: menu})
 	if err != nil {
 		return err
 	}
@@ -189,7 +189,7 @@ func (a *App) setStartup(enabled bool) {
 		if a.startupItem != nil {
 			a.startupItem.SetChecked(false)
 		}
-		a.status = "请先在“双网卡分流”中保存并应用方案"
+		a.status = "请先保存并应用网络方案"
 		a.syncStartupMenu()
 		if a.win != nil {
 			a.win.Invalidate()
@@ -235,7 +235,7 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 			if a.startupItem != nil {
 				a.startupItem.SetChecked(false)
 			}
-			a.status = "请先在“双网卡分流”中保存并应用方案"
+			a.status = "请先保存并应用网络方案"
 			a.syncStartupMenu()
 			if a.win != nil {
 				a.win.Invalidate()
