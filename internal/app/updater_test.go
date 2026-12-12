@@ -185,3 +185,11 @@ func TestAboutPageRendersSingleCheckUpdateButton(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildNSISSilentCmdLine(t *testing.T) {
+	got := buildNSISSilentCmdLine(`C:\Users\Admin\AppData\Roaming\Net Router\updates\net-router-setup-0.11.2-amd64.exe`, `D:\software\Net Router`)
+	want := `"C:\Users\Admin\AppData\Roaming\Net Router\updates\net-router-setup-0.11.2-amd64.exe" /S /D=D:\software\Net Router`
+	if got != want {
+		t.Fatalf("cmdLine = %q, want %q", got, want)
+	}
+}

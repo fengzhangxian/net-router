@@ -34,7 +34,16 @@ func Run() {
 	allowExisting := flag.Bool("allow-existing", false, "替换正在退出的普通权限实例")
 	cleanup := flag.Bool("cleanup", false, "撤销 Net Router 创建的网络状态后退出")
 	cleanupMarker := flag.String("cleanup-marker", "", "内部使用：管理员清理完成标记")
+	applyUpdate := flag.Bool("apply-update", false, "内部使用：静默应用已下载的更新")
+	updatePID := flag.Int("update-pid", 0, "内部使用：待退出的旧版本进程 PID")
+	updateFile := flag.String("update-file", "", "内部使用：已校验的更新文件路径")
+	updateTarget := flag.String("update-target", "", "内部使用：待替换或重启的程序路径")
+	updateInstaller := flag.Bool("update-installer", true, "内部使用：更新文件是否为安装程序")
 	flag.Parse()
+	if *applyUpdate {
+		runApplyUpdateHelper(*updatePID, *updateFile, *updateTarget, *updateInstaller)
+		return
+	}
 	if *enableLocation {
 		if err := enableDesktopLocationAccess(*dataDir); err != nil {
 			writeCleanupMarker(*desktopLocationMarker, "error: "+err.Error())
@@ -72,6 +81,7 @@ func Run() {
 	if *dataDir == "" {
 		*dataDir = defaultDataDir(exe)
 	}
+	go cleanupUpdateArtifacts(*dataDir)
 	if *cleanup {
 		snapshot, snapErr := (network.WindowsNetwork{}).Snapshot()
 		if snapErr != nil {
