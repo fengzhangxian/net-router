@@ -550,7 +550,7 @@ func TestCodeReviewRegressions(t *testing.T) {
 	// so onboarding & Settings optional opt-in hints work in production.
 	dir := t.TempDir()
 	fakeExe := filepath.Join(dir, "ProxyCore.exe")
-	if err := os.WriteFile(fakeExe, []byte("stub"), 0o600); err != nil {
+	if err := os.WriteFile(fakeExe, []byte("stub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	probe := ProbeProxyEnvironment(dir, AppSettings{
