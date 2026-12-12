@@ -50,7 +50,29 @@ func (a *App) baselineSchemeFromSnapshot(snapshot network.Snapshot) DesktopSchem
 	return a.buildSchemeFromOrder(snapshot, order, a.startupEnabled)
 }
 
+type schemeFormSnapshot struct {
+	subscriptions     []SubscriptionSource
+	companyDNS        string
+	companyDNSManual  bool
+	exclusions        string
+	proxyCoreDisabled bool
+}
+
+func (a *App) captureSchemeFormSnapshot() schemeFormSnapshot {
+	return schemeFormSnapshot{
+		subscriptions:     a.schemeSubscriptionsForSave(),
+		companyDNS:        strings.TrimSpace(a.companyDNS),
+		companyDNSManual:  a.companyDNSManual,
+		exclusions:        a.exclusions,
+		proxyCoreDisabled: a.proxyCoreDisabled,
+	}
+}
+
 func (a *App) buildSchemeFromOrder(snapshot network.Snapshot, order []EgressPreference, startOnLogin bool) DesktopScheme {
+	return buildSchemeFromOrderWithInputs(snapshot, order, startOnLogin, a.captureSchemeFormSnapshot())
+}
+
+func buildSchemeFromOrderWithInputs(snapshot network.Snapshot, order []EgressPreference, startOnLogin bool, form schemeFormSnapshot) DesktopScheme {
 	normalized := normalizeEgressPreferences(order)
 	if len(normalized) == 0 {
 		normalized = RecommendedPhysicalOrder(snapshot)
@@ -64,16 +86,16 @@ func (a *App) buildSchemeFromOrder(snapshot network.Snapshot, order []EgressPref
 		Mode:              "split",
 		Enabled:           true,
 		ProfileMode:       "local",
-		Subscriptions:     a.schemeSubscriptionsForSave(),
-		CompanyDNS:        strings.TrimSpace(a.companyDNS),
-		CompanyDNSManual:  a.companyDNSManual,
-		ProfileExclusions: a.exclusions,
+		Subscriptions:     append([]SubscriptionSource(nil), form.subscriptions...),
+		CompanyDNS:        form.companyDNS,
+		CompanyDNSManual:  form.companyDNSManual,
+		ProfileExclusions: form.exclusions,
 		FailoverToWired:   true,
 		StartOnLogin:      startOnLogin,
 		AutoAdaptNICs:     false,
 		DefaultEgress:     normalized,
 	}
-	if a.proxyCoreDisabled {
+	if form.proxyCoreDisabled {
 		scheme.Name = "通用网络路由"
 	}
 	if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil && primary.URL != "" {
@@ -345,7 +367,7 @@ func (a *App) completeOnboardingWizard() {
 				a.syncAdapterChoices()
 				a.onboarding.Open = false
 				a.onboarding.Dismissed = true
-				a.page = pageTopology
+				a.switchPage(pageTopology)
 				if elevErr != nil {
 					a.status = "方案已保存，但未启动管理员授权：" + elevErr.Error()
 					return
@@ -368,9 +390,13 @@ func (a *App) completeOnboardingWizard() {
 			if setErr == nil && readErr == nil && cur == wantStartup {
 				startupFinal = cur
 				scheme.StartOnLogin = cur
-				_ = a.networkRunner.Do("更新引导开机启动状态", func() error {
-					return a.schemeStore.Save(scheme)
-				})
+				if a.networkRunner != nil {
+					_ = a.networkRunner.Do("更新引导开机启动状态", func() error {
+						return a.schemeStore.Save(scheme)
+					})
+				} else {
+					_ = a.schemeStore.Save(scheme)
+				}
 			} else if setErr != nil {
 				startupNote = "开机自启设置失败：" + setErr.Error()
 			} else if readErr != nil {
@@ -401,7 +427,7 @@ func (a *App) completeOnboardingWizard() {
 			a.syncStartupMenu()
 			a.onboarding.Open = false
 			a.onboarding.Dismissed = true
-			a.page = pageTopology
+			a.switchPage(pageTopology)
 			if !usable {
 				if startupNote != "" {
 					a.status = "引导配置已保存，联网后将自动生效；" + startupNote
@@ -411,8 +437,10 @@ func (a *App) completeOnboardingWizard() {
 				return
 			}
 			a.applyMode("split")
-			if startupNote != "" {
-				a.status = "方案已启用；" + startupNote
+			if startupNote != "" && a.busy {
+				a.status = "正在应用方案…（" + startupNote + "）"
+			} else if startupNote != "" {
+				a.status = a.status + "；" + startupNote
 			}
 		})
 	}
@@ -801,10 +829,11 @@ func (a *App) onboardingStepStartupBody(c *ui.Context) {
 		primaryLabel := "未检测到物理网卡"
 		var backups []string
 		for idx, pref := range a.onboarding.Order {
-			label := pref.Name
+			osName := pref.Name
 			if ad, err := a.snapshot.Adapter(pref.ID); err == nil && ad.Name != "" {
-				label = ad.Name
+				osName = ad.Name
 			}
+			label := a.adapterDisplayNameByID(pref.ID, osName)
 			if idx == 0 {
 				primaryLabel = label
 			} else {

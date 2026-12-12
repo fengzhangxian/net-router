@@ -536,12 +536,18 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		},
 		Cleanup: func() error {
 			// When both ManagedDNS and TargetGuard are explicitly disabled, clear
-			// any leftover managed DNS publication records so stale WFP BLOCK
-			// filters do not survive until their TTL expires (up to 24h).
+			// WFP guards without retaining managed DNS ledger entries (the ledger
+			// file itself is removed only after tx.Complete() succeeds so a
+			// rollback preserves it).
+			var cleanupErr error
 			if !settings.ManagedDNS.Enabled && !settings.TargetGuardEnabled {
-				_ = os.Remove(filepath.Join(dataRoot, managedDNSPublicationFileName))
+				if !targetGuardSnapshotCachedEmpty() {
+					cleanupErr = CleanupTargetGuardsWithSnapshot(snapshot)
+				}
+			} else {
+				cleanupErr = CleanupTargetGuardsWithSnapshot(snapshot, dataRoot)
 			}
-			if cleanupErr := CleanupTargetGuardsWithSnapshot(snapshot, dataRoot); cleanupErr != nil {
+			if cleanupErr != nil {
 				return cleanupErr
 			}
 			registerGuardUndoOnce(nil)
@@ -786,6 +792,12 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		return fail(err)
 	}
 	dnsCommitted = true
+	// When both ManagedDNS and TargetGuard are explicitly disabled, remove any
+	// leftover managed DNS publication ledger only after tx.Complete() succeeds
+	// so a failed transaction rollback keeps the ledger intact.
+	if !settings.ManagedDNS.Enabled && !settings.TargetGuardEnabled {
+		_ = os.Remove(filepath.Join(dataRoot, managedDNSPublicationFileName))
+	}
 	if scheme.WiredID != "" || scheme.WifiID != "" {
 		profileSyncedAt := scheme.LastProfileSync
 		if result.DidFetchProfile {
@@ -863,10 +875,14 @@ func verifySystemRuleDomains(rules []RouteRule, fakeRanges []string) ([]string, 
 	}
 	results := make([]probeResult, len(domains))
 	var probes sync.WaitGroup
+	var flushOnce sync.Once
+	sem := make(chan struct{}, 8)
 	for index, domain := range domains {
+		sem <- struct{}{}
 		probes.Add(1)
-		go func() {
+		go func(index int, domain string) {
 			defer probes.Done()
+			defer func() { <-sem }()
 			addresses, err := lookupSystemDomain(domain)
 			if err != nil || len(addresses) == 0 {
 				results[index].warning = fmt.Sprintf("%s 暂时无法解析，保留上次已知地址", domain)
@@ -891,8 +907,8 @@ func verifySystemRuleDomains(rules []RouteRule, fakeRanges []string) ([]string, 
 			}
 			if fakeAddr, isFake := firstFakeIPv4(addresses, ranges); isFake {
 				// A transient fake-IP answer right after reload can come from a
-				// stale OS resolver cache entry; flush and retry once before failing.
-				_ = flushWindowsDNSCache()
+				// stale OS resolver cache entry; flush once and retry before failing.
+				flushOnce.Do(func() { _ = flushWindowsDNSCache() })
 				time.Sleep(flClashDNSRetryDelay)
 				addresses, err = lookupSystemDomain(domain)
 				if err != nil || len(addresses) == 0 {
@@ -910,7 +926,7 @@ func verifySystemRuleDomains(rules []RouteRule, fakeRanges []string) ([]string, 
 					return
 				}
 			}
-		}()
+		}(index, domain)
 	}
 	probes.Wait()
 	var firstErr error

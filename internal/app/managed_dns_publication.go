@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -538,6 +539,9 @@ func managedDNSRouteRecorded(routes []ManagedNetworkRoute, want ManagedNetworkRo
 }
 
 func managedDNSGuardRecorded(guards []targetGuardFilter, prefix string, luid uint64) bool {
+	if runtime.GOOS != "windows" {
+		return true
+	}
 	if luid == 0 {
 		return false
 	}

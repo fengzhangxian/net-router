@@ -165,7 +165,7 @@ func TestApplyDefaultEgressRollsBackOnWriteFailure(t *testing.T) {
 	want := []egressMetricCall{
 		{ID: "wired", Metric: 1, Automatic: false},
 		{ID: "wifi", Metric: 2, Automatic: false},
-		{ID: "vpn", Metric: 3, Automatic: false},
+		{ID: "vpn", Metric: 33, Automatic: false},
 		{ID: "wifi", Metric: 35, Automatic: true},
 		{ID: "wired", Metric: 25, Automatic: true},
 	}

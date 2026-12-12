@@ -4,6 +4,7 @@ package network
 
 import (
 	"bufio"
+	"io"
 	"os/exec"
 	"sync"
 	"time"
@@ -85,12 +86,23 @@ func (w *ChangeWatcher) watchRouteMonitor() error {
 			w.signal()
 		}
 	}
-	_ = cmd.Wait()
+	waitErr := cmd.Wait()
+	w.mu.Lock()
+	if w.cmd == cmd {
+		w.cmd = nil
+	}
+	w.mu.Unlock()
 	select {
 	case <-w.stop:
 		return nil
 	default:
-		return scanner.Err()
+		if err := scanner.Err(); err != nil {
+			return err
+		}
+		if waitErr != nil {
+			return waitErr
+		}
+		return io.EOF
 	}
 }
 

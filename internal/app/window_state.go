@@ -95,6 +95,12 @@ func (t *windowStateTracker) schedule() {
 	// Save on the UI thread: the settings store also holds appearance and
 	// configuration-history preferences and must not be written concurrently.
 	t.timer = time.AfterFunc(450*time.Millisecond, func() {
+		t.mu.Lock()
+		closed := t.closed
+		t.mu.Unlock()
+		if closed {
+			return
+		}
 		t.win.Update(t.saveNow)
 	})
 }

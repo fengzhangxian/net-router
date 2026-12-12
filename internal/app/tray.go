@@ -173,6 +173,7 @@ func (a *App) toggleStartupFromTray() {
 			fallbackCandidate = &candidate
 		}
 	}
+	formSnap := a.captureSchemeFormSnapshot()
 	dataRoot := a.engine.Store.Root
 	startup := a.startup
 	a.status = "正在读取开机启动状态…"
@@ -201,7 +202,7 @@ func (a *App) toggleStartupFromTray() {
 				if fresh, snapErr := a.engine.Net.Snapshot(); snapErr == nil {
 					order := RecommendedPhysicalOrder(fresh)
 					if len(order) > 0 {
-						s := a.buildSchemeFromOrder(fresh, order, false)
+						s := buildSchemeFromOrderWithInputs(fresh, order, false, formSnap)
 						fallbackCandidate = &s
 					}
 				}
@@ -268,6 +269,7 @@ func (a *App) setStartup(enabled bool) {
 			autoCreateScheme = true
 		}
 	}
+	formSnap := a.captureSchemeFormSnapshot()
 	dataRoot := a.engine.Store.Root
 	startup := a.startup
 	a.status = "正在更新开机启动设置…"
@@ -282,7 +284,7 @@ func (a *App) setStartup(enabled bool) {
 			if fresh, snapErr := a.engine.Net.Snapshot(); snapErr == nil {
 				order := RecommendedPhysicalOrder(fresh)
 				if len(order) > 0 {
-					s := a.buildSchemeFromOrder(fresh, order, false)
+					s := buildSchemeFromOrderWithInputs(fresh, order, false, formSnap)
 					schemeCopy = &s
 					autoCreateScheme = true
 				}

@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -47,6 +48,7 @@ type routeRuleTargetDraft struct {
 // user clicks "应用变更". Keeping mutations in a draft guarantees experimenting
 // with the topology never causes accidental disconnects.
 type TopologyDraft struct {
+	Revision          uint64
 	ModeOverride      string
 	ProxyCoreDisabled *bool
 	PrimaryNICID      string
@@ -57,7 +59,29 @@ type TopologyDraft struct {
 }
 
 func (d *TopologyDraft) Reset() {
-	*d = TopologyDraft{}
+	rev := d.Revision + 1
+	*d = TopologyDraft{Revision: rev}
+}
+
+func (d *TopologyDraft) SetModeOverride(mode string) {
+	d.ModeOverride = mode
+	d.Revision++
+}
+
+func (d *TopologyDraft) SetProxyCoreDisabled(disabled bool) {
+	v := disabled
+	d.ProxyCoreDisabled = &v
+	d.Revision++
+}
+
+func (d *TopologyDraft) SetPrimaryNIC(id string) {
+	d.PrimaryNICID = id
+	d.Revision++
+}
+
+func (d *TopologyDraft) SetProxyUplinkNIC(id string) {
+	d.ProxyUplinkNICID = id
+	d.Revision++
 }
 
 func (d *TopologyDraft) ChangeCount() int {
@@ -87,6 +111,7 @@ func (d *TopologyDraft) SetProgramMode(id, mode string) {
 		d.ProgramModes = make(map[string]string)
 	}
 	d.ProgramModes[id] = mode
+	d.Revision++
 }
 
 func (d *TopologyDraft) SetDomainMode(id, mode string) {
@@ -94,6 +119,7 @@ func (d *TopologyDraft) SetDomainMode(id, mode string) {
 		d.DomainModes = make(map[string]string)
 	}
 	d.DomainModes[id] = mode
+	d.Revision++
 }
 
 func (d *TopologyDraft) SetRouteRuleTarget(id, targetID, targetName string) {
@@ -101,6 +127,7 @@ func (d *TopologyDraft) SetRouteRuleTarget(id, targetID, targetName string) {
 		d.RouteRuleTargets = make(map[string]routeRuleTargetDraft)
 	}
 	d.RouteRuleTargets[id] = routeRuleTargetDraft{ID: targetID, Name: targetName}
+	d.Revision++
 }
 
 // TopologyWorkbenchState owns interactive canvas UI state on App.
@@ -120,6 +147,9 @@ type TopologyWorkbenchState struct {
 	QuickRuleInput     string
 	QuickRuleMode      string // "proxy", "direct", or adapter ID
 	Draft              TopologyDraft
+	rulesRev           uint64
+	traceTimerMu       sync.Mutex
+	traceTimer         *time.Timer
 	Anchors            map[string]topoAnchor
 	AnchorsVersion     uint64
 	CanvasOriginX      float32
@@ -155,6 +185,8 @@ type topoGraphCacheKey struct {
 	programsLen      int
 	domainsLen       int
 	routeRulesLen    int
+	rulesRev         uint64
+	draftRevision    uint64
 	draftChanges     int
 	draftMode        string
 	draftPrimary     string
@@ -298,6 +330,7 @@ type FlowGraph struct {
 func (a *App) BuildFlowGraph() FlowGraph {
 	snapshot := a.snapshot
 	settings := a.appSettings
+	settings.ProxyCoreDisabled = a.proxyCoreDisabled
 	if a.topo.Draft.ProxyCoreDisabled != nil {
 		settings.ProxyCoreDisabled = *a.topo.Draft.ProxyCoreDisabled
 	}
@@ -354,6 +387,8 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		programsLen:      len(a.programs),
 		domainsLen:       len(a.domainRules),
 		routeRulesLen:    len(a.routeRules),
+		rulesRev:         a.topo.rulesRev,
+		draftRevision:    a.topo.Draft.Revision,
 		draftChanges:     a.topo.Draft.ChangeCount(),
 		draftMode:        a.topo.Draft.ModeOverride,
 		draftPrimary:     a.topo.Draft.PrimaryNICID,
@@ -397,6 +432,13 @@ func (a *App) BuildFlowGraph() FlowGraph {
 				workingScheme.WifiID = oldPrimaryID
 				workingScheme.WifiName = oldPrimaryName
 			}
+			if len(workingScheme.DefaultEgress) > 0 {
+				if reordered := EgressOrderWithFirst(workingScheme.DefaultEgress, primaryAdapter.ID); len(reordered) > 0 {
+					workingScheme.DefaultEgress = reordered
+				} else {
+					workingScheme.DefaultEgress = append([]EgressPreference{{ID: primaryAdapter.ID, Name: primaryAdapter.Name}}, workingScheme.DefaultEgress...)
+				}
+			}
 			workingScheme.AutoAdaptNICs = false
 		}
 	}
@@ -409,6 +451,9 @@ func (a *App) BuildFlowGraph() FlowGraph {
 				workingScheme.WifiID, workingScheme.WifiName = "", ""
 			} else {
 				workingScheme.WifiID, workingScheme.WifiName = target.ID, target.Name
+				if len(workingScheme.DefaultEgress) > 0 {
+					workingScheme.DefaultEgress = egressOrderWithSecondary(workingScheme.DefaultEgress, workingScheme.WiredID, target.ID, target.Name)
+				}
 			}
 			workingScheme.AutoAdaptNICs = false
 		}
@@ -853,7 +898,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	// Traffic so traffic entering the VPN tunnel is always visually connected on
 	// both sides with a smooth solid VPN curve (lighting up with pulses when live).
 	for _, vpn := range g.VPNs {
-		if vpnHasRuleGroup[vpn.NodeID] || (vpn.RouteCount == 0 && vpn.TrafficBPS <= 0) {
+		if vpnHasRuleGroup[vpn.NodeID] {
 			continue
 		}
 		g.Edges = append(g.Edges, FlowEdge{
@@ -1170,12 +1215,20 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 			a.topo.TraceLastInput = query
 			a.topo.TraceResult = &res
 		} else if a.topo.TracePendingInput != query {
-			// Live GUI: run off the UI thread so typing never stalls on disk or HTTP.
+			// Live GUI: debounce typing by 200ms and run off the UI thread so
+			// rapid keystrokes never spawn dozens of concurrent simulations.
 			a.topo.TracePendingInput = query
 			root := a.engine.Store.Root
 			snap := a.snapshot
 			q := query
-			go func() {
+			a.topo.traceTimerMu.Lock()
+			if a.topo.traceTimer != nil {
+				a.topo.traceTimer.Stop()
+			}
+			a.topo.traceTimer = time.AfterFunc(200*time.Millisecond, func() {
+				if a.isQuitting() {
+					return
+				}
 				res := SimulateRouting(root, scheme, snap, q, "auto")
 				a.postUI(func() {
 					if strings.TrimSpace(a.topo.TraceInput) != q {
@@ -1186,7 +1239,8 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 					a.topo.TraceResult = &res
 					a.topo.cachedGraphValid = false
 				})
-			}()
+			})
+			a.topo.traceTimerMu.Unlock()
 		}
 	}
 	res := a.topo.TraceResult
@@ -1302,60 +1356,144 @@ func (a *App) topologyAdapterLabelByID(id, actual string) string {
 	return a.topologyAdapterLabel(actual)
 }
 
+func (s *TopologyWorkbenchState) stopTraceTimer() {
+	s.traceTimerMu.Lock()
+	if s.traceTimer != nil {
+		s.traceTimer.Stop()
+		s.traceTimer = nil
+	}
+	s.traceTimerMu.Unlock()
+}
+
+func egressOrderWithSecondary(order []EgressPreference, primaryID, secondaryID, secondaryName string) []EgressPreference {
+	normalized := normalizeEgressPreferences(order)
+	if len(normalized) == 0 || secondaryID == "" || secondaryID == primaryID {
+		return normalized
+	}
+	var primaryPref *EgressPreference
+	var secondaryPref *EgressPreference
+	rest := make([]EgressPreference, 0, len(normalized))
+	for _, pref := range normalized {
+		p := pref
+		switch pref.ID {
+		case primaryID:
+			primaryPref = &p
+		case secondaryID:
+			secondaryPref = &p
+		default:
+			rest = append(rest, p)
+		}
+	}
+	if secondaryPref == nil {
+		secondaryPref = &EgressPreference{ID: secondaryID, Name: secondaryName}
+	}
+	out := make([]EgressPreference, 0, len(normalized)+1)
+	if primaryPref != nil {
+		out = append(out, *primaryPref)
+	}
+	out = append(out, *secondaryPref)
+	out = append(out, rest...)
+	return out
+}
+
 func (a *App) applyTopologyDraft() {
 	if a.busy || !a.topo.Draft.Dirty() {
 		return
 	}
 	draft := a.topo.Draft
-	a.topo.Draft.Reset()
 
-	// 1. Update in-memory program & domain rules if changed
+	// 1. Build candidate rule/policy/settings snapshots and validate/persist
+	// BEFORE clearing the draft or mutating in-memory UI state, so any
+	// validation or I/O error keeps UI and disk completely aligned.
+	nextPrograms := append([]ProgramRule(nil), a.programs...)
+	nextDomains := append([]DomainRule(nil), a.domainRules...)
 	policyChanged := false
 	if len(draft.ProgramModes) > 0 {
-		for i := range a.programs {
-			if newMode, ok := draft.ProgramModes[a.programs[i].ID]; ok {
-				a.programs[i].Mode = newMode
-				if newMode == "proxy" && a.programs[i].ProxyGroup == "" {
-					a.programs[i].ProxyGroup = a.defaultProxyGroup
+		for i := range nextPrograms {
+			if newMode, ok := draft.ProgramModes[nextPrograms[i].ID]; ok {
+				nextPrograms[i].Mode = newMode
+				if newMode == "proxy" && nextPrograms[i].ProxyGroup == "" {
+					nextPrograms[i].ProxyGroup = a.defaultProxyGroup
 				}
 				policyChanged = true
 			}
 		}
 	}
 	if len(draft.DomainModes) > 0 {
-		for i := range a.domainRules {
-			if newMode, ok := draft.DomainModes[a.domainRules[i].ID]; ok {
-				a.domainRules[i].Mode = newMode
-				if newMode == "proxy" && a.domainRules[i].ProxyGroup == "" {
-					a.domainRules[i].ProxyGroup = a.defaultProxyGroup
+		for i := range nextDomains {
+			if newMode, ok := draft.DomainModes[nextDomains[i].ID]; ok {
+				nextDomains[i].Mode = newMode
+				if newMode == "proxy" && nextDomains[i].ProxyGroup == "" {
+					nextDomains[i].ProxyGroup = a.defaultProxyGroup
 				}
 				policyChanged = true
 			}
 		}
 	}
 
-	// 2. Update route rules if dragged to another NIC/VPN
+	nextRoutes := append([]RouteRule(nil), a.routeRules...)
 	routeRulesChanged := false
 	if len(draft.RouteRuleTargets) > 0 {
-		for i := range a.routeRules {
-			if target, ok := draft.RouteRuleTargets[a.routeRules[i].ID]; ok {
-				a.routeRules[i].TargetID = target.ID
-				a.routeRules[i].TargetName = target.Name
+		for i := range nextRoutes {
+			if target, ok := draft.RouteRuleTargets[nextRoutes[i].ID]; ok {
+				nextRoutes[i].TargetID = target.ID
+				nextRoutes[i].TargetName = target.Name
 				routeRulesChanged = true
 			}
 		}
 	}
 
-	// 3. Update proxy core toggle if changed
 	proxyCoreChanged := false
 	newProxyDisabled := a.proxyCoreDisabled
 	if draft.ProxyCoreDisabled != nil && *draft.ProxyCoreDisabled != a.proxyCoreDisabled {
-		a.proxyCoreDisabled = *draft.ProxyCoreDisabled
 		newProxyDisabled = *draft.ProxyCoreDisabled
 		proxyCoreChanged = true
 	}
 
-	// 4. Update primary / proxy uplink adapter selection
+	if policyChanged {
+		policy, _ := a.routingPolicyStore.Load()
+		policy.Programs = nextPrograms
+		policy.DomainRules = nextDomains
+		if err := a.routingPolicyStore.Save(policy); err != nil {
+			a.status = "保存分流策略失败：" + err.Error()
+			return
+		}
+	}
+	if routeRulesChanged {
+		if err := a.ruleStore.Save(nextRoutes); err != nil {
+			a.status = "保存访问规则失败：" + err.Error()
+			return
+		}
+	}
+	var savedSettings AppSettings
+	if proxyCoreChanged {
+		var err error
+		savedSettings, err = a.appSettingsStore.Update(func(s *AppSettings) error {
+			s.ProxyCoreDisabled = newProxyDisabled
+			return nil
+		})
+		if err != nil {
+			a.status = "保存代理开关失败：" + err.Error()
+			return
+		}
+	}
+
+	// All persistence succeeded: commit in-memory state and clear draft.
+	a.topo.Draft.Reset()
+	if policyChanged {
+		a.programs = nextPrograms
+		a.domainRules = nextDomains
+		a.topo.rulesRev++
+	}
+	if routeRulesChanged {
+		a.routeRules = nextRoutes
+		a.topo.rulesRev++
+	}
+	if proxyCoreChanged {
+		a.applyAppSettings(savedSettings)
+	}
+
+	// Update primary / proxy uplink adapter selection (keeping egressEdit aligned).
 	if draft.PrimaryNICID != "" {
 		if ad, err := a.snapshot.Adapter(draft.PrimaryNICID); err == nil {
 			oldWired := a.wired
@@ -1382,6 +1520,9 @@ func (a *App) applyTopologyDraft() {
 			} else {
 				a.wifi = ""
 			}
+			if ed := a.ensureEgressEditor(); ed != nil {
+				_ = ed.ResetPhysicalOrder(a.snapshot, RecommendedPhysicalOrder(a.snapshot))
+			}
 			a.syncAdapterChoices()
 		} else if ad, err := a.snapshot.Adapter(draft.ProxyUplinkNICID); err == nil {
 			if ad.Name == a.wired {
@@ -1390,6 +1531,19 @@ func (a *App) applyTopologyDraft() {
 			} else {
 				a.wifi = ad.Name
 				a.manualSingleNIC = false
+				if ed := a.ensureEgressEditor(); ed != nil {
+					primaryID := ""
+					if wiredAd, wErr := a.named(a.wired); wErr == nil {
+						primaryID = wiredAd.ID
+					}
+					if primaryID != "" {
+						baseOrder := ed.Working
+						if len(baseOrder) == 0 {
+							baseOrder = RecommendedPhysicalOrder(a.snapshot)
+						}
+						_ = ed.ReplaceOrder(egressOrderWithSecondary(baseOrder, primaryID, ad.ID, ad.Name))
+					}
+				}
 			}
 			a.syncAdapterChoices()
 		}
@@ -1401,38 +1555,6 @@ func (a *App) applyTopologyDraft() {
 	}
 	if draft.ModeOverride != "" {
 		targetMode = draft.ModeOverride
-	}
-
-	programsCopy := append([]ProgramRule(nil), a.programs...)
-	domainsCopy := append([]DomainRule(nil), a.domainRules...)
-	routesCopy := append([]RouteRule(nil), a.routeRules...)
-
-	// Persist policy/rule/settings changes synchronously before triggering applyMode.
-	if policyChanged {
-		policy, _ := a.routingPolicyStore.Load()
-		policy.Programs = programsCopy
-		policy.DomainRules = domainsCopy
-		if err := a.routingPolicyStore.Save(policy); err != nil {
-			a.status = "保存分流策略失败：" + err.Error()
-			return
-		}
-	}
-	if routeRulesChanged {
-		if err := a.ruleStore.Save(routesCopy); err != nil {
-			a.status = "保存访问规则失败：" + err.Error()
-			return
-		}
-	}
-	if proxyCoreChanged {
-		saved, err := a.appSettingsStore.Update(func(s *AppSettings) error {
-			s.ProxyCoreDisabled = newProxyDisabled
-			return nil
-		})
-		if err != nil {
-			a.status = "保存代理开关失败：" + err.Error()
-			return
-		}
-		a.applyAppSettings(saved)
 	}
 
 	a.applyMode(targetMode)

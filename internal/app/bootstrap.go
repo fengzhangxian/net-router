@@ -261,7 +261,7 @@ func Run() {
 				switch appliedMode {
 				case "wifi":
 					if len(effective.DefaultEgress) > 0 {
-						_, err = ApplyDefaultEgressWithSync(s, effective.DefaultEgress, setMetric, apply)
+						_, err = ApplyDefaultEgressWithEngine(engine, s, effective.DefaultEgress, apply)
 					} else {
 						// Wireless-only mode: leave NIC metrics untouched.
 						err = apply()
@@ -269,7 +269,7 @@ func Run() {
 				case "wired":
 					if len(effective.DefaultEgress) > 0 {
 						if order := EgressOrderWithFirst(effective.DefaultEgress, effective.WiredID); len(order) > 0 {
-							_, err = ApplyDefaultEgressWithSync(s, order, setMetric, apply)
+							_, err = ApplyDefaultEgressWithEngine(engine, s, order, apply)
 							break
 						}
 					}
@@ -285,7 +285,7 @@ func Run() {
 					})
 				default:
 					if len(effective.DefaultEgress) > 0 {
-						_, err = ApplyDefaultEgressWithSync(s, effective.DefaultEgress, setMetric, apply)
+						_, err = ApplyDefaultEgressWithEngine(engine, s, effective.DefaultEgress, apply)
 						break
 					}
 					if _, _, dualNIC := splitProxyAdapter(effective, s); !dualNIC {

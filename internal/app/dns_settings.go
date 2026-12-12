@@ -435,7 +435,9 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 		}
 		suffix := "#DIRECT"
 		if useWifi {
-			suffix = "#" + adapter.Name
+			if bind := proxyBindInterfaceName(adapter.ID, adapter.Name); bind != "" {
+				suffix = "#" + bind
+			}
 		}
 		for i := range servers {
 			servers[i] += suffix

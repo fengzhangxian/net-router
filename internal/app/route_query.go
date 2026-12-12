@@ -17,7 +17,7 @@ type RouteDecision struct {
 	Line        string
 	Reason      string
 	Prefix      string
-	Metric      uint32
+	Metric      uint64
 }
 
 type RouteQueryPolicy struct {
@@ -126,7 +126,7 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 		ruleAdapter := decision.Adapter
 		decision.Prefix = route.Prefix
 		decision.Gateway = route.NextHop
-		decision.Metric = route.Metric + adapter.Metric
+		decision.Metric = uint64(route.Metric) + uint64(adapter.Metric)
 		if domainMatched == nil {
 			decision.Adapter = adapter.Name
 			decision.Line = lineName(adapter)
@@ -240,7 +240,7 @@ func bestRouteForAddress(snapshot network.Snapshot, address netip.Addr) (network
 		route   network.Route
 		adapter network.Adapter
 		bits    int
-		cost    uint32
+		cost    uint64
 	}{}
 	for _, route := range snapshot.Routes {
 		prefix, err := netip.ParsePrefix(route.Prefix)
@@ -255,8 +255,8 @@ func bestRouteForAddress(snapshot network.Snapshot, address netip.Addr) (network
 			route   network.Route
 			adapter network.Adapter
 			bits    int
-			cost    uint32
-		}{route, adapter, prefix.Bits(), route.Metric + adapter.Metric})
+			cost    uint64
+		}{route, adapter, prefix.Bits(), uint64(route.Metric) + uint64(adapter.Metric)})
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].bits != candidates[j].bits {
@@ -300,7 +300,7 @@ func defaultEgressAdapter(snapshot network.Snapshot) (network.Adapter, bool) {
 		}
 	}
 	var best network.Adapter
-	bestMetric, found := uint32(0), false
+	bestMetric, found := uint64(0), false
 	for _, route := range snapshot.Routes {
 		prefix, err := netip.ParsePrefix(route.Prefix)
 		if err != nil || prefix.Bits() != 0 {
@@ -312,7 +312,7 @@ func defaultEgressAdapter(snapshot network.Snapshot) (network.Adapter, bool) {
 		}
 		// Windows chooses the default route by adding the route metric to the
 		// interface metric, so compare the same total the forwarding path uses.
-		metric := route.Metric + adapter.Metric
+		metric := uint64(route.Metric) + uint64(adapter.Metric)
 		if !found || metric < bestMetric {
 			best, bestMetric, found = adapter, metric, true
 		}

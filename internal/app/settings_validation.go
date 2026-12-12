@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,7 +74,7 @@ func normalizeProxyTunnelSettings(settings AppSettings) (AppSettings, error) {
 		if strings.ContainsAny(name, `\/:*?"<>|`) || strings.HasSuffix(name, ".") {
 			return AppSettings{}, errors.New("代理程序文件名只能写文件名，不能包含路径")
 		}
-		if !strings.EqualFold(filepath.Ext(name), ".exe") {
+		if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(name), ".exe") {
 			return AppSettings{}, errors.New("代理程序文件名必须以 .exe 结尾")
 		}
 	}
@@ -82,7 +83,7 @@ func normalizeProxyTunnelSettings(settings AppSettings) (AppSettings, error) {
 		if !filepath.IsAbs(path) {
 			return AppSettings{}, errors.New("代理程序路径必须是绝对路径")
 		}
-		if !strings.EqualFold(filepath.Ext(path), ".exe") {
+		if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(path), ".exe") {
 			return AppSettings{}, errors.New("代理程序路径必须以 .exe 结尾")
 		}
 		if len([]rune(path)) > 260 {
@@ -290,6 +291,7 @@ func (a *App) settingsDraft() AppSettings {
 		draft.FlClashExePath = base.FlClashExePath
 		draft.SubscriptionIntervalMinutes = base.SubscriptionIntervalMinutes
 		draft.ProfileOverrides = base.ProfileOverrides
+		draft.AdditionalDirectExclusions = base.AdditionalDirectExclusions
 		draft.ProxyTunnelInterface = base.ProxyTunnelInterface
 		draft.ProxyExecutablePath = base.ProxyExecutablePath
 		draft.ProxyExecutableName = base.ProxyExecutableName

@@ -58,7 +58,9 @@ func acquireInstanceGuard(dataRoot string) (*instanceGuard, bool, error) {
 	// An elevated owner's mutex denies access to a normal-integrity launch;
 	// that still means another instance is running.
 	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		_ = windows.CloseHandle(mutex)
+		if mutex != 0 {
+			_ = windows.CloseHandle(mutex)
+		}
 		return nil, false, nil
 	}
 	if err != nil {
@@ -112,9 +114,11 @@ func (g *instanceGuard) Close() {
 	}
 	if g.file != 0 {
 		_ = windows.CloseHandle(g.file)
+		g.file = 0
 	}
 	if g.mutex != 0 {
 		_ = windows.ReleaseMutex(g.mutex)
 		_ = windows.CloseHandle(g.mutex)
+		g.mutex = 0
 	}
 }

@@ -1663,15 +1663,20 @@ func flClashDomainDNSStale(dataRoot, runtimeName string, rules []RouteRule) bool
 	}
 	probe := func(subjects []string) map[string]bool {
 		results := make(chan dnsProbe, len(subjects)*2)
+		sem := make(chan struct{}, 8)
 		for _, domain := range subjects {
-			go func() {
+			sem <- struct{}{}
+			go func(domain string) {
+				defer func() { <-sem }()
 				addresses, _ := flClashQueryDomain(client, controller, domain)
 				results <- dnsProbe{domain, dnsAnswerStale(addresses, ranges)}
-			}()
-			go func() {
+			}(domain)
+			sem <- struct{}{}
+			go func(domain string) {
+				defer func() { <-sem }()
 				addresses, _ := lookupSystemDomain(domain)
 				results <- dnsProbe{domain, dnsAnswerStale(addresses, ranges)}
-			}()
+			}(domain)
 		}
 		fakeDomains := map[string]bool{}
 		for range len(subjects) * 2 {

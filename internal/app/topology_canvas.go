@@ -60,14 +60,14 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 				ui.Row(c).Shrink(0).Padding(3).Gap(3).Radius(10).Background(panel).Border(1, line).Children(func() {
 					a.modeSegmentBtn(c, "智能分流", splitActive, func() {
 						if a.topo.Draft.Dirty() {
-							a.topo.Draft.ModeOverride = "split"
+							a.topo.Draft.SetModeOverride("split")
 						} else {
 							a.applyAndSaveScheme()
 						}
 					})
 					a.modeSegmentBtn(c, "主线路直连", !splitActive, func() {
 						if a.topo.Draft.Dirty() {
-							a.topo.Draft.ModeOverride = "wired"
+							a.topo.Draft.SetModeOverride("wired")
 						} else {
 							a.applyWiredMode()
 						}
@@ -107,8 +107,10 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 				}
 				if strings.TrimSpace(a.topo.TraceInput) != "" {
 					iconButton(c, iconClose, "清除流向探测").OnClick(func() {
+						a.topo.stopTraceTimer()
 						a.topo.TraceInput = ""
 						a.topo.TraceLastInput = ""
+						a.topo.TracePendingInput = ""
 						a.topo.TraceResult = nil
 					})
 				}
@@ -585,10 +587,9 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
 			switch payload.Kind {
 			case topoDragDefault:
-				a.topo.Draft.ModeOverride = "split"
-				enabled := false
+				a.topo.Draft.SetModeOverride("split")
 				if a.proxyCoreDisabled {
-					a.topo.Draft.ProxyCoreDisabled = &enabled
+					a.topo.Draft.SetProxyCoreDisabled(false)
 				}
 				a.status = "草稿：默认流量切至智能分流（代理），点击「应用变更」生效"
 			case topoDragProgram:
@@ -667,7 +668,7 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
 			switch payload.Kind {
 			case topoDragDefault:
-				a.topo.Draft.ModeOverride = "wired"
+				a.topo.Draft.SetModeOverride("wired")
 				a.status = "草稿：默认流量切至主线路直连，点击「应用变更」生效"
 			case topoDragProgram:
 				a.topo.Draft.SetProgramMode(payload.ID, "direct")
@@ -807,16 +808,24 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
 			switch payload.Kind {
 			case topoDragNIC:
 				if payload.ID != nic.ID {
-					// Promote dragged NIC if dropped onto #1, or swap priority.
-					if nic.Priority == 1 {
-						a.topo.Draft.PrimaryNICID = payload.ID
+					draggedIsPrimary := false
+					for _, item := range graph.NICs {
+						if item.ID == payload.ID && item.Priority == 1 {
+							draggedIsPrimary = true
+							break
+						}
+					}
+					if draggedIsPrimary {
+						// Dragging #1 onto another NIC promotes that target NIC to #1.
+						a.topo.Draft.SetPrimaryNIC(nic.ID)
 					} else {
-						a.topo.Draft.PrimaryNICID = nic.ID
+						// Dragging any secondary/backup NIC (#2, #3, ...) promotes the dragged NIC.
+						a.topo.Draft.SetPrimaryNIC(payload.ID)
 					}
 					a.status = fmt.Sprintf("草稿：调整主出口优先级，点击「应用变更」生效")
 				}
 			case topoDragProxy:
-				a.topo.Draft.ProxyUplinkNICID = nic.ID
+				a.topo.Draft.SetProxyUplinkNIC(nic.ID)
 				a.status = fmt.Sprintf("草稿：代理出站改为 %s，点击「应用变更」生效", nic.DisplayName)
 			case topoDragRoute:
 				a.topo.Draft.SetRouteRuleTarget(payload.ID, nic.ID, nic.Name)

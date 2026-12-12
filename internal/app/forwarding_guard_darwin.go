@@ -3,11 +3,8 @@
 package app
 
 import (
-	"context"
 	"errors"
-	"os/exec"
 	"strings"
-	"time"
 
 	"net-router/internal/network"
 )
@@ -17,19 +14,14 @@ func forwardingInterfaceMissing(err error) bool {
 		errors.Is(err, network.ErrIPv6InterfaceNotFound)
 }
 
-// physicalForwarding reports macOS IPv4 forwarding state. macOS keeps
-// net.inet.ip.forwarding=0 by default and does not suffer from per-NIC Windows
-// TUN forwarding reentry, so reads return current sysctl state and writes are safe no-ops.
-func physicalForwarding(id string, set *bool) (bool, error) {
+// physicalForwarding is a no-op on macOS: macOS does not suffer from per-NIC
+// Windows TUN forwarding reentry, and global net.inet.ip.forwarding may be
+// legitimately enabled by local virtualization or VPN runtimes. Returning false
+// for reads matches the no-op write behavior and avoids false readback
+// mismatches during configuration apply.
+func physicalForwarding(id string, _ *bool) (bool, error) {
 	if strings.TrimSpace(id) == "" {
 		return false, errForwardingInterfaceNotFound
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/sbin/sysctl", "-n", "net.inet.ip.forwarding").Output()
-	if err != nil {
-		return false, nil
-	}
-	enabled := strings.TrimSpace(string(out)) == "1"
-	return enabled, nil
+	return false, nil
 }

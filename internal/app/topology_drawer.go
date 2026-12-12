@@ -174,7 +174,7 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 				if !graph.ProxyFeatureEnabled || a.programMode == "" {
 					a.programMode = "direct"
 				}
-				a.addProgramRule()
+				a.addTopologyProgramRule(graph)
 			})
 		})
 		captureLabel := "捕获前台窗口"
@@ -351,8 +351,10 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 			continue
 		}
 		shown++
+		targetID := rr.TargetID
 		targetName := rr.TargetName
 		if ov, ok := a.topo.Draft.RouteRuleTargets[rr.ID]; ok {
+			targetID = ov.ID
 			targetName = ov.Name
 		}
 		dotCol := topoFlowColor("direct")
@@ -362,7 +364,7 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 		ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 			ui.Text(c, rr.Match).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(rr.Match)
-			ui.Text(c, a.topologyAdapterLabelByID(rr.TargetID, fallbackText(targetName, "主线路"))).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+			ui.Text(c, a.topologyAdapterLabelByID(targetID, fallbackText(targetName, "主线路"))).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
 			iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
 				a.removeRouteRuleByID(rr.ID)
 			})
@@ -379,29 +381,29 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 		enabled = !*a.topo.Draft.ProxyCoreDisabled
 	}
 	if ui.Checkbox(c, &enabled, "启用代理内核联动（FlClash / Mihomo）").Disabled(a.busy).Changed() {
-		disabled := !enabled
-		a.topo.Draft.ProxyCoreDisabled = &disabled
+		a.topo.Draft.SetProxyCoreDisabled(!enabled)
 	}
 
 	drawerSectionLabel(c, "代理出站网卡")
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
-		autoActive := a.topo.Draft.ProxyUplinkNICID == "auto" || (a.topo.Draft.ProxyUplinkNICID == "" && !a.manualSingleNIC)
+		pinnedUplink := a.manualSingleNIC || (a.scheme != nil && !a.scheme.AutoAdaptNICs && len(a.scheme.DefaultEgress) > 0 && graph.ProxyUplinkNICID != "")
+		autoActive := a.topo.Draft.ProxyUplinkNICID == "auto" || (a.topo.Draft.ProxyUplinkNICID == "" && !pinnedUplink)
 		btnAuto := ui.Button(c, "自动（优先备选网卡，单卡或异常自动切主线路）").FillWidth().Height(32).Radius(8).Disabled(a.busy)
 		if autoActive {
 			btnAuto.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
 		}
 		btnAuto.OnClick(func() {
-			a.topo.Draft.ProxyUplinkNICID = "auto"
+			a.topo.Draft.SetProxyUplinkNIC("auto")
 		})
 		for _, nic := range graph.NICs {
 			nic := nic
-			active := a.topo.Draft.ProxyUplinkNICID == nic.ID || (a.topo.Draft.ProxyUplinkNICID == "" && nic.ID == graph.ProxyUplinkNICID && a.manualSingleNIC)
+			active := a.topo.Draft.ProxyUplinkNICID == nic.ID || (a.topo.Draft.ProxyUplinkNICID == "" && pinnedUplink && nic.ID == graph.ProxyUplinkNICID)
 			btn := ui.Button(c, fmt.Sprintf("固定走 %s（%s）", nic.DisplayName, nic.HealthLabel)).FillWidth().Height(32).Radius(8).Disabled(a.busy || !nic.Up)
 			if active {
 				btn.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
 			}
 			btn.OnClick(func() {
-				a.topo.Draft.ProxyUplinkNICID = nic.ID
+				a.topo.Draft.SetProxyUplinkNIC(nic.ID)
 			})
 		}
 	})
@@ -449,7 +451,11 @@ func (a *App) drawerDirectNode(c *ui.Context, graph FlowGraph) {
 			if a.proxyCoreDisabled {
 				a.applySettingsNICOrder()
 			} else {
-				a.applyAndSaveScheme()
+				targetMode := "split"
+				if a.scheme != nil && a.scheme.Mode != "" {
+					targetMode = a.scheme.Mode
+				}
+				a.applyMode(targetMode)
 			}
 		})
 		ui.Button(c, "网络设置").Grow(1).Height(32).Radius(8).OnClick(func() {
@@ -620,13 +626,13 @@ func (a *App) drawerNICNode(c *ui.Context, graph FlowGraph, nicID string) {
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
 			if !found.IsPrimary {
 				primaryButton(c, "设为默认主出口").FillWidth().Height(32).Disabled(a.busy).OnClick(func() {
-					a.topo.Draft.PrimaryNICID = found.ID
+					a.topo.Draft.SetPrimaryNIC(found.ID)
 					a.status = fmt.Sprintf("草稿：将 %s 设为默认主出口，点击「应用变更」生效", found.DisplayName)
 				})
 			}
 			if graph.ProxyFeatureEnabled && graph.ProxyEnabled && !found.CarriesProxy && found.Up {
 				ui.Button(c, "设为代理出站网卡").FillWidth().Height(32).Radius(8).Disabled(a.busy).OnClick(func() {
-					a.topo.Draft.ProxyUplinkNICID = found.ID
+					a.topo.Draft.SetProxyUplinkNIC(found.ID)
 					a.status = fmt.Sprintf("草稿：代理出站改为 %s，点击「应用变更」生效", found.DisplayName)
 				})
 			}
@@ -641,9 +647,78 @@ func drawerKV(c *ui.Context, key, val string) {
 	})
 }
 
-// addQuickTopologyRule parses a single user input (domain, IP, or CIDR) and
-// routes it to the chosen target (Proxy, Direct, NIC, or VPN).
+// addTopologyProgramRule validates, persists, and applies a new program rule
+// directly from the Topology drawer without stranding changes in legacy
+// rule-draft.json (which is unmounted in pure-routing mode).
+func (a *App) addTopologyProgramRule(graph FlowGraph) {
+	if a.busy {
+		return
+	}
+	mode := a.programMode
+	if !graph.ProxyFeatureEnabled || mode == "" {
+		mode = "direct"
+	}
+	group := a.programProxyGroup
+	if mode == "proxy" && strings.TrimSpace(group) == "" {
+		group = a.defaultProxyGroup
+	}
+	rule := ProgramRule{
+		Process: a.programProcess, Path: a.programPath, SHA256: a.programSHA256, Publisher: a.programPublisher,
+		Mode: mode, ProxyGroup: group, Enabled: true,
+	}
+	normalized, err := normalizeProgramRules([]ProgramRule{rule})
+	if err != nil {
+		a.ruleFormError = "添加程序分流失败：" + err.Error()
+		a.status = a.ruleFormError
+		return
+	}
+	rule = normalized[0]
+	policy, loadErr := a.routingPolicyStore.Load()
+	if loadErr != nil {
+		a.ruleFormError = "读取分流策略失败：" + loadErr.Error()
+		a.status = a.ruleFormError
+		return
+	}
+	nextPrograms := append([]ProgramRule(nil), policy.Programs...)
+	updated := false
+	for i := range nextPrograms {
+		if strings.EqualFold(nextPrograms[i].Process, rule.Process) {
+			rule.ID = nextPrograms[i].ID
+			nextPrograms[i] = rule
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		nextPrograms = append(nextPrograms, rule)
+	}
+	policy.Programs = nextPrograms
+	if err := a.routingPolicyStore.Save(policy); err != nil {
+		a.ruleFormError = "保存程序规则失败：" + err.Error()
+		a.status = a.ruleFormError
+		return
+	}
+	a.programs = nextPrograms
+	a.topo.rulesRev++
+	a.programProcess = ""
+	a.programPath = ""
+	a.programSHA256 = ""
+	a.programPublisher = ""
+	a.ruleFormError = ""
+	a.status = "已添加程序规则：" + rule.Process
+	if a.scheme != nil && a.scheme.Enabled {
+		a.applyMode(a.scheme.Mode)
+	}
+}
+
+// addQuickTopologyRule parses a single user input (domain, IP, or CIDR),
+// validates and persists it directly to the active store (never stranding
+// drafts in rule-draft.json), preserves user input on validation error, and
+// applies it when a scheme is active.
 func (a *App) addQuickTopologyRule(graph FlowGraph) {
+	if a.busy {
+		return
+	}
 	raw := strings.TrimSpace(a.topo.QuickRuleInput)
 	if raw == "" {
 		return
@@ -657,47 +732,107 @@ func (a *App) addQuickTopologyRule(graph FlowGraph) {
 	}
 
 	if graph.ProxyFeatureEnabled && (target == "代理" || (target == "直连" && !isIPOrCIDR)) {
-		a.domainTarget = raw
+		mode := "direct"
+		group := ""
 		if target == "代理" {
-			a.domainMode = "proxy"
-			a.domainProxyGroup = a.defaultProxyGroup
-		} else {
-			a.domainMode = "direct"
+			mode = "proxy"
+			group = a.defaultProxyGroup
 		}
-		a.addDomainRule()
+		rule := DomainRule{Target: raw, Mode: mode, ProxyGroup: group, Enabled: true}
+		normalized, err := normalizeDomainRules([]DomainRule{rule})
+		if err != nil {
+			a.ruleFormError = "添加域名分流规则失败：" + err.Error()
+			a.status = a.ruleFormError
+			return
+		}
+		rule = normalized[0]
+		policy, loadErr := a.routingPolicyStore.Load()
+		if loadErr != nil {
+			a.ruleFormError = "读取分流策略失败：" + loadErr.Error()
+			a.status = a.ruleFormError
+			return
+		}
+		nextDomains := append([]DomainRule(nil), policy.DomainRules...)
+		updated := false
+		for i := range nextDomains {
+			if strings.EqualFold(nextDomains[i].Target, rule.Target) {
+				rule.ID = nextDomains[i].ID
+				nextDomains[i] = rule
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			nextDomains = append(nextDomains, rule)
+		}
+		policy.DomainRules = nextDomains
+		if err := a.routingPolicyStore.Save(policy); err != nil {
+			a.ruleFormError = "保存域名规则失败：" + err.Error()
+			a.status = a.ruleFormError
+			return
+		}
+		a.domainRules = nextDomains
+		a.topo.rulesRev++
 		a.topo.QuickRuleInput = ""
+		a.ruleFormError = ""
+		a.status = "已添加域名规则：" + rule.Target
+		if a.scheme != nil && a.scheme.Enabled {
+			a.applyMode(a.scheme.Mode)
+		}
 		return
 	}
 
-	// Route directly to a specific NIC or VPN via RouteRule.
-	targetName := a.wired
+	// Route directly to a specific NIC or VPN via RouteRule (matched by ID).
+	targetID, targetName := "", ""
 	if strings.HasPrefix(target, "网卡:") {
 		display := strings.TrimPrefix(target, "网卡:")
 		for _, nic := range graph.NICs {
-			if nic.DisplayName == display {
-				targetName = nic.Name
+			if nic.DisplayName == display || nic.Name == display {
+				targetID, targetName = nic.ID, nic.Name
 				break
 			}
 		}
 	} else if strings.HasPrefix(target, "VPN:") {
 		display := strings.TrimPrefix(target, "VPN:")
-		targetName = display
 		for _, vpn := range graph.VPNs {
 			if fallbackText(vpn.DisplayName, vpn.Name) == display || vpn.Name == display {
-				targetName = vpn.Name
+				targetID, targetName = vpn.ID, vpn.Name
 				break
 			}
 		}
-	} else if graph.DirectNICName != "" {
+	} else if graph.DirectNICID != "" {
 		if ad, err := a.snapshot.Adapter(graph.DirectNICID); err == nil {
-			targetName = ad.Name
+			targetID, targetName = ad.ID, ad.Name
 		}
 	}
+	if targetID == "" {
+		if ad, err := a.named(a.wired); err == nil {
+			targetID, targetName = ad.ID, ad.Name
+		}
+	}
+	if targetID == "" {
+		a.ruleFormError = "未找到可用的目标网卡或 VPN"
+		a.status = a.ruleFormError
+		return
+	}
 
-	a.ruleMatch = raw
-	a.ruleTarget = targetName
-	a.addAccessRule()
+	updatedRules, err := a.ruleStore.Upsert(RouteRule{
+		Match: raw, TargetID: targetID, TargetName: targetName,
+		DNS: a.ruleDNS, Enabled: true,
+	})
+	if err != nil {
+		a.ruleFormError = "添加访问规则失败：" + err.Error()
+		a.status = a.ruleFormError
+		return
+	}
+	a.routeRules = updatedRules
+	a.topo.rulesRev++
 	a.topo.QuickRuleInput = ""
+	a.ruleFormError = ""
+	a.status = "已添加访问规则：" + raw
+	if a.scheme != nil && a.scheme.Enabled {
+		a.applyMode(a.scheme.Mode)
+	}
 }
 
 func (a *App) removeProgramRuleByID(id string) {
@@ -710,14 +845,20 @@ func (a *App) removeProgramRuleByID(id string) {
 			next = append(next, p)
 		}
 	}
-	a.programs = next
-	delete(a.topo.Draft.ProgramModes, id)
-	policy, _ := a.routingPolicyStore.Load()
+	policy, loadErr := a.routingPolicyStore.Load()
+	if loadErr != nil {
+		a.status = "读取分流策略失败：" + loadErr.Error()
+		return
+	}
 	policy.Programs = next
 	if err := a.routingPolicyStore.Save(policy); err != nil {
 		a.status = "删除程序规则失败：" + err.Error()
 		return
 	}
+	a.programs = next
+	delete(a.topo.Draft.ProgramModes, id)
+	a.topo.Draft.Revision++
+	a.topo.rulesRev++
 	a.status = "已删除程序规则"
 	if a.scheme != nil && a.scheme.Enabled {
 		a.applyMode(a.scheme.Mode)
@@ -734,14 +875,20 @@ func (a *App) removeDomainRuleByID(id string) {
 			next = append(next, d)
 		}
 	}
-	a.domainRules = next
-	delete(a.topo.Draft.DomainModes, id)
-	policy, _ := a.routingPolicyStore.Load()
+	policy, loadErr := a.routingPolicyStore.Load()
+	if loadErr != nil {
+		a.status = "读取分流策略失败：" + loadErr.Error()
+		return
+	}
 	policy.DomainRules = next
 	if err := a.routingPolicyStore.Save(policy); err != nil {
 		a.status = "删除域名规则失败：" + err.Error()
 		return
 	}
+	a.domainRules = next
+	delete(a.topo.Draft.DomainModes, id)
+	a.topo.Draft.Revision++
+	a.topo.rulesRev++
 	a.status = "已删除域名规则"
 	if a.scheme != nil && a.scheme.Enabled {
 		a.applyMode(a.scheme.Mode)
@@ -758,12 +905,14 @@ func (a *App) removeRouteRuleByID(id string) {
 			next = append(next, r)
 		}
 	}
-	a.routeRules = next
-	delete(a.topo.Draft.RouteRuleTargets, id)
 	if err := a.ruleStore.Save(next); err != nil {
 		a.status = "删除访问规则失败：" + err.Error()
 		return
 	}
+	a.routeRules = next
+	delete(a.topo.Draft.RouteRuleTargets, id)
+	a.topo.Draft.Revision++
+	a.topo.rulesRev++
 	a.status = "已删除访问规则"
 	if a.scheme != nil && a.scheme.Enabled {
 		a.applyMode(a.scheme.Mode)

@@ -230,12 +230,20 @@ func (h *lineGatewayHealth) observeWithProbes(
 	wifiChanged := probeLine(&wifi, &wifiUp, wifiTarget)
 	wiredChanged := <-wiredResult
 
-	// Also probe additional physical NICs (#3, #4, ...) when DefaultEgress has
-	// 3+ physical adapters so cascading failover knows which fallback is healthy.
+	// Also probe additional physical NICs (#3, #4, ...) concurrently when
+	// DefaultEgress has 3+ physical adapters so cascading failover knows which
+	// fallback is healthy without multiplying probe latency.
 	extraChanged := false
 	nextExtra := make(map[string]gatewayHealth)
 	nextExtraUp := make(map[string]gatewayHealth)
 	if len(scheme.DefaultEgress) > 0 {
+		type extraProbeJob struct {
+			id     string
+			target gatewayTarget
+			arp    gatewayHealth
+			up     gatewayHealth
+		}
+		var jobs []extraProbeJob
 		for _, pref := range EffectiveEgressOrder(snapshot, scheme.DefaultEgress) {
 			if pref.ID == "" || pref.ID == scheme.WiredID || pref.ID == scheme.WifiID {
 				continue
@@ -248,13 +256,32 @@ func (h *lineGatewayHealth) observeWithProbes(
 			if !target.address.IsValid() {
 				continue
 			}
-			arp := prevExtra[ad.ID]
-			up := prevExtraUp[ad.ID]
-			if probeLine(&arp, &up, target) {
-				extraChanged = true
+			jobs = append(jobs, extraProbeJob{
+				id:     ad.ID,
+				target: target,
+				arp:    prevExtra[ad.ID],
+				up:     prevExtraUp[ad.ID],
+			})
+		}
+		if len(jobs) > 0 {
+			var wg sync.WaitGroup
+			var extraMu sync.Mutex
+			for i := range jobs {
+				job := jobs[i]
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					changed := probeLine(&job.arp, &job.up, job.target)
+					extraMu.Lock()
+					if changed {
+						extraChanged = true
+					}
+					nextExtra[job.id] = job.arp
+					nextExtraUp[job.id] = job.up
+					extraMu.Unlock()
+				}()
 			}
-			nextExtra[ad.ID] = arp
-			nextExtraUp[ad.ID] = up
+			wg.Wait()
 		}
 	}
 
@@ -306,7 +333,56 @@ func (h *lineGatewayHealth) isAdapterDown(snapshot network.Snapshot, scheme Desk
 	if arp.down && arp.target == target {
 		return true
 	}
-	return up.down && up.target == target
+	if !(up.down && up.target == target) {
+		return false
+	}
+	// Apply the same intranet guard as #1/#2: only treat upstream loss on #3+
+	// as down if at least one other physical adapter carries traffic without
+	// failing upstream probes.
+	return h.hasHealthyPhysicalOtherThan(snapshot, resolved, id)
+}
+
+func (h *lineGatewayHealth) hasHealthyPhysicalOtherThan(snapshot network.Snapshot, resolved DesktopScheme, excludeID string) bool {
+	wiredTarget, _ := defaultGatewayTarget(snapshot, resolved.WiredID)
+	wifiTarget, _ := defaultGatewayTarget(snapshot, resolved.WifiID)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	checkSlot := func(id string, target gatewayTarget, arp, up gatewayHealth) bool {
+		if id == "" || id == excludeID || !adapterCarriesTraffic(snapshot, id) {
+			return false
+		}
+		if target.address.IsValid() {
+			if arp.down && arp.target == target {
+				return false
+			}
+			if up.down && up.target == target {
+				return false
+			}
+		}
+		return true
+	}
+	if checkSlot(resolved.WiredID, wiredTarget, h.wired, h.wiredUpstream) {
+		return true
+	}
+	if resolved.WifiID != resolved.WiredID && checkSlot(resolved.WifiID, wifiTarget, h.wifi, h.wifiUpstream) {
+		return true
+	}
+	if len(resolved.DefaultEgress) > 0 {
+		for _, pref := range EffectiveEgressOrder(snapshot, resolved.DefaultEgress) {
+			if pref.ID == "" || pref.ID == excludeID || pref.ID == resolved.WiredID || pref.ID == resolved.WifiID {
+				continue
+			}
+			ad, err := snapshot.Adapter(pref.ID)
+			if err != nil || !isPhysicalAdapter(ad) {
+				continue
+			}
+			target, _ := defaultGatewayTarget(snapshot, ad.ID)
+			if checkSlot(ad.ID, target, h.extra[ad.ID], h.extraUpstream[ad.ID]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (h *lineGatewayHealth) unavailable(snapshot network.Snapshot, scheme DesktopScheme) (wired, wifi bool) {
@@ -315,9 +391,10 @@ func (h *lineGatewayHealth) unavailable(snapshot network.Snapshot, scheme Deskto
 }
 
 // unavailableDetail distinguishes L2 gateway loss from L3/L4 upstream loss.
-// If BOTH physical lines fail upstream probes while their L2 gateways are alive
-// (for example, a pure corporate intranet without public internet access), the
-// upstream failure does not mark either line dead so intranet routing keeps working.
+// If ALL active physical lines fail upstream probes while their L2 gateways
+// are alive (for example, a pure corporate intranet without public internet
+// access), the upstream failure does not mark any line dead so intranet
+// routing keeps working.
 func (h *lineGatewayHealth) unavailableDetail(snapshot network.Snapshot, scheme DesktopScheme) (wiredDown, wifiDown bool, upstreamOnly bool) {
 	scheme = resolveSchemeAdapters(scheme, snapshot)
 	wiredTarget, _ := defaultGatewayTarget(snapshot, scheme.WiredID)
@@ -339,6 +416,10 @@ func (h *lineGatewayHealth) unavailableDetail(snapshot network.Snapshot, scheme 
 		}
 		if wifiNetDown && !wiredNetDown && wiredHasTraffic {
 			return false, true, true
+		}
+		if wiredNetDown && wifiNetDown && h.hasHealthyPhysicalOtherThan(snapshot, scheme, "") {
+			// Neither #1 nor #2 can reach upstream, but a #3+ physical NIC is healthy.
+			return true, true, true
 		}
 	}
 	return wiredDown, wifiDown, false

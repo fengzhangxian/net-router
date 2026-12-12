@@ -47,19 +47,42 @@ func (e Engine) ApplyAdapterMetric(adapterID string, desired uint32) error {
 		return fmt.Errorf("备份失败，未执行变更：%w", err)
 	}
 	if err = e.Net.SetMetric(adapter, desired, false); err != nil {
-		return err
+		backup.State = "failed"
+		return errors.Join(err, e.Store.Save(backup))
 	}
 	verified, err := e.Net.Snapshot()
 	if err != nil {
-		return err
+		recovery := e.Net.SetMetric(adapter, adapter.Metric, adapter.Automatic)
+		if recovery == nil {
+			backup.State = "restored"
+		} else {
+			backup.State = "failed"
+		}
+		return errors.Join(err, recovery, e.Store.Save(backup))
 	}
 	actual, err := verified.Adapter(adapterID)
 	if err != nil {
-		return err
-	}
-	if actual.Automatic || actual.Metric != desired {
 		recovery := e.Net.SetMetric(adapter, adapter.Metric, adapter.Automatic)
-		return errors.Join(errors.New("跃点数读回校验失败"), recovery)
+		if recovery == nil {
+			backup.State = "restored"
+		} else {
+			backup.State = "failed"
+		}
+		return errors.Join(err, recovery, e.Store.Save(backup))
+	}
+	metricMismatch := actual.Automatic || actual.Metric != desired
+	if isDarwinSystemNetwork(e.Net) {
+		// macOS ranks adapters via service order (always Automatic=true, Metric=order*10).
+		metricMismatch = actual.Metric > adapter.Metric
+	}
+	if metricMismatch {
+		recovery := e.Net.SetMetric(adapter, adapter.Metric, adapter.Automatic)
+		if recovery == nil {
+			backup.State = "restored"
+		} else {
+			backup.State = "failed"
+		}
+		return errors.Join(errors.New("跃点数读回校验失败"), recovery, e.Store.Save(backup))
 	}
 	backup.State = "applied"
 	return e.Store.Save(backup)
@@ -97,7 +120,7 @@ func (e Engine) ApplyPriority(p network.PriorityPlan) error {
 			a, x := actual.Adapter(p.Wired.ID)
 			if x != nil {
 				err = x
-			} else if a.Metric != p.Desired || a.Automatic {
+			} else if !isDarwinSystemNetwork(e.Net) && (a.Metric != p.Desired || a.Automatic) {
 				err = errors.New("跃点数读回校验失败")
 			}
 			if err == nil {
@@ -159,9 +182,14 @@ func (e Engine) AddRoute(r network.Route) error {
 		return errors.Join(fmt.Errorf("已添加专属路由，但状态读取失败：%w", x), recovery, e.Store.Save(b))
 	}
 	found := false
+	darwinNet := isDarwinSystemNetwork(e.Net)
 	for _, added := range actual.Routes {
-		if added.Key() == r.Key() && added.Metric == r.Metric && added.Protocol == r.Protocol {
+		if added.Key() != r.Key() {
+			continue
+		}
+		if darwinNet || (added.Metric == r.Metric && added.Protocol == r.Protocol) {
 			found = true
+			break
 		}
 	}
 	if !found {
@@ -215,7 +243,8 @@ func (e Engine) Restore(id string) error {
 		if a.Metric == b.Adapter.Metric && a.Automatic == b.Adapter.Automatic {
 			break
 		}
-		if a.Automatic || a.Metric != b.AppliedMetric {
+		darwinNet := isDarwinSystemNetwork(e.Net)
+		if !darwinNet && (a.Automatic || a.Metric != b.AppliedMetric) {
 			return errors.New("当前设置已被其他程序改变，请先核实，未覆盖现状")
 		}
 		if err = e.Net.SetMetric(a, b.Adapter.Metric, b.Adapter.Automatic); err != nil {
@@ -229,16 +258,17 @@ func (e Engine) Restore(id string) error {
 		if x != nil {
 			return x
 		}
-		if v.Automatic != b.Adapter.Automatic || (!v.Automatic && v.Metric != b.Adapter.Metric) {
+		if !darwinNet && (v.Automatic != b.Adapter.Automatic || (!v.Automatic && v.Metric != b.Adapter.Metric)) {
 			return errors.New("恢复后读回不一致")
 		}
 	case "route":
 		if b.Route == nil {
 			return errors.New("路由备份缺失")
 		}
+		darwinNet := isDarwinSystemNetwork(e.Net)
 		for _, r := range s.Routes {
 			if r.Key() == b.Route.Key() {
-				if r.Metric != b.Route.Metric || r.Protocol != b.Route.Protocol {
+				if !darwinNet && (r.Metric != b.Route.Metric || r.Protocol != b.Route.Protocol) {
 					return errors.New("路由已被其他程序修改，未删除")
 				}
 				if err = e.Net.DeleteRoute(r); err != nil {

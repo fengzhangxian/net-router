@@ -440,8 +440,8 @@ func checkGitHubUpdate(ctx context.Context, client *http.Client, apiURL, current
 	asset, isInstaller, checksumURL := selectReleaseAsset(rel.Assets, runtime.GOOS, runtime.GOARCH, preferInstaller)
 
 	notes := strings.TrimSpace(rel.Body)
-	if len(notes) > maxReleaseBodyChars {
-		notes = notes[:maxReleaseBodyChars] + "\n..."
+	if runes := []rune(notes); len(runes) > maxReleaseBodyChars {
+		notes = string(runes[:maxReleaseBodyChars]) + "\n..."
 	}
 	relURL := strings.TrimSpace(rel.HTMLURL)
 	if relURL == "" {

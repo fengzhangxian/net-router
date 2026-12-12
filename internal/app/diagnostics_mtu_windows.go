@@ -69,7 +69,9 @@ func runMTUPing(ctx context.Context, host string, mtu int) (mtuProbeOutcome, err
 		return mtuProbeUnreachable, errors.New("no IPv4 address")
 	}
 	payload := make([]byte, mtu-28)
-	reply := make([]byte, int(unsafe.Sizeof(icmpEchoReply{}))+len(payload)+8)
+	// IcmpSendEcho2 requires room for ICMP_ECHO_REPLY + payload + 8 bytes
+	// (ICMP error message) + IO_STATUS_BLOCK (16 bytes on 64-bit Windows).
+	reply := make([]byte, int(unsafe.Sizeof(icmpEchoReply{}))+len(payload)+8+16)
 	options := icmpIPOptions{TTL: 128, Flags: 2} // IP_FLAG_DF
 	count, _, callErr := send.Call(handle, 0, 0, 0,
 		uintptr(binary.LittleEndian.Uint32(ip4)),

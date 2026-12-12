@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net-router/internal/network"
 	"net/netip"
 	"sort"
@@ -39,16 +40,27 @@ func egressRoleOf(a network.Adapter) string {
 // adapter without a gateway (dead switch port, VPN handshake not finished)
 // must not silently become the preferred egress.
 func egressHasDefaultRoute(s network.Snapshot, id string) bool {
+	_, ok := egressDefaultRouteMetric(s, id)
+	return ok
+}
+
+func egressDefaultRouteMetric(s network.Snapshot, id string) (uint32, bool) {
+	found := false
+	var best uint32
 	for _, route := range s.Routes {
 		if route.InterfaceID != id || route.Prefix != "0.0.0.0/0" {
 			continue
 		}
 		hop, err := netip.ParseAddr(route.NextHop)
-		if err == nil && hop.Is4() && !hop.IsUnspecified() {
-			return true
+		if err != nil || !hop.Is4() || hop.IsUnspecified() {
+			continue
+		}
+		if !found || route.Metric < best {
+			best = route.Metric
+			found = true
 		}
 	}
-	return false
+	return best, found
 }
 
 func normalizeEgressPreferences(in []EgressPreference) []EgressPreference {
@@ -315,6 +327,21 @@ type DefaultEgressResult struct {
 // The first failure rolls back every metric already changed in this call, in
 // reverse order, restoring both metric and automatic flag.
 func ApplyDefaultEgress(s network.Snapshot, order []EgressPreference, setMetric func(network.Adapter, uint32, bool) error) (DefaultEgressResult, error) {
+	return applyDefaultEgressOrdered(s, order, setMetric, false)
+}
+
+type plannedEgressMetric struct {
+	pref    EgressPreference
+	adapter network.Adapter
+	desired uint32
+}
+
+// applyDefaultEgressOrdered assigns strictly monotonic effective route costs
+// (interfaceMetric + defaultRouteMetric) across eligible adapters in priority
+// order. When reverse is true (used for macOS service-order promotion where
+// SetMetric moves an interface to position #1), writes are applied from lowest
+// priority to highest so slot #0 ends up first.
+func applyDefaultEgressOrdered(s network.Snapshot, order []EgressPreference, setMetric func(network.Adapter, uint32, bool) error, reverse bool) (DefaultEgressResult, error) {
 	result := DefaultEgressResult{}
 	if len(normalizeEgressPreferences(order)) == 0 {
 		return result, nil
@@ -323,6 +350,9 @@ func ApplyDefaultEgress(s network.Snapshot, order []EgressPreference, setMetric 
 		return result, errors.New("缺少网卡跃点写入接口")
 	}
 	result.Order = EffectiveEgressOrder(s, order)
+	planned := make([]plannedEgressMetric, 0, len(result.Order))
+	var prevTotal uint64
+	hasPrev := false
 	for i, pref := range result.Order {
 		adapter, err := s.Adapter(pref.ID)
 		if err != nil {
@@ -338,25 +368,56 @@ func ApplyDefaultEgress(s network.Snapshot, order []EgressPreference, setMetric 
 			result.Skipped = append(result.Skipped, EgressApplySkip{Preference: pref, Reason: "网卡未连接"})
 			continue
 		}
-		if !egressHasDefaultRoute(s, adapter.ID) {
+		routeMetric, hasDefault := egressDefaultRouteMetric(s, adapter.ID)
+		if !hasDefault {
 			result.Skipped = append(result.Skipped, EgressApplySkip{Preference: pref, Reason: "缺少 IPv4 默认路由"})
 			continue
 		}
 		desired := uint32(i + 1)
-		if !adapter.Automatic && adapter.Metric == desired {
-			continue
+		if hasPrev && uint64(desired)+uint64(routeMetric) <= prevTotal {
+			needed := prevTotal + 1 - uint64(routeMetric)
+			if needed > math.MaxUint32 {
+				return result, fmt.Errorf("设置 %s 跃点数失败：默认路由成本溢出", egressLabel(pref))
+			}
+			desired = uint32(needed)
 		}
-		if err = setMetric(adapter, desired, false); err != nil {
+		prevTotal = uint64(desired) + uint64(routeMetric)
+		hasPrev = true
+		planned = append(planned, plannedEgressMetric{
+			pref:    pref,
+			adapter: adapter,
+			desired: desired,
+		})
+	}
+	applyOne := func(item plannedEgressMetric) error {
+		if !reverse && !item.adapter.Automatic && item.adapter.Metric == item.desired {
+			return nil
+		}
+		if err := setMetric(item.adapter, item.desired, false); err != nil {
 			rollbackErr := rollbackEgressMetrics(result.Changes, setMetric)
 			if rollbackErr != nil {
-				return result, errors.Join(fmt.Errorf("设置 %s 跃点数失败：%w", egressLabel(pref), err), rollbackErr)
+				return errors.Join(fmt.Errorf("设置 %s 跃点数失败：%w", egressLabel(item.pref), err), rollbackErr)
 			}
-			return result, fmt.Errorf("设置 %s 跃点数失败：%w", egressLabel(pref), err)
+			return fmt.Errorf("设置 %s 跃点数失败：%w", egressLabel(item.pref), err)
 		}
 		result.Changes = append(result.Changes, EgressApplyChange{
-			Adapter: adapter, FromMetric: adapter.Metric,
-			FromAutomatic: adapter.Automatic, ToMetric: desired,
+			Adapter: item.adapter, FromMetric: item.adapter.Metric,
+			FromAutomatic: item.adapter.Automatic, ToMetric: item.desired,
 		})
+		return nil
+	}
+	if reverse {
+		for i := len(planned) - 1; i >= 0; i-- {
+			if err := applyOne(planned[i]); err != nil {
+				return result, err
+			}
+		}
+	} else {
+		for _, item := range planned {
+			if err := applyOne(item); err != nil {
+				return result, err
+			}
+		}
 	}
 	return result, nil
 }
@@ -365,7 +426,11 @@ func ApplyDefaultEgress(s network.Snapshot, order []EgressPreference, setMetric 
 // as one serial command. A sync failure restores every metric this call
 // changed, matching applyWithMetricRollback for the legacy priority plan.
 func ApplyDefaultEgressWithSync(s network.Snapshot, order []EgressPreference, setMetric func(network.Adapter, uint32, bool) error, sync func() error) (DefaultEgressResult, error) {
-	result, err := ApplyDefaultEgress(s, order, setMetric)
+	return applyDefaultEgressWithSyncOrdered(s, order, setMetric, sync, false)
+}
+
+func applyDefaultEgressWithSyncOrdered(s network.Snapshot, order []EgressPreference, setMetric func(network.Adapter, uint32, bool) error, sync func() error, reverse bool) (DefaultEgressResult, error) {
+	result, err := applyDefaultEgressOrdered(s, order, setMetric, reverse)
 	if err != nil {
 		return result, err
 	}
@@ -381,6 +446,30 @@ func ApplyDefaultEgressWithSync(s network.Snapshot, order []EgressPreference, se
 			result.RolledBack = true
 		}
 		return result, err
+	}
+	return result, nil
+}
+
+// ApplyDefaultEgressWithEngine applies default-egress metrics using the OS
+// backend semantics (reverse promotion on macOS) and records applied metric
+// backups in engine.Store so cleanup can restore original adapter metrics.
+func ApplyDefaultEgressWithEngine(engine Engine, s network.Snapshot, order []EgressPreference, sync func() error) (DefaultEgressResult, error) {
+	if engine.Net == nil {
+		return DefaultEgressResult{}, errors.New("缺少网卡跃点写入接口")
+	}
+	reverse := isDarwinSystemNetwork(engine.Net)
+	result, err := applyDefaultEgressWithSyncOrdered(s, order, engine.Net.SetMetric, sync, reverse)
+	if err != nil {
+		return result, err
+	}
+	if engine.Store.Root != "" {
+		for _, change := range result.Changes {
+			b := newBackup("metric")
+			b.Adapter = change.Adapter
+			b.AppliedMetric = change.ToMetric
+			b.State = "applied"
+			_ = engine.Store.Save(b)
+		}
 	}
 	return result, nil
 }

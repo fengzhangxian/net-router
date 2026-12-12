@@ -473,6 +473,7 @@ func effectiveSplitSchemeForGateways(scheme DesktopScheme, snapshot network.Snap
 	}
 	resolved.WifiID = ""
 	resolved.WifiName = ""
+	resolved.DefaultEgress = nil
 	resolved.AutoAdaptNICs = false
 	return resolved
 }
@@ -640,6 +641,18 @@ func resolveEffectiveModeInMemory(resolved DesktopScheme, snapshot network.Snaps
 			return "wifi", ""
 		}
 		return "wifi", primaryFailoverReason(snapshot, resolved, wiredDown, false)
+	}
+	// When 3+ physical NICs are configured and both #1 and #2 are fake-online
+	// dead gateways, cascade failover to the next healthy physical NIC (#3+).
+	if !wiredUsable && !wifiUsable && wiredDown && wifiDown && len(resolved.DefaultEgress) > 2 {
+		for _, pref := range EffectiveEgressOrder(snapshot, resolved.DefaultEgress) {
+			if pref.ID == "" || pref.ID == resolved.WiredID || pref.ID == resolved.WifiID {
+				continue
+			}
+			if ad, err := snapshot.Adapter(pref.ID); err == nil && isPhysicalAdapter(ad) && adapterCarriesTraffic(snapshot, ad.ID) {
+				return "wifi", fmt.Sprintf("主备线路不可用，已切换至备用线路（%s）", fallbackText(ad.Name, pref.Name))
+			}
+		}
 	}
 	wifiSplitFailoverReason := ""
 	if resolved.Mode == "split" && wiredUsable && wifiDown && resolved.WifiID != "" && resolved.WifiID != resolved.WiredID {

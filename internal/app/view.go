@@ -265,7 +265,7 @@ func (a *App) topBarLinePills(c *ui.Context) {
 	}
 	var wiredDown bool
 	if a.scheme != nil {
-		wiredDown, _ = a.lineGateways.unavailable(a.snapshot, *a.scheme)
+		wiredDown = a.lineGateways.isAdapterDown(a.snapshot, *a.scheme, order[0].ID)
 	}
 	adapterInfo := func(pref EgressPreference) (displayName, osName, kind string, up, hasDefault bool) {
 		osName = pref.Name
@@ -992,6 +992,7 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 			}
 		case settingsTabNetwork:
 			a.settingsNetworkCardWithIssues(c, issues)
+			a.settingsAdvancedNetworkCard(c, issues)
 			a.settingsBackupAndHistoryCard(c, issues)
 		}
 	})
@@ -2059,13 +2060,15 @@ func (a *App) usageSummary() string {
 	}
 	effective := a.currentEffectiveMode()
 	if a.proxyCoreDisabled {
+		primaryLabel := a.topologyAdapterLabel(a.wired)
+		secondaryLabel := a.topologyAdapterLabel(a.wifi)
 		if a.scheme.Mode == "wifi" || effective == "wifi" {
-			return "备用线路承载 · " + a.displayWifiName()
+			return "备用线路承载 · " + fallbackText(secondaryLabel, a.displayWifiName())
 		}
 		if a.hasSecondaryWifi() && a.adapterUp(a.wifi) {
-			return "通用网络路由 · 主 " + a.displayWiredName() + " / 备 " + a.displayWifiName()
+			return "通用网络路由 · 主 " + fallbackText(primaryLabel, a.displayWiredName()) + " / 备 " + fallbackText(secondaryLabel, a.displayWifiName())
 		}
-		return "通用网络路由 · " + a.displayWiredName()
+		return "通用网络路由 · " + fallbackText(primaryLabel, a.displayWiredName())
 	}
 	if a.scheme.Mode == "wifi" || effective == "wifi" {
 		if effectiveModeDirect(a.scheme.Mode, "wifi") {

@@ -177,6 +177,15 @@ func plannedMetric(scheme DesktopScheme, snapshot network.Snapshot, mode string)
 		}
 		return 1, true, nil
 	}
+	if len(scheme.DefaultEgress) > 0 {
+		// DefaultEgress ranks all eligible adapters together via ApplyDefaultEgress,
+		// so legacy two-adapter MakePriorityPlan (which rejects swapping when #1
+		// currently has Metric=1) must not block planning.
+		if wired, err := snapshot.Adapter(scheme.WiredID); err == nil {
+			return 1, wired.Automatic || wired.Metric != 1, nil
+		}
+		return 0, false, nil
+	}
 	if _, _, dualNIC := splitProxyAdapter(scheme, snapshot); !dualNIC {
 		// Single-NIC split has no competing secondary physical line to rank against.
 		return 0, false, nil

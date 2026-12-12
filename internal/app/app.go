@@ -163,6 +163,7 @@ type App struct {
 	settingsWriteMu             sync.Mutex
 	pendingWiredLabel           string
 	pendingWifiLabel            string
+	pendingAdapterNames         map[string]string
 	pendingAppearanceOpacity    float64
 	pendingAppearanceTheme      string
 	pendingAppearanceFont       string
@@ -382,7 +383,9 @@ func (a *App) refresh() {
 			a.adapterBoard.Hidden = boardHidden
 			a.adapterBoard.Sort = boardSort
 			if settingsErr == nil {
-				a.applyAppSettings(appSettings)
+				if !a.settingsBaselineSet || !a.settingsDirty() {
+					a.applyAppSettings(appSettings)
+				}
 				a.envProbe = envProbe
 			}
 			a.proxyGroups = proxyGroups
@@ -544,9 +547,10 @@ func (a *App) refresh() {
 			if a.onboarding.Open {
 				a.refreshOnboardingOrder()
 			} else if !a.onboarding.AutoChecked && !a.windowHidden.Load() {
-				a.onboarding.AutoChecked = true
 				if a.scheme == nil && !a.appSettings.SetupCompleted && !a.onboarding.Dismissed {
 					a.openOnboardingWizard(false)
+				} else {
+					a.onboarding.AutoChecked = true
 				}
 			}
 			if a.win != nil && !a.startupUpdateChecked {
@@ -871,11 +875,14 @@ func firstIPv4DNS(adapter network.Adapter) string {
 	return firstUsableIPv4DNS(adapter.DNS)
 }
 
+func cloneAppSettings(s AppSettings) AppSettings {
+	s.AdapterDisplayNames = cloneStringMap(s.AdapterDisplayNames)
+	return s
+}
+
 func (a *App) applyAppSettings(settings AppSettings) {
-	settings.AdapterDisplayNames = cloneStringMap(settings.AdapterDisplayNames)
-	a.appSettings = settings
-	a.settingsBaseline = settings
-	a.settingsBaseline.AdapterDisplayNames = cloneStringMap(settings.AdapterDisplayNames)
+	a.appSettings = cloneAppSettings(settings)
+	a.settingsBaseline = cloneAppSettings(settings)
 	a.settingsBaselineSet = true
 	a.customAdapterNames = cloneStringMap(settings.AdapterDisplayNames)
 	a.adapterNamesRev++
@@ -1021,10 +1028,15 @@ func (a *App) setAdapterCustomName(id, rawName string) {
 		a.status = fmt.Sprintf("已将「%s」命名为「%s」", osName, name)
 	}
 	rev := a.adapterNamesRev
-	snapshotNames := cloneStringMap(next)
+	a.settingsWriteMu.Lock()
+	a.pendingAdapterNames = cloneStringMap(next)
+	a.settingsWriteMu.Unlock()
 	persist := func() {
 		saved, err := a.appSettingsStore.Update(func(s *AppSettings) error {
-			s.AdapterDisplayNames = cloneStringMap(snapshotNames)
+			a.settingsWriteMu.Lock()
+			latest := cloneStringMap(a.pendingAdapterNames)
+			a.settingsWriteMu.Unlock()
+			s.AdapterDisplayNames = latest
 			return nil
 		})
 		a.postUI(func() {
@@ -1083,7 +1095,10 @@ func (a *App) displayWifiName() string {
 }
 
 func (a *App) displayAdapterName(actual string) string {
-	if actual != "" && len(a.customAdapterNames) > 0 {
+	if strings.TrimSpace(actual) == "" {
+		return ""
+	}
+	if len(a.customAdapterNames) > 0 {
 		for _, ad := range a.snapshot.Adapters {
 			if strings.EqualFold(ad.Name, actual) {
 				if custom := a.adapterCustomName(ad.ID); custom != "" {
@@ -1164,7 +1179,7 @@ func (a *App) onAdapterLabelsChanged() {
 			}
 			a.appSettings.WiredDisplayName = settings.WiredDisplayName
 			a.appSettings.WifiDisplayName = settings.WifiDisplayName
-			a.settingsBaseline = settings
+			a.settingsBaseline = cloneAppSettings(settings)
 			a.settingsBaselineSet = true
 			a.status = "网卡显示名称已实时保存"
 		})
@@ -1315,8 +1330,8 @@ func (a *App) persistAppearance() {
 				a.status = "外观设置保存失败：" + err.Error()
 				return
 			}
-			a.appSettings = settings
-			a.settingsBaseline = settings
+			a.appSettings = cloneAppSettings(settings)
+			a.settingsBaseline = cloneAppSettings(settings)
 			a.settingsBaselineSet = true
 		})
 	}
@@ -1572,6 +1587,7 @@ func (a *App) stopBackground() {
 		a.appearanceSaveTimer = nil
 	}
 	a.settingsWriteMu.Unlock()
+	a.topo.stopTraceTimer()
 	a.cancelUpdateDownload()
 	a.stopOnce.Do(func() {
 		if a.stopCh != nil {
@@ -1992,7 +2008,7 @@ func (a *App) refreshTopology() {
 						rule = "默认路由"
 					}
 				}
-				egress := topologyConnectionEgress(connection, a.snapshot, effectiveMode, wiredLabel, wifiLabel)
+				egress := a.topologyConnectionEgressLabel(connection, effectiveMode, wiredLabel, wifiLabel)
 				row := TopologyRow{
 					Count: 1, Process: process, Destination: destination,
 					Network: strings.ToUpper(connection.Metadata.Network), Route: route, Rule: rule, Egress: egress,
@@ -2079,6 +2095,36 @@ func connectionUsesDirect(connection flClashConnection) bool {
 		}
 	}
 	return false
+}
+
+func (a *App) topologyConnectionEgressLabel(connection flClashConnection, effectiveMode, wiredLabel, wifiLabel string) string {
+	if effectiveMode == "wired" {
+		return wiredLabel
+	}
+	if !connectionUsesDirect(connection) {
+		return wifiLabel + "（代理出口）"
+	}
+	address, err := netip.ParseAddr(strings.TrimSpace(connection.Metadata.Destination))
+	if err != nil {
+		return "直连"
+	}
+	_, adapter, found := bestRouteForAddress(a.snapshot, address.Unmap())
+	if !found {
+		return "直连"
+	}
+	if custom := a.adapterDisplayNameByID(adapter.ID, ""); custom != "" {
+		return custom
+	}
+	if a.scheme != nil {
+		resolved := resolveSchemeAdapters(*a.scheme, a.snapshot)
+		switch adapter.ID {
+		case resolved.WiredID:
+			return wiredLabel
+		case resolved.WifiID:
+			return wifiLabel
+		}
+	}
+	return a.displayAdapterName(adapter.Name)
 }
 
 func topologyConnectionEgress(connection flClashConnection, snapshot network.Snapshot, effectiveMode, wiredLabel, wifiLabel string) string {
@@ -2356,9 +2402,11 @@ func (a *App) applyMode(mode string) {
 	if wifiErr != nil || wifi.ID == wired.ID {
 		wifi = network.Adapter{}
 	}
-	if persistedMode == "split" && wifi.ID != "" {
-		// Validate dual-NIC priority only when a distinct secondary wireless
-		// adapter is active; single-NIC split runs natively on the sole line.
+	egressOrder := a.egressAppliedOrderForSave(a.snapshot)
+	if persistedMode == "split" && wifi.ID != "" && len(egressOrder) == 0 {
+		// Validate legacy dual-NIC priority only when DefaultEgress is not active;
+		// when DefaultEgress is populated, ApplyDefaultEgress ranks all eligible
+		// adapters together so promoting #2 above a Metric=1 #1 is valid.
 		if shouldValidateSplitPriority(a.snapshot, wired.ID, wifi.ID, a.autoFallback) {
 			if _, err := network.MakePriorityPlan(a.snapshot, wired.ID, wifi.ID); err != nil {
 				if a.proxyCoreDisabled {
@@ -2375,7 +2423,6 @@ func (a *App) applyMode(mode string) {
 	if primary := primarySubscriptionSource(savedSubscriptions); primary != nil && primary.URL != "" {
 		profileMode = "subscription"
 	}
-	egressOrder := a.egressAppliedOrderForSave(a.snapshot)
 	schemeName := modeName(persistedMode)
 	if a.proxyCoreDisabled {
 		schemeName = "通用网络路由"
@@ -2476,17 +2523,27 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 				// Primary is offline/unplugged; applying the ordered egress list
 				// automatically skips offline slots and assigns metrics 2, 3, ...
 				// to remaining online adapters in the user's exact priority order.
-				err := a.applyEgressOrderQuiet(scheme.DefaultEgress, snapshot, sync, true)
+				err := a.applyEgressOrderInternal(scheme.DefaultEgress, snapshot, sync, true, true)
 				if err == nil {
 					a.tempFailoverMetric.clear()
 				}
 				return err
 			}
 			// Primary has a dead gateway (fake-online): rank healthy physical
-			// slots ahead of dead-gateway slots so #2 beats #3/#4 deterministically.
+			// slots ahead of dead-gateway slots temporarily WITHOUT overwriting
+			// the user's saved egressEdit order.
 			reordered := a.egressOrderDemotingDeadGateways(scheme, snapshot)
 			if len(reordered) > 0 {
-				return a.applyEgressOrderQuiet(reordered, snapshot, sync, true)
+				result, err := ApplyDefaultEgressWithEngine(a.engine, snapshot, reordered, sync)
+				if err == nil {
+					for _, change := range result.Changes {
+						if change.Adapter.ID == scheme.WiredID {
+							a.tempFailoverMetric.record(change.Adapter, change.ToMetric)
+							break
+						}
+					}
+				}
+				return err
 			}
 		}
 		return a.applyWifiGatewayMetrics(scheme, snapshot, sync)
@@ -2494,9 +2551,11 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 		var err error
 		if len(scheme.DefaultEgress) > 0 {
 			// The cable the user picked must keep metric 1 even when a VPN was
-			// ranked first for split mode.
+			// ranked first for split mode; do not overwrite egressEdit when
+			// temporarily pinning wired first.
 			if order := EgressOrderWithFirst(scheme.DefaultEgress, scheme.WiredID); len(order) > 0 {
-				err = a.applyEgressOrder(order, snapshot, sync)
+				adopt := egressIDsEqual(order, scheme.DefaultEgress)
+				err = a.applyEgressOrderInternal(order, snapshot, sync, false, adopt)
 				if err == nil {
 					a.tempFailoverMetric.clear()
 				}
@@ -2563,18 +2622,22 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 // succeed. Entries that cannot take part (offline, removed, no default route)
 // keep their slot so they return to the same position once reachable again.
 func (a *App) applyEgressOrder(order []EgressPreference, snapshot network.Snapshot, sync func() error) error {
-	return a.applyEgressOrderQuiet(order, snapshot, sync, false)
+	return a.applyEgressOrderInternal(order, snapshot, sync, false, true)
 }
 
 func (a *App) applyEgressOrderQuiet(order []EgressPreference, snapshot network.Snapshot, sync func() error, quietSkipped bool) error {
-	result, err := ApplyDefaultEgressWithSync(snapshot, order, a.engine.Net.SetMetric, sync)
+	return a.applyEgressOrderInternal(order, snapshot, sync, quietSkipped, true)
+}
+
+func (a *App) applyEgressOrderInternal(order []EgressPreference, snapshot network.Snapshot, sync func() error, quietSkipped, adoptDraft bool) error {
+	result, err := ApplyDefaultEgressWithEngine(a.engine, snapshot, order, sync)
 	if err != nil {
 		return err
 	}
 	appliedOrder := append([]EgressPreference(nil), order...)
 	skipped := append([]EgressApplySkip(nil), result.Skipped...)
 	a.postUI(func() {
-		if a.egressEdit != nil {
+		if adoptDraft && a.egressEdit != nil {
 			if adoptErr := a.egressEdit.AdoptApplied(appliedOrder); adoptErr != nil {
 				a.status = "默认出口顺序已生效，但草稿清理失败：" + adoptErr.Error()
 				return

@@ -173,17 +173,28 @@ func (a *App) startOneClickUpdate() {
 				return
 			}
 			a.updateState.DownloadedPath = downloadedPath
+			if a.busy {
+				a.updateState.Applying = false
+				a.updateState.StatusText = "SHA-256 校验通过，等待当前任务完成后即可安装"
+				a.status = "更新包已校验完成，请待当前网络操作结束后重新点击更新"
+				return
+			}
 			a.updateState.Applying = true
 			a.updateState.StatusText = "SHA-256 校验通过，正在启动更新…"
 			a.status = "校验通过，正在启动更新…"
-			if launchErr := launchDownloadedUpdate(downloadedPath, isInstaller, updatesDir); launchErr != nil {
-				a.updateState.Applying = false
-				a.updateState.ErrorText = launchErr.Error()
-				a.updateState.StatusText = "启动更新程序失败"
-				a.status = "启动更新失败：" + launchErr.Error()
-				return
-			}
-			a.quit()
+			go func() {
+				launchErr := launchDownloadedUpdate(downloadedPath, isInstaller, updatesDir)
+				a.postUI(func() {
+					if launchErr != nil {
+						a.updateState.Applying = false
+						a.updateState.ErrorText = launchErr.Error()
+						a.updateState.StatusText = "启动更新程序失败"
+						a.status = "启动更新失败：" + launchErr.Error()
+						return
+					}
+					a.quit()
+				})
+			}()
 		})
 	}()
 }

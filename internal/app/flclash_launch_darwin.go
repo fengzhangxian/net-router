@@ -41,25 +41,30 @@ func detectFlClashExecutable(settings AppSettings) string {
 			return explicit
 		}
 	}
-	name := strings.TrimSpace(settings.ProxyExecutableName)
+	rawName := strings.TrimSpace(settings.ProxyExecutableName)
+	name := rawName
 	if name == "" {
 		name = defaultProxyExecutableName
 	}
-	name = strings.TrimSuffix(name, ".exe")
+	if strings.EqualFold(filepath.Ext(name), ".exe") {
+		name = name[:len(name)-len(".exe")]
+	}
 	baseApp := name
 	if !strings.HasSuffix(strings.ToLower(baseApp), ".app") {
 		baseApp += ".app"
 	}
+	defaultApp := defaultProxyExecutableName + ".app"
+	defaultFallback := rawName == "" || strings.EqualFold(strings.TrimSuffix(strings.ToLower(baseApp), ".app"), defaultProxyExecutableName)
 	var candidates []string
-	candidates = append(candidates,
-		filepath.Join("/Applications", baseApp),
-		"/Applications/FlClash.app",
-	)
+	candidates = append(candidates, filepath.Join("/Applications", baseApp))
+	if defaultFallback && baseApp != defaultApp {
+		candidates = append(candidates, filepath.Join("/Applications", defaultApp))
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates,
-			filepath.Join(home, "Applications", baseApp),
-			filepath.Join(home, "Applications", "FlClash.app"),
-		)
+		candidates = append(candidates, filepath.Join(home, "Applications", baseApp))
+		if defaultFallback && baseApp != defaultApp {
+			candidates = append(candidates, filepath.Join(home, "Applications", defaultApp))
+		}
 	}
 	for _, candidate := range candidates {
 		if isDarwinExecutableOrApp(candidate) {

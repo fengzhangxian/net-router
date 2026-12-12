@@ -371,11 +371,16 @@ func accountNameSID(account string) *windows.SID {
 		return nil
 	}
 	sidBuffer := make([]byte, sidSize)
-	domain := make([]uint16, domainSize)
+	var domain []uint16
+	var domainPtr *uint16
+	if domainSize > 0 {
+		domain = make([]uint16, domainSize)
+		domainPtr = &domain[0]
+	}
 	var use uint32
 	if err := windows.LookupAccountName(nil, name,
 		(*windows.SID)(unsafe.Pointer(&sidBuffer[0])), &sidSize,
-		&domain[0], &domainSize, &use); err != nil {
+		domainPtr, &domainSize, &use); err != nil {
 		return nil
 	}
 	return (*windows.SID)(unsafe.Pointer(&sidBuffer[0]))

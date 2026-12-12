@@ -96,8 +96,8 @@ func (a *App) saveHistoryLimit() {
 				a.status = "保存历史数量失败：" + err.Error()
 				return
 			}
-			a.appSettings = settings
-			a.settingsBaseline = settings
+			a.appSettings = cloneAppSettings(settings)
+			a.settingsBaseline = cloneAppSettings(settings)
 			a.settingsBaselineSet = true
 			a.status = "历史保留数量已保存，下次创建快照时生效"
 		})

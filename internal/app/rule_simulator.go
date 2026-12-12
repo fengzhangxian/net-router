@@ -274,7 +274,11 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 		return
 	}
 	if address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() {
-		result.Matched = "GEOIP,LAN,DIRECT"
+		if settings.ProxyCoreDisabled {
+			result.Matched = "本地/内网直连"
+		} else {
+			result.Matched = "GEOIP,LAN,DIRECT"
+		}
 		result.Line = "直连"
 		return
 	}

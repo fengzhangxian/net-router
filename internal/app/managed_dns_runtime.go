@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -128,7 +129,7 @@ func managedDNSCheckUpstream(upstream, listener string) error {
 		if port == "" {
 			port = "443"
 		}
-		remote, err = netip.ParseAddrPort("[" + ip.String() + "]:" + port)
+		remote, err = netip.ParseAddrPort(net.JoinHostPort(ip.String(), port))
 	} else {
 		address, e := managedDNSUpstreamAddress(upstream)
 		if e != nil {
@@ -334,6 +335,9 @@ func restoreManagedDNSPolicy(root string, settings AppSettings, rules []RouteRul
 // stopManagedDNSRuntime retires and closes any active in-process managed DNS
 // listener for root so cleanup cannot race with live query publication.
 func stopManagedDNSRuntime(root string) error {
+	managedDNSLifecycleMu.Lock()
+	defer managedDNSLifecycleMu.Unlock()
+
 	managedDNSRuntimes.Lock()
 	current := managedDNSRuntimes.items[root]
 	managedDNSRuntimes.Unlock()
@@ -599,13 +603,22 @@ func (r *managedDNSRuntime) prepareRoots(_ network.Snapshot) error {
 		err   error
 	}
 	results := make(chan result, len(r.rules))
+	sem := make(chan struct{}, 8)
 	count := 0
+launch:
 	for i, rule := range r.rules {
 		if !rule.Enabled || rule.Kind != "domain" {
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			r.logFailure("<roots>", "prepare-root", ctx.Err())
+			break launch
+		}
 		count++
 		go func(i int, rule RouteRule) {
+			defer func() { <-sem }()
 			item := result{index: i}
 			defer func() { results <- item }()
 			name, err := dnsmessage.NewName(strings.TrimSuffix(rule.Match, ".") + ".")

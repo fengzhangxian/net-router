@@ -79,16 +79,13 @@ func (s RouteRuleStore) Path() string {
 // LoadOrRepair quarantines one.
 var errRouteRulesCorrupt = errors.New("访问规则文件损坏")
 
-// routeRulesWriteMu serializes the repair path so two callers cannot quarantine
-// and rebuild the same file at once.
+// routeRulesWriteMu serializes all rule store mutations (auto-create, repair,
+// save, upsert, delete, and toggle) so concurrent load-modify-save callers
+// cannot overwrite each other's updates or quarantine the same file at once.
 var routeRulesWriteMu sync.Mutex
 
-func (s RouteRuleStore) Load() ([]RouteRule, error) {
+func (s RouteRuleStore) readRules() ([]RouteRule, error) {
 	raw, err := os.ReadFile(s.Path())
-	if errors.Is(err, os.ErrNotExist) {
-		rules := defaultRouteRules()
-		return rules, s.saveRulesUnlocked(rules)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +111,25 @@ func (s RouteRuleStore) Load() ([]RouteRule, error) {
 	return state.Rules, nil
 }
 
+func (s RouteRuleStore) loadUnlocked() ([]RouteRule, error) {
+	rules, err := s.readRules()
+	if errors.Is(err, os.ErrNotExist) {
+		rules = defaultRouteRules()
+		return rules, s.saveRulesUnlocked(rules)
+	}
+	return rules, err
+}
+
+func (s RouteRuleStore) Load() ([]RouteRule, error) {
+	rules, err := s.readRules()
+	if errors.Is(err, os.ErrNotExist) {
+		routeRulesWriteMu.Lock()
+		defer routeRulesWriteMu.Unlock()
+		return s.loadUnlocked()
+	}
+	return rules, err
+}
+
 // LoadOrRepair is the write-capable form used by apply, the editor and the
 // status paths. A damaged file must not block them forever, so it is kept as
 // .corrupt-* evidence and the built-in rules are restored. Backup validation
@@ -121,6 +137,19 @@ func (s RouteRuleStore) Load() ([]RouteRule, error) {
 func (s RouteRuleStore) LoadOrRepair() ([]RouteRule, error) {
 	rules, _, err := s.LoadOrRepairResult()
 	return rules, err
+}
+
+func (s RouteRuleStore) loadOrRepairResultUnlocked() ([]RouteRule, bool, error) {
+	rules, err := s.loadUnlocked()
+	if err == nil || !errors.Is(err, errRouteRulesCorrupt) {
+		return rules, false, err
+	}
+	if _, quarantineErr := quarantineStateFile(s.Path()); quarantineErr != nil && !errors.Is(quarantineErr, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("访问规则文件损坏，且无法隔离：%w", quarantineErr)
+	}
+	logging.AppendRuntimeLog(s.Root, "访问规则文件损坏，已重建规则文件")
+	rebuilt, loadErr := s.loadUnlocked()
+	return rebuilt, loadErr == nil, loadErr
 }
 
 // LoadOrRepairResult also reports whether a damaged file was replaced, so the
@@ -135,21 +164,7 @@ func (s RouteRuleStore) LoadOrRepairResult() ([]RouteRule, bool, error) {
 	// Another writer may have replaced the file between the failed read and this
 	// lock. Only content that is still damaged may be quarantined, or a freshly
 	// rebuilt rules file would be renamed away.
-	if raw, readErr := os.ReadFile(s.Path()); readErr == nil {
-		var state RouteRulesState
-		if json.Unmarshal(raw, &state) == nil {
-			rules, loadErr := s.Load()
-			return rules, false, loadErr
-		}
-	}
-	if _, quarantineErr := quarantineStateFile(s.Path()); quarantineErr != nil && !errors.Is(quarantineErr, os.ErrNotExist) {
-		return nil, false, fmt.Errorf("访问规则文件损坏，且无法隔离：%w", quarantineErr)
-	}
-	logging.AppendRuntimeLog(s.Root, "访问规则文件损坏，已重建规则文件")
-	// Load returns whatever a concurrent writer rebuilt; when the file is still
-	// missing it writes the built-in rules.
-	rebuilt, loadErr := s.Load()
-	return rebuilt, loadErr == nil, loadErr
+	return s.loadOrRepairResultUnlocked()
 }
 
 func (s RouteRuleStore) Save(rules []RouteRule) error {
@@ -178,7 +193,9 @@ func (s RouteRuleStore) saveRulesUnlocked(rules []RouteRule) error {
 }
 
 func (s RouteRuleStore) Upsert(rule RouteRule) ([]RouteRule, error) {
-	rules, err := s.LoadOrRepair()
+	routeRulesWriteMu.Lock()
+	defer routeRulesWriteMu.Unlock()
+	rules, _, err := s.loadOrRepairResultUnlocked()
 	if err != nil {
 		return nil, err
 	}
@@ -210,14 +227,16 @@ func (s RouteRuleStore) Upsert(rule RouteRule) ([]RouteRule, error) {
 	if !replaced {
 		rules = append(rules, rule)
 	}
-	if err = s.Save(rules); err != nil {
+	if err = s.saveRulesUnlocked(rules); err != nil {
 		return nil, err
 	}
-	return s.Load()
+	return s.loadUnlocked()
 }
 
 func (s RouteRuleStore) Delete(id string) ([]RouteRule, error) {
-	rules, err := s.Load()
+	routeRulesWriteMu.Lock()
+	defer routeRulesWriteMu.Unlock()
+	rules, err := s.loadUnlocked()
 	if err != nil {
 		return nil, err
 	}
@@ -236,14 +255,16 @@ func (s RouteRuleStore) Delete(id string) ([]RouteRule, error) {
 	if !found {
 		return nil, errors.New("未找到所选访问规则")
 	}
-	if err = s.Save(next); err != nil {
+	if err = s.saveRulesUnlocked(next); err != nil {
 		return nil, err
 	}
 	return next, nil
 }
 
 func (s RouteRuleStore) SetEnabled(id string, enabled bool) ([]RouteRule, error) {
-	rules, err := s.Load()
+	routeRulesWriteMu.Lock()
+	defer routeRulesWriteMu.Unlock()
+	rules, err := s.loadUnlocked()
 	if err != nil {
 		return nil, err
 	}
@@ -251,10 +272,10 @@ func (s RouteRuleStore) SetEnabled(id string, enabled bool) ([]RouteRule, error)
 		if rules[i].ID == id {
 			rules[i].Enabled = enabled
 			rules[i].UpdatedAt = time.Now().Format(time.RFC3339)
-			if err = s.Save(rules); err != nil {
+			if err = s.saveRulesUnlocked(rules); err != nil {
 				return nil, err
 			}
-			return s.Load()
+			return s.loadUnlocked()
 		}
 	}
 	return nil, errors.New("未找到所选访问规则")
