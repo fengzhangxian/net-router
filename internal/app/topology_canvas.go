@@ -625,23 +625,25 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
 			}
 		})
-		ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(accent.Alpha(0.14)).Children(func() {
-				ui.Text(c, fallbackText(graph.ProxyStatusLabel, "自动识别")).FontSize(fontCaption).TextColor(accent).SingleLine()
-			})
-			if graph.ProxyEnabled && graph.EffectiveMode != "wired" {
-				if !graph.ProxyOnline {
-					ui.Text(c, "开启虚拟网卡后自动接管").FontSize(fontCaption).TextColor(muted).SingleLine()
-				} else if graph.ProxyUplinkName != "" {
-					uplinkText := "出口：" + graph.ProxyUplinkName
-					if graph.WifiAutoFailover {
-						uplinkText += "（自动切回）"
+		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Grow(1).MinWidth(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(accent.Alpha(0.14)).Children(func() {
+					ui.Text(c, fallbackText(graph.ProxyStatusLabel, "自动识别")).FontSize(fontCaption).TextColor(accent).SingleLine()
+				})
+				if graph.ProxyEnabled && graph.EffectiveMode != "wired" {
+					if !graph.ProxyOnline {
+						ui.Text(c, "开启虚拟网卡后自动接管").FontSize(fontCaption).TextColor(muted).SingleLine()
+					} else if graph.ProxyUplinkName != "" {
+						uplinkText := "出口：" + graph.ProxyUplinkName
+						if graph.WifiAutoFailover {
+							uplinkText += "（自动切回）"
+						}
+						ui.Text(c, uplinkText).FontSize(fontCaption).TextColor(muted).SingleLine()
 					}
-					ui.Text(c, uplinkText).FontSize(fontCaption).TextColor(muted).SingleLine()
 				}
-			}
-			if rate := formatByteRate(graph.ProxyTrafficBPS); graph.ProxyTrafficBPS >= 1024 && rate != "" {
-				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(accent).SingleLine()
+			})
+			if rate := formatByteRate(graph.ProxyTrafficBPS); graph.ProxyTrafficBPS >= trafficMinBPSTunnel && rate != "" {
+				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(accent).SingleLine().Shrink(0)
 			}
 		})
 		if dropOver {
@@ -700,11 +702,13 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			statusLed(c, directColor, 7)
 			ui.Text(c, "系统直连").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
+		})
+		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "经 "+fallbackText(graph.DirectNICName, "主出口")+" 直接出站").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
 			if rate := formatByteRate(graph.DirectTrafficBPS); graph.DirectTrafficBPS >= trafficMinBPSPhysical && rate != "" {
 				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(directColor).SingleLine().Shrink(0)
 			}
 		})
-		ui.Text(c, "经 "+fallbackText(graph.DirectNICName, "主出口")+" 直接出站").FontSize(fontCaption).TextColor(muted).SingleLine()
 		if dropOver {
 			ui.Text(c, "松手即可改为系统直连").FontSize(fontCaption).Bold().TextColor(directColor)
 		}
@@ -740,22 +744,24 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 		p.Fill(ui.Rect{X: r.X, Y: r.Y + 10, W: 3, H: max(10, r.H-20)}, vpnColor, 2)
 	})
 	cardBox.Children(func() {
-		ui.Row(c).FillWidth().Shrink(0).Gap(7).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			statusLed(c, vpnColor, 6)
 			vpnLabel := fallbackText(vpn.DisplayName, vpn.Name)
 			ui.Text(c, vpnLabel).FontSize(fontSmall).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(vpn.Name)
 			ui.Row(c).Shrink(0).Padding(2, 6).Radius(5).Background(vpnColor.Alpha(0.16)).Children(func() {
 				ui.Text(c, "VPN").FontSize(fontCaption).TextColor(vpnColor).SingleLine()
 			})
-			if rate := formatByteRate(vpn.TrafficBPS); vpn.TrafficBPS >= trafficMinBPSTunnel && rate != "" {
-				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(vpnColor).SingleLine().Shrink(0)
-			}
 		})
 		detail := fmt.Sprintf("自动接管 %d 条专网路由", vpn.RouteCount)
 		if vpn.IPv4 != "" {
 			detail = vpn.IPv4 + " · " + detail
 		}
-		ui.Text(c, detail).FontSize(fontCaption).TextColor(muted).SingleLine()
+		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, detail).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine().Tooltip(detail)
+			if rate := formatByteRate(vpn.TrafficBPS); vpn.TrafficBPS >= trafficMinBPSTunnel && rate != "" {
+				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(vpnColor).SingleLine().Shrink(0)
+			}
+		})
 		if len(vpn.SampleCIDRs) > 0 {
 			ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(4).Children(func() {
 				limit := min(len(vpn.SampleCIDRs), 2)
@@ -854,13 +860,15 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
 				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
 			}
 		})
-		ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, nic.HealthLabel).FontSize(fontCaption).TextColor(healthColor).SingleLine()
-			if nic.IPv4 != "" {
-				ui.Text(c, nic.IPv4).FontSize(fontCaption).TextColor(muted).SingleLine()
-			}
-			if rate := formatByteRate(nic.TrafficBPS); nic.TrafficBPS >= 1024 && rate != "" {
-				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(healthColor).SingleLine()
+		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Grow(1).MinWidth(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, nic.HealthLabel).FontSize(fontCaption).TextColor(healthColor).SingleLine()
+				if nic.IPv4 != "" {
+					ui.Text(c, nic.IPv4).FontSize(fontCaption).TextColor(muted).SingleLine()
+				}
+			})
+			if rate := formatByteRate(nic.TrafficBPS); nic.TrafficBPS >= trafficMinBPSPhysical && rate != "" {
+				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(healthColor).SingleLine().Shrink(0)
 			}
 		})
 		if nic.CarriesDirect || nic.CarriesProxy {
