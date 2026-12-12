@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -15,6 +16,8 @@ const (
 	topoNodeDirect   = "mid:direct"
 	topoNodeVPNPref  = "mid:vpn:"
 	topoNodeNICPref  = "nic:"
+	topoGrpProgPref  = "grp:prog:"
+	topoGrpRulePref  = "grp:rule:"
 )
 
 // topoDragKind distinguishes draggable items on the interactive flow canvas.
@@ -102,16 +105,19 @@ func (d *TopologyDraft) SetRouteRuleTarget(id, targetID, targetName string) {
 
 // TopologyWorkbenchState owns interactive canvas UI state on App.
 type TopologyWorkbenchState struct {
-	SelectedNodeID string
-	DrawerOpen     bool
-	TraceInput     string
-	TraceLastInput string
-	TraceResult    *SimulationResult
-	DrawerFilter   string
-	QuickRuleInput string
-	QuickRuleMode  string // "proxy", "direct", or adapter ID
-	Draft          TopologyDraft
-	Anchors        map[string]topoAnchor
+	SelectedNodeID     string
+	SelectedGroupKey   string
+	DrawerGroupTarget  string // optional target node filter when opening rules/programs drawer from a sub-group
+	DrawerGroupLabel   string
+	DrawerOpen         bool
+	TraceInput         string
+	TraceLastInput     string
+	TraceResult        *SimulationResult
+	DrawerFilter       string
+	QuickRuleInput     string
+	QuickRuleMode      string // "proxy", "direct", or adapter ID
+	Draft              TopologyDraft
+	Anchors            map[string]topoAnchor
 }
 
 type topoAnchor struct {
@@ -130,6 +136,17 @@ type FlowChip struct {
 	Modified   bool
 }
 
+// FlowRuleGroup partitions source rules by their actual destination handler or
+// VPN tunnel so each destination renders its own labelled lane and dedicated curve.
+type FlowRuleGroup struct {
+	Key        string // anchor ID: grp:prog:<target> or grp:rule:<target>
+	TargetNode string
+	TargetName string
+	Kind       string // "proxy", "direct", "vpn"
+	Chips      []FlowChip
+	Modified   bool
+}
+
 // FlowVPNNode represents one live non-proxy VPN tunnel detected on the host.
 type FlowVPNNode struct {
 	ID          string
@@ -138,6 +155,7 @@ type FlowVPNNode struct {
 	IPv4        string
 	RouteCount  int
 	SampleCIDRs []string
+	TrafficBPS  float64
 }
 
 // FlowNICHealth classifies live reachability of a physical adapter.
@@ -169,6 +187,7 @@ type FlowNICNode struct {
 	CarriesProxy  bool
 	IsPrimary     bool
 	IsSecondary   bool
+	TrafficBPS    float64
 }
 
 // FlowEdge connects two node IDs across adjacent columns.
@@ -180,6 +199,7 @@ type FlowEdge struct {
 	Dashed      bool
 	Highlighted bool
 	Dimmed      bool
+	TrafficBPS  float64
 }
 
 // FlowGraph is the complete pure snapshot rendered by the 3-column topology canvas.
@@ -192,12 +212,15 @@ type FlowGraph struct {
 	ProxyEnabled       bool
 	ProxyOnline        bool
 	ProxyStatusLabel   string
+	ProxyTrafficBPS    float64
 	ProxyUplinkNICID   string
 	ProxyUplinkName    string
 	DirectNICID        string
 	DirectNICName      string
 	ProgramChips       []FlowChip
 	DomainAndRuleChips []FlowChip
+	ProgramGroups      []FlowRuleGroup
+	RuleGroups         []FlowRuleGroup
 	TotalPrograms      int
 	TotalRules         int
 	VPNs               []FlowVPNNode
@@ -461,10 +484,12 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			modified = override != prog.Mode
 		}
 		targetNode := topoNodeDirect
-		targetText := "直连"
-		if mode == "proxy" && proxyEnabled {
+		targetText := "系统直连"
+		if mode == "proxy" && proxyActiveFlow {
 			targetNode = topoNodeProxy
-			targetText = "代理"
+			targetText = "代理内核 (FlClash)"
+		} else if mode == "proxy" && proxyEnabled {
+			targetText = "系统直连（代理待生效）"
 		}
 		g.ProgramChips = append(g.ProgramChips, FlowChip{
 			ID:         prog.ID,
@@ -481,7 +506,6 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		if !dom.Enabled {
 			continue
 		}
-		g.TotalRules++
 		mode := dom.Mode
 		modified := false
 		if override, ok := a.topo.Draft.DomainModes[dom.ID]; ok {
@@ -489,10 +513,12 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			modified = override != dom.Mode
 		}
 		targetNode := topoNodeDirect
-		targetText := "直连"
-		if mode == "proxy" && proxyEnabled {
+		targetText := "系统直连"
+		if mode == "proxy" && proxyActiveFlow {
 			targetNode = topoNodeProxy
-			targetText = "代理"
+			targetText = "代理内核 (FlClash)"
+		} else if mode == "proxy" && proxyEnabled {
+			targetText = "系统直连（代理待生效）"
 		}
 		g.DomainAndRuleChips = append(g.DomainAndRuleChips, FlowChip{
 			ID:         dom.ID,
@@ -504,11 +530,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		})
 	}
 	for _, rr := range a.routeRules {
-		if !rr.Enabled {
-			continue
-		}
-		g.TotalRules++
-		if rr.BuiltIn {
+		if !rr.Enabled || rr.BuiltIn {
 			continue
 		}
 		targetID, targetName := rr.TargetID, rr.TargetName
@@ -518,11 +540,23 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			modified = targetID != rr.TargetID
 		}
 		targetNode := topoNodeDirect
-		if targetID != "" {
-			if ad, err := snapshot.Adapter(targetID); err == nil && adapterIsTunnel(ad) && ad.ID != proxyTunnelID {
-				targetNode = topoNodeVPNPref + targetID
-			} else if targetID != directID {
-				targetNode = topoNodeNICPref + targetID
+		targetText := "系统直连"
+		resolvedVPN := ""
+		resolvedVPNName := ""
+		for _, vpn := range g.VPNs {
+			if (targetID != "" && vpn.ID == targetID) || (targetName != "" && strings.EqualFold(vpn.Name, targetName)) {
+				resolvedVPN = vpn.NodeID
+				resolvedVPNName = vpn.Name
+				break
+			}
+		}
+		if resolvedVPN != "" {
+			targetNode = resolvedVPN
+			targetText = resolvedVPNName
+		} else if targetID != "" && targetID != directID {
+			if ad, err := snapshot.Adapter(targetID); err == nil && isPhysicalAdapter(ad) {
+				targetNode = topoNodeNICPref + ad.ID
+				targetText = a.displayAdapterName(ad.Name)
 			}
 		}
 		g.DomainAndRuleChips = append(g.DomainAndRuleChips, FlowChip{
@@ -530,75 +564,107 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			Kind:       topoDragRoute,
 			Label:      rr.Match,
 			TargetNode: targetNode,
-			TargetText: a.displayAdapterName(fallbackText(targetName, "主线路")),
+			TargetText: targetText,
 			Modified:   modified,
 		})
 	}
+	g.TotalRules = len(g.DomainAndRuleChips)
 
-	// Build Flow Edges (Column 1 -> Column 2, Column 2 -> Column 3).
+	g.ProgramGroups = buildFlowRuleGroups(topoGrpProgPref, g.ProgramChips)
+	g.RuleGroups = buildFlowRuleGroups(topoGrpRulePref, g.DomainAndRuleChips)
+
+	// Sample live per-interface throughput from Windows MIB_IF_ROW2 counters.
+	now := time.Now()
+	if proxyActiveFlow {
+		g.ProxyTrafficBPS = a.traffic.BPS(now, proxyTunnelID, trafficMinBPSTunnel)
+	}
+	vpnBPSByNode := make(map[string]float64, len(g.VPNs))
+	totalVPNBPS := 0.0
+	for i := range g.VPNs {
+		bps := a.traffic.BPS(now, g.VPNs[i].ID, trafficMinBPSTunnel)
+		g.VPNs[i].TrafficBPS = bps
+		vpnBPSByNode[g.VPNs[i].NodeID] = bps
+		totalVPNBPS += bps
+	}
+	nicBPSByNode := make(map[string]float64, len(g.NICs))
+	for i := range g.NICs {
+		bps := a.traffic.BPS(now, g.NICs[i].ID, trafficMinBPSPhysical)
+		g.NICs[i].TrafficBPS = bps
+		nicBPSByNode[g.NICs[i].NodeID] = bps
+	}
+	// Subtract overlay tunnels carried on DirectNIC so VPN-only traffic lights up
+	// the VPN curve without falsely animating "系统直连".
+	directOverlayBPS := totalVPNBPS
+	if proxyActiveFlow && g.ProxyUplinkNICID == g.DirectNICID {
+		directOverlayBPS += g.ProxyTrafficBPS
+	}
+	directNICBPS := nicBPSByNode[topoNodeNICPref+g.DirectNICID]
+	directBPS := directNICBPS - directOverlayBPS*1.12
+	if directBPS < trafficMinBPSPhysical {
+		directBPS = 0
+	}
+
+	targetTrafficBPS := func(targetNode string) float64 {
+		switch {
+		case targetNode == topoNodeProxy:
+			return g.ProxyTrafficBPS
+		case targetNode == topoNodeDirect:
+			return directBPS
+		case strings.HasPrefix(targetNode, topoNodeVPNPref):
+			return vpnBPSByNode[targetNode]
+		case strings.HasPrefix(targetNode, topoNodeNICPref):
+			return nicBPSByNode[targetNode]
+		default:
+			return 0
+		}
+	}
+
+	// Build Flow Edges (Column 1 -> Column 2/3, Column 2 -> Column 3).
 	draftEdge := a.topo.Draft.ModeOverride != "" || a.topo.Draft.ProxyCoreDisabled != nil || a.topo.Draft.ProxyUplinkNICID != "" || a.topo.Draft.PrimaryNICID != ""
 	// 1. Default traffic -> Proxy (only when TUN is actually online) or Direct
 	if proxyActiveFlow {
 		g.Edges = append(g.Edges, FlowEdge{
-			FromID: topoNodeDefault,
-			ToID:   topoNodeProxy,
-			Kind:   "proxy",
-			Label:  "智能分流",
-			Dashed: a.topo.Draft.ModeOverride != "" || a.topo.Draft.ProxyCoreDisabled != nil,
+			FromID:     topoNodeDefault,
+			ToID:       topoNodeProxy,
+			Kind:       "proxy",
+			Label:      "智能分流",
+			Dashed:     a.topo.Draft.ModeOverride != "" || a.topo.Draft.ProxyCoreDisabled != nil,
+			TrafficBPS: g.ProxyTrafficBPS,
 		})
 	} else {
 		g.Edges = append(g.Edges, FlowEdge{
-			FromID: topoNodeDefault,
-			ToID:   topoNodeDirect,
-			Kind:   "direct",
-			Label:  "系统直连",
-			Dashed: a.topo.Draft.ModeOverride != "" || a.topo.Draft.ProxyCoreDisabled != nil,
+			FromID:     topoNodeDefault,
+			ToID:       topoNodeDirect,
+			Kind:       "direct",
+			Label:      "系统直连",
+			Dashed:     a.topo.Draft.ModeOverride != "" || a.topo.Draft.ProxyCoreDisabled != nil,
+			TrafficBPS: directBPS,
 		})
 	}
 
-	// 2. Programs -> Direct / Proxy (summarized cleanly so wires stay crisp)
-	hasProgProxy, hasProgDirect := false, false
-	for _, ch := range g.ProgramChips {
-		if ch.TargetNode == topoNodeProxy {
-			hasProgProxy = true
-		} else {
-			hasProgDirect = true
-		}
-	}
-	if hasProgProxy && proxyActiveFlow {
-		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodePrograms, ToID: topoNodeProxy, Kind: "proxy", Dashed: len(a.topo.Draft.ProgramModes) > 0})
-	}
-	if hasProgDirect || (hasProgProxy && !proxyActiveFlow) {
-		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodePrograms, ToID: topoNodeDirect, Kind: "direct", Dashed: len(a.topo.Draft.ProgramModes) > 0})
+	// 2. Programs -> dedicated edge per actual destination group
+	for _, grp := range g.ProgramGroups {
+		g.Edges = append(g.Edges, FlowEdge{
+			FromID:     grp.Key,
+			ToID:       grp.TargetNode,
+			Kind:       grp.Kind,
+			Label:      fmt.Sprintf("%d", len(grp.Chips)),
+			Dashed:     grp.Modified,
+			TrafficBPS: targetTrafficBPS(grp.TargetNode),
+		})
 	}
 
-	// 3. Domain & Route Rules -> Direct / Proxy / VPNs
-	hasRuleProxy, hasRuleDirect := false, false
-	ruleVPNs := make(map[string]bool)
-	for _, ch := range g.DomainAndRuleChips {
-		switch {
-		case ch.TargetNode == topoNodeProxy:
-			hasRuleProxy = true
-		case strings.HasPrefix(ch.TargetNode, topoNodeVPNPref):
-			ruleVPNs[ch.TargetNode] = true
-		default:
-			hasRuleDirect = true
-		}
-	}
-	if hasRuleProxy && proxyActiveFlow {
-		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodeRules, ToID: topoNodeProxy, Kind: "proxy", Dashed: len(a.topo.Draft.DomainModes) > 0})
-	}
-	if hasRuleDirect || g.TotalRules > 0 {
-		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodeRules, ToID: topoNodeDirect, Kind: "direct", Dashed: len(a.topo.Draft.RouteRuleTargets) > 0})
-	}
-	for vpnNodeID := range ruleVPNs {
-		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodeRules, ToID: vpnNodeID, Kind: "vpn", Dashed: len(a.topo.Draft.RouteRuleTargets) > 0})
-	}
-	// VPNs also auto-capture matching traffic from default traffic.
-	for _, vpn := range g.VPNs {
-		if vpn.RouteCount > 0 && !ruleVPNs[vpn.NodeID] {
-			g.Edges = append(g.Edges, FlowEdge{FromID: topoNodeRules, ToID: vpn.NodeID, Kind: "vpn", Dashed: true})
-		}
+	// 3. Domain & Route Rules -> dedicated edge ONLY to actual destination groups
+	// (VPNs with no explicit user rules show their auto-captured subnets on the VPN card itself).
+	for _, grp := range g.RuleGroups {
+		g.Edges = append(g.Edges, FlowEdge{
+			FromID:     grp.Key,
+			ToID:       grp.TargetNode,
+			Kind:       grp.Kind,
+			Label:      fmt.Sprintf("%d", len(grp.Chips)),
+			Dashed:     grp.Modified,
+			TrafficBPS: targetTrafficBPS(grp.TargetNode),
+		})
 	}
 
 	// 4. Column 2 -> Column 3 (Handlers -> Physical NICs)
@@ -611,37 +677,154 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			edgeLabel = "自动切回主线路"
 			dashed = true
 		}
+		proxyEdgeBPS := g.ProxyTrafficBPS
+		if proxyEdgeBPS <= 0 && g.ProxyUplinkNICID != g.DirectNICID {
+			proxyEdgeBPS = nicBPSByNode[topoNodeNICPref+g.ProxyUplinkNICID]
+		}
 		g.Edges = append(g.Edges, FlowEdge{
-			FromID: topoNodeProxy,
-			ToID:   topoNodeNICPref + g.ProxyUplinkNICID,
-			Kind:   edgeKind,
-			Label:  edgeLabel,
-			Dashed: dashed,
+			FromID:     topoNodeProxy,
+			ToID:       topoNodeNICPref + g.ProxyUplinkNICID,
+			Kind:       edgeKind,
+			Label:      edgeLabel,
+			Dashed:     dashed,
+			TrafficBPS: proxyEdgeBPS,
 		})
 	}
 	if g.DirectNICID != "" {
 		g.Edges = append(g.Edges, FlowEdge{
-			FromID: topoNodeDirect,
-			ToID:   topoNodeNICPref + g.DirectNICID,
-			Kind:   "direct",
-			Label:  "主出口",
-			Dashed: a.topo.Draft.PrimaryNICID != "",
+			FromID:     topoNodeDirect,
+			ToID:       topoNodeNICPref + g.DirectNICID,
+			Kind:       "direct",
+			Label:      "主出口",
+			Dashed:     a.topo.Draft.PrimaryNICID != "",
+			TrafficBPS: directBPS,
 		})
 	}
 	for _, vpn := range g.VPNs {
 		if g.DirectNICID != "" {
 			g.Edges = append(g.Edges, FlowEdge{
-				FromID: vpn.NodeID,
-				ToID:   topoNodeNICPref + g.DirectNICID,
-				Kind:   "vpn",
-				Dashed: false,
+				FromID:     vpn.NodeID,
+				ToID:       topoNodeNICPref + g.DirectNICID,
+				Kind:       "vpn",
+				Dashed:     false,
+				TrafficBPS: vpn.TrafficBPS,
 			})
 		}
 	}
 
-	// Apply live path trace highlight if user typed a target in the tracer bar.
+	// Apply live path trace highlight if user typed a target in the tracer bar,
+	// otherwise highlight edges connected to the currently selected node or rule group.
 	a.applyTraceHighlight(&g, workingScheme)
+	a.applySelectionHighlight(&g)
 	return g
+}
+
+func buildFlowRuleGroups(prefix string, chips []FlowChip) []FlowRuleGroup {
+	if len(chips) == 0 {
+		return nil
+	}
+	byTarget := make(map[string]*FlowRuleGroup)
+	order := make([]string, 0, 4)
+	for _, ch := range chips {
+		grp, ok := byTarget[ch.TargetNode]
+		if !ok {
+			kind := "direct"
+			if ch.TargetNode == topoNodeProxy {
+				kind = "proxy"
+			} else if strings.HasPrefix(ch.TargetNode, topoNodeVPNPref) {
+				kind = "vpn"
+			}
+			grp = &FlowRuleGroup{
+				Key:        prefix + ch.TargetNode,
+				TargetNode: ch.TargetNode,
+				TargetName: fallbackText(ch.TargetText, "系统直连"),
+				Kind:       kind,
+			}
+			byTarget[ch.TargetNode] = grp
+			order = append(order, ch.TargetNode)
+		}
+		grp.Chips = append(grp.Chips, ch)
+		if ch.Modified {
+			grp.Modified = true
+		}
+	}
+	groups := make([]FlowRuleGroup, 0, len(order))
+	for _, target := range order {
+		groups = append(groups, *byTarget[target])
+	}
+	rank := func(grp FlowRuleGroup) int {
+		switch {
+		case grp.TargetNode == topoNodeProxy:
+			return 0
+		case grp.TargetNode == topoNodeDirect:
+			return 1
+		case strings.HasPrefix(grp.TargetNode, topoNodeVPNPref):
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		ri, rj := rank(groups[i]), rank(groups[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return groups[i].TargetName < groups[j].TargetName
+	})
+	return groups
+}
+
+// applySelectionHighlight dims unrelated edges when the user selects a specific
+// destination sub-group, tunnel, handler, or NIC so its path stands out clearly.
+func (a *App) applySelectionHighlight(g *FlowGraph) {
+	if g.TraceActive || !a.topo.DrawerOpen {
+		return
+	}
+	focus := a.topo.SelectedGroupKey
+	if focus == "" {
+		focus = a.topo.SelectedNodeID
+	}
+	if focus == "" {
+		return
+	}
+	matched := make([]bool, len(g.Edges))
+	anyMatch := false
+
+	// Collect directly incident edges and 2-hop continuation for selected sub-group or middle node.
+	var midFocus string
+	if strings.HasPrefix(focus, topoGrpProgPref) {
+		midFocus = strings.TrimPrefix(focus, topoGrpProgPref)
+	} else if strings.HasPrefix(focus, topoGrpRulePref) {
+		midFocus = strings.TrimPrefix(focus, topoGrpRulePref)
+	}
+
+	for i, e := range g.Edges {
+		hit := false
+		switch {
+		case focus == topoNodePrograms:
+			hit = strings.HasPrefix(e.FromID, topoGrpProgPref)
+		case focus == topoNodeRules:
+			hit = strings.HasPrefix(e.FromID, topoGrpRulePref)
+		case midFocus != "":
+			hit = e.FromID == focus || e.FromID == midFocus
+		default:
+			hit = e.FromID == focus || e.ToID == focus
+		}
+		if hit {
+			matched[i] = true
+			anyMatch = true
+		}
+	}
+	if !anyMatch {
+		return
+	}
+	for i := range g.Edges {
+		if matched[i] {
+			g.Edges[i].Highlighted = true
+		} else {
+			g.Edges[i].Dimmed = true
+		}
+	}
 }
 
 func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
@@ -709,9 +892,21 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 
 	matchedFirst := false
 	matchedSecond := false
+	srcEdgeMatch := func(fromID string) bool {
+		if fromID == srcNode {
+			return true
+		}
+		if srcNode == topoNodePrograms && strings.HasPrefix(fromID, topoGrpProgPref) {
+			return true
+		}
+		if srcNode == topoNodeRules && strings.HasPrefix(fromID, topoGrpRulePref) {
+			return true
+		}
+		return false
+	}
 	for i := range g.Edges {
 		e := &g.Edges[i]
-		if e.FromID == srcNode && e.ToID == midNode {
+		if srcEdgeMatch(e.FromID) && e.ToID == midNode {
 			e.Highlighted = true
 			matchedFirst = true
 		} else if e.FromID == midNode && e.ToID == nicNode {

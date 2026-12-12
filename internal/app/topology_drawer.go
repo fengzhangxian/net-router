@@ -152,6 +152,9 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 	})
 
 	drawerSectionLabel(c, "已有程序规则")
+	if a.topo.DrawerGroupTarget != "" {
+		a.drawerGroupFilterPill(c)
+	}
 	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选程序").Placeholder("搜索程序名…").FillWidth()
 
 	filter := strings.ToLower(strings.TrimSpace(a.topo.DrawerFilter))
@@ -161,12 +164,18 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 		if filter != "" && !strings.Contains(strings.ToLower(prog.Process), filter) {
 			continue
 		}
-		shown++
 		effectiveMode := prog.Mode
 		if ov, ok := a.topo.Draft.ProgramModes[prog.ID]; ok {
 			effectiveMode = ov
 		}
 		isProxy := effectiveMode == "proxy"
+		if a.topo.DrawerGroupTarget != "" {
+			wantProxy := a.topo.DrawerGroupTarget == topoNodeProxy
+			if isProxy != wantProxy {
+				continue
+			}
+		}
+		shown++
 		ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
 			dotColor := blue
 			if isProxy {
@@ -222,13 +231,25 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 	})
 
 	drawerSectionLabel(c, "域名与网段规则")
+	if a.topo.DrawerGroupTarget != "" {
+		a.drawerGroupFilterPill(c)
+	}
 	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选规则").Placeholder("搜索域名或网段…").FillWidth()
 	filter := strings.ToLower(strings.TrimSpace(a.topo.DrawerFilter))
 	shown := 0
 
+	// Build a quick lookup of rule chip -> resolved target node so sub-group filtering matches the canvas 1:1.
+	chipTargetByID := make(map[string]string, len(graph.DomainAndRuleChips))
+	for _, ch := range graph.DomainAndRuleChips {
+		chipTargetByID[ch.ID] = ch.TargetNode
+	}
+
 	for _, dom := range a.domainRules {
 		dom := dom
 		if filter != "" && !strings.Contains(strings.ToLower(dom.Target), filter) {
+			continue
+		}
+		if a.topo.DrawerGroupTarget != "" && chipTargetByID[dom.ID] != a.topo.DrawerGroupTarget {
 			continue
 		}
 		shown++
@@ -265,7 +286,13 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 
 	for _, rr := range a.routeRules {
 		rr := rr
+		if rr.BuiltIn {
+			continue
+		}
 		if filter != "" && !strings.Contains(strings.ToLower(rr.Match+rr.TargetName), filter) {
+			continue
+		}
+		if a.topo.DrawerGroupTarget != "" && chipTargetByID[rr.ID] != a.topo.DrawerGroupTarget {
 			continue
 		}
 		shown++
@@ -273,15 +300,17 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 		if ov, ok := a.topo.Draft.RouteRuleTargets[rr.ID]; ok {
 			targetName = ov.Name
 		}
+		dotCol := topoFlowColor("direct")
+		if strings.HasPrefix(chipTargetByID[rr.ID], topoNodeVPNPref) {
+			dotCol = topoFlowColor("vpn")
+		}
 		ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(6, 6).Radius(3).Background(cyan).Shrink(0)
+			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 			ui.Text(c, rr.Match).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(rr.Match)
 			ui.Text(c, a.displayAdapterName(fallbackText(targetName, "主线路"))).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
-			if !rr.BuiltIn {
-				iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
-					a.removeRouteRuleByID(rr.ID)
-				})
-			}
+			iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
+				a.removeRouteRuleByID(rr.ID)
+			})
 		})
 	}
 	if shown == 0 {
@@ -399,6 +428,36 @@ func (a *App) drawerVPNNode(c *ui.Context, graph FlowGraph, vpnID string) {
 			}
 		})
 	}
+	var assigned []FlowChip
+	for _, grp := range graph.RuleGroups {
+		if grp.TargetNode == found.NodeID {
+			assigned = grp.Chips
+			break
+		}
+	}
+	if len(assigned) > 0 {
+		drawerSectionLabel(c, fmt.Sprintf("指定走此隧道的自定义规则 (%d)", len(assigned)))
+		ui.Column(c).FillWidth().Gap(5).Children(func() {
+			for _, ch := range assigned {
+				ui.Row(c).FillWidth().Padding(6, 10).Gap(6).Radius(8).Background(raised).Border(1, topoFlowColor("vpn").Alpha(0.32)).AlignItems(ui.Center).Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(topoFlowColor("vpn")).Shrink(0)
+					ui.Text(c, ch.Label).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Selectable().Tooltip(ch.Label)
+				})
+			}
+		})
+	}
+}
+
+func (a *App) drawerGroupFilterPill(c *ui.Context) {
+	ui.Row(c).FillWidth().Padding(6, 10).Gap(8).Radius(8).
+		Background(teal.Alpha(0.10)).Border(1, teal.Alpha(0.32)).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "仅看去向："+fallbackText(a.topo.DrawerGroupLabel, a.topo.DrawerGroupTarget)).FontSize(fontCaption).TextColor(teal).Grow(1).MinWidth(0).SingleLine()
+		ui.Button(c, "显示全部").Height(22).Radius(6).Shrink(0).OnClick(func() {
+			a.topo.SelectedGroupKey = ""
+			a.topo.DrawerGroupTarget = ""
+			a.topo.DrawerGroupLabel = ""
+		})
+	})
 }
 
 func (a *App) drawerNICNode(c *ui.Context, graph FlowGraph, nicID string) {

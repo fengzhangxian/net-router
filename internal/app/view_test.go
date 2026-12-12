@@ -136,12 +136,40 @@ func TestSidebarKeepsBottomInfoAlignedOnTallWindows(t *testing.T) {
 	}
 }
 
-func TestTopologyLegendNarrowLayout(t *testing.T) {
-	for _, width := range []int{800, 899, 900, 1179, 1180, 1440} {
+func TestDiagnosticsPageRemovesLiveTabAndFillsTimelineHeight(t *testing.T) {
+	for _, size := range [][2]int{{800, 560}, {1180, 820}, {1440, 900}} {
 		a := newAcceptanceApp(t)
 		a.page = pageDiagnostics
-		a.diagTab = diagTabLive
-		tester := ui.NewTester(a.view, width, 820)
+		a.diagTab = diagTabTimeline
+		tester := ui.NewTester(a.view, size[0], size[1])
+		texts := strings.Join(tester.Texts(), "\n")
+		if strings.Contains(texts, "实时连接") {
+			t.Fatalf("%dx%d diagnostics page must not show removed 实时连接 tab", size[0], size[1])
+		}
+		for _, want := range []string{"网络诊断", "恢复时间线", "网络恢复时间线"} {
+			if !strings.Contains(texts, want) {
+				t.Fatalf("%dx%d diagnostics timeline missing %q", size[0], size[1], want)
+			}
+		}
+		panelBox, ok := tester.Find("网络恢复时间线面板")
+		if !ok {
+			t.Fatalf("%dx%d missing full-height timeline panel", size[0], size[1])
+		}
+		// Full-height timeline panel should stretch cleanly to the bottom padding area.
+		if panelBox.H < float32(size[1])-240 {
+			t.Fatalf("%dx%d timeline panel did not fill viewport height: H=%.1f", size[0], size[1], panelBox.H)
+		}
+	}
+}
+
+func TestTopologyLegendNarrowLayout(t *testing.T) {
+	for _, width := range []int{800, 899, 900, 1179, 1180, 1440} {
+		tester := ui.NewTester(func(c *ui.Context) {
+			c.SetTheme(appTheme())
+			ui.Column(c).Fill().Padding(16).Children(func() {
+				topologyLegend(c, 12, 1, 2)
+			})
+		}, width, 240)
 		labels := []string{"拓扑图例：程序", "拓扑图例：规则", "拓扑图例：出口", "拓扑图例：目标", "拓扑条目统计"}
 		var boxes []ui.Rect
 		for _, label := range labels {

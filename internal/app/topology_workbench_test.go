@@ -220,3 +220,176 @@ func TestBuildFlowGraphShowsDirectFlowWhenProxyTUNOff(t *testing.T) {
 		t.Fatalf("expected default traffic to flow into direct when TUN is off, edges=%+v", g.Edges)
 	}
 }
+
+func TestBuildFlowGraphGroupsRulesByDestinationWithoutFakeVPNEdges(t *testing.T) {
+	a := newAcceptanceApp(t)
+	a.snapshot.Adapters = append(a.snapshot.Adapters,
+		network.Adapter{
+			ID: "vpn-ovpn", Name: "OpenVPN Data Channel Offload", Kind: "Tunnel", Tunnel: true, Up: true,
+			Addresses: []string{"10.8.0.11/24"},
+		},
+		network.Adapter{
+			ID: "vpn-idle", Name: "NodeBabyLink", Kind: "Tunnel", Tunnel: true, Up: true,
+			Addresses: []string{"10.222.222.1/24"},
+		},
+	)
+	a.snapshot.Routes = append(a.snapshot.Routes,
+		network.Route{InterfaceID: "vpn-ovpn", InterfaceName: "OpenVPN Data Channel Offload", Prefix: "10.80.0.0/16", NextHop: "10.8.0.1", Metric: 5},
+		network.Route{InterfaceID: "vpn-idle", InterfaceName: "NodeBabyLink", Prefix: "10.222.222.0/24", NextHop: "10.222.222.1", Metric: 5},
+	)
+	a.routeRules = append(a.routeRules, RouteRule{
+		ID: "rr-ovpn-1", Match: "10.80.0.18", TargetID: "vpn-ovpn", TargetName: "OpenVPN Data Channel Offload", Enabled: true,
+	})
+
+	g := a.BuildFlowGraph()
+	groupTotal := 0
+	foundDirectGrp, foundOVPNGrp := false, false
+	for _, grp := range g.RuleGroups {
+		groupTotal += len(grp.Chips)
+		if grp.TargetNode == topoNodeDirect {
+			foundDirectGrp = true
+		}
+		if grp.TargetNode == topoNodeVPNPref+"vpn-ovpn" {
+			foundOVPNGrp = true
+		}
+		if grp.TargetNode == topoNodeVPNPref+"vpn-idle" {
+			t.Fatalf("unexpected rule group for VPN with zero user rules: %+v", grp)
+		}
+	}
+	if !foundDirectGrp || !foundOVPNGrp {
+		t.Fatalf("expected separate direct and OpenVPN rule groups, got %+v", g.RuleGroups)
+	}
+	if groupTotal != g.TotalRules {
+		t.Fatalf("sum of rule group chips (%d) != TotalRules (%d)", groupTotal, g.TotalRules)
+	}
+
+	// Ensure NO fake edge connects any rule group to NodeBabyLink (0 user rules).
+	ovpnEdgeFound := false
+	for _, e := range g.Edges {
+		if strings.HasPrefix(e.FromID, topoGrpRulePref) && e.ToID == topoNodeVPNPref+"vpn-idle" {
+			t.Fatalf("must not draw fake rule edge to unrelated VPN: %+v", e)
+		}
+		if e.FromID == topoGrpRulePref+topoNodeVPNPref+"vpn-ovpn" && e.ToID == topoNodeVPNPref+"vpn-ovpn" && e.Kind == "vpn" {
+			ovpnEdgeFound = true
+		}
+	}
+	if !ovpnEdgeFound {
+		t.Fatalf("expected dedicated edge from OpenVPN rule sub-group to OpenVPN node, edges=%+v", g.Edges)
+	}
+
+	// Selecting the OpenVPN rule sub-group highlights its 2-hop path and renders filtered drawer.
+	var ovpnGrp FlowRuleGroup
+	for _, grp := range g.RuleGroups {
+		if grp.TargetNode == topoNodeVPNPref+"vpn-ovpn" {
+			ovpnGrp = grp
+		}
+	}
+	a.selectTopoRuleGroup(topoNodeRules, ovpnGrp)
+	gFocused := a.BuildFlowGraph()
+	highlighted, dimmed := 0, 0
+	for _, e := range gFocused.Edges {
+		if e.Highlighted {
+			highlighted++
+		}
+		if e.Dimmed {
+			dimmed++
+		}
+	}
+	if highlighted < 2 || dimmed == 0 {
+		t.Fatalf("expected selected rule group to highlight its 2-hop path and dim others: highlighted=%d dimmed=%d", highlighted, dimmed)
+	}
+
+	a.page = pageTopology
+	tester := ui.NewTester(a.view, 1280, 820)
+	texts := strings.Join(tester.Texts(), "\n")
+	for _, want := range []string{"→ OpenVPN Data Channel Offload", "→ 系统直连", "10.80.0.18", "仅看去向：OpenVPN Data Channel Offload"} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("topology workbench missing %q in:\n%s", want, texts)
+		}
+	}
+}
+
+func TestInterfaceTrafficTrackerAndEdgeFlowAttribution(t *testing.T) {
+	a := newAcceptanceApp(t)
+	a.snapshot.Adapters = append(a.snapshot.Adapters,
+		network.Adapter{
+			ID: "tun-proxy", Name: "FlClash", Kind: "Tunnel", Tunnel: true, Up: true,
+			Addresses: []string{"198.18.0.1/30"},
+		},
+		network.Adapter{
+			ID: "vpn-ovpn", Name: "OpenVPN Data Channel Offload", Kind: "Tunnel", Tunnel: true, Up: true,
+			Addresses: []string{"10.8.0.11/24"},
+		},
+	)
+	a.snapshot.Routes = append(a.snapshot.Routes,
+		network.Route{InterfaceID: "vpn-ovpn", InterfaceName: "OpenVPN Data Channel Offload", Prefix: "10.80.0.0/16", NextHop: "10.8.0.1", Metric: 5},
+	)
+	a.routeRules = append(a.routeRules, RouteRule{
+		ID: "rr-ovpn-live", Match: "10.80.0.18", TargetID: "vpn-ovpn", TargetName: "OpenVPN Data Channel Offload", Enabled: true,
+	})
+	a.envProbe = ProxyEnvironmentProbe{ExecutablePath: `C:\FlClash.exe`, ControllerOK: true, ProbedAt: time.Now()}
+
+	now := time.Now()
+	wiredID := a.snapshot.Adapters[0].ID
+	wifiID := a.snapshot.Adapters[1].ID
+
+	// Seed initial counters: first observation must report zero traffic.
+	a.traffic.Observe(now.Add(-2*time.Second), map[string]uint64{
+		wiredID:    1_000_000,
+		wifiID:     2_000_000,
+		"tun-proxy": 500_000,
+		"vpn-ovpn":  300_000,
+	})
+	if a.traffic.HasActiveFlow(now) {
+		t.Fatal("first traffic observation must not fabricate active flow")
+	}
+
+	// Simulate 1s of real OpenVPN traffic (100 KB/s) carried over wired NIC (108 KB/s)
+	// plus 50 KB/s FlClash proxy traffic over Wi-Fi, with zero extra direct traffic.
+	a.traffic.Observe(now.Add(-1*time.Second), map[string]uint64{
+		wiredID:     1_000_000 + 108*1024,
+		wifiID:      2_000_000 + 54*1024,
+		"tun-proxy": 500_000 + 50*1024,
+		"vpn-ovpn":  300_000 + 100*1024,
+	})
+	if !a.traffic.HasActiveFlow(now) {
+		t.Fatal("expected HasActiveFlow=true after real byte delta")
+	}
+
+	g := a.BuildFlowGraph()
+	var proxyEdgeBPS, vpnRuleEdgeBPS, vpnNICEdgeBPS, directEdgeBPS float64
+	for _, e := range g.Edges {
+		switch {
+		case e.FromID == topoNodeDefault && e.ToID == topoNodeProxy:
+			proxyEdgeBPS = e.TrafficBPS
+		case e.FromID == topoGrpRulePref+topoNodeVPNPref+"vpn-ovpn" && e.ToID == topoNodeVPNPref+"vpn-ovpn":
+			vpnRuleEdgeBPS = e.TrafficBPS
+		case e.FromID == topoNodeVPNPref+"vpn-ovpn" && e.ToID == topoNodeNICPref+wiredID:
+			vpnNICEdgeBPS = e.TrafficBPS
+		case e.FromID == topoNodeDirect && e.ToID == topoNodeNICPref+wiredID:
+			directEdgeBPS = e.TrafficBPS
+		}
+	}
+	if proxyEdgeBPS <= 0 {
+		t.Fatalf("expected active proxy traffic on default->proxy edge, got %v", proxyEdgeBPS)
+	}
+	if vpnRuleEdgeBPS <= 0 || vpnNICEdgeBPS <= 0 {
+		t.Fatalf("expected active VPN traffic on both VPN rule & NIC edges, got rule=%v nic=%v", vpnRuleEdgeBPS, vpnNICEdgeBPS)
+	}
+	if directEdgeBPS != 0 {
+		t.Fatalf("VPN-only traffic on wired NIC should not falsely animate direct edge, got %v", directEdgeBPS)
+	}
+
+	// Verify cubicBezierPoint endpoints and midpoint.
+	x0, y0 := cubicBezierPoint(10, 20, 50, 20, 70, 80, 110, 80, 0)
+	x1, y1 := cubicBezierPoint(10, 20, 50, 20, 70, 80, 110, 80, 1)
+	xm, ym := cubicBezierPoint(10, 20, 50, 20, 70, 80, 110, 80, 0.5)
+	if x0 != 10 || y0 != 20 || x1 != 110 || y1 != 80 || xm != 60 || ym != 50 {
+		t.Fatalf("unexpected bezier evaluation: start=(%v,%v) mid=(%v,%v) end=(%v,%v)", x0, y0, xm, ym, x1, y1)
+	}
+
+	// Verify active hold expires cleanly back to idle when traffic stops.
+	if a.traffic.HasActiveFlow(now.Add(trafficActiveHold + 2*time.Second)) {
+		t.Fatal("traffic flow should return to idle after hold window expires")
+	}
+}

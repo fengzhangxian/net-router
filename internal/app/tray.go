@@ -14,6 +14,7 @@ func (a *App) showWindow() {
 	if a.win.IsMinimized() {
 		a.win.Restore()
 	}
+	a.windowHidden.Store(false)
 	a.win.Show()
 	a.win.Focus()
 }
@@ -59,6 +60,7 @@ func (a *App) startTray() error {
 	a.win.OnClose(func(event *mygo.CloseEvent) {
 		if !a.isQuitting() && a.tray != nil {
 			event.PreventDefault()
+			a.windowHidden.Store(true)
 			a.win.Hide()
 		}
 	})

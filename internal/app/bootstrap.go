@@ -374,6 +374,7 @@ func Run() {
 		setHighContrastRendering(savedSettings.HighContrastBackground)
 	}
 	startHidden := shouldStartHidden(*trayOnly, *elevated, savedSettings)
+	app.windowHidden.Store(startHidden)
 	logging.AppendRuntimeLog(*dataDir, fmt.Sprintf("窗口启动模式：tray=%t elevated=%t silentStart=%t startHidden=%t", *trayOnly, *elevated, savedSettings.SilentStart, startHidden))
 	savedWindow := WindowState{
 		X: savedSettings.WindowX, Y: savedSettings.WindowY,
@@ -444,10 +445,11 @@ func Run() {
 		})
 		if err := app.startTray(); err != nil {
 			app.status = "托盘初始化失败：" + err.Error()
+			app.windowHidden.Store(false)
 			app.win.Show()
 		}
 		app.startInstanceSignalMonitor()
-		app.startTopologyWatch()
+		app.startTrafficMonitor()
 		app.startRouteWatch()
 		app.refresh()
 		// The login task is only one way to open the application. A manual

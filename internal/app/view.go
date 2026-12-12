@@ -173,14 +173,13 @@ func (a *App) pageBody(c *ui.Context, settingsIssues []settingsIssue) {
 
 const (
 	diagTabCheck    = 0
-	diagTabLive     = 1
-	diagTabTimeline = 2
+	diagTabTimeline = 1
 )
 
-var diagTabTitles = []string{"网络诊断", "实时连接", "恢复时间线"}
+var diagTabTitles = []string{"网络诊断", "恢复时间线"}
 
-// unifiedDiagnosticsPage combines active diagnostics, live FlClash connection
-// routing table, and the auto-recovery event timeline under one clean header.
+// unifiedDiagnosticsPage combines active diagnostics and the full-height
+// auto-recovery event timeline under one clean header.
 func (a *App) unifiedDiagnosticsPage(c *ui.Context) {
 	if a.diagTab < 0 || a.diagTab >= len(diagTabTitles) {
 		a.diagTab = diagTabCheck
@@ -196,9 +195,6 @@ func (a *App) unifiedDiagnosticsPage(c *ui.Context) {
 				}
 				btn.OnClick(func() {
 					a.diagTab = idx
-					if idx == diagTabLive && !a.proxyCoreDisabled && a.proxyTunnelUp() {
-						a.refreshTopology()
-					}
 				})
 			}
 		})
@@ -207,12 +203,8 @@ func (a *App) unifiedDiagnosticsPage(c *ui.Context) {
 			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("网络诊断滚动区").Children(func() {
 				a.networkDiagnostics(c)
 			})
-		case diagTabLive:
-			a.diagnostics(c)
 		case diagTabTimeline:
-			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("恢复时间线滚动区").Children(func() {
-				a.networkTimelineCard(c)
-			})
+			a.networkTimelinePanel(c)
 		}
 	})
 }

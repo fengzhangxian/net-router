@@ -516,7 +516,7 @@ func pageSubtitle(page int) string {
 	return ""
 }
 
-// switchPage 切换页面，并在进入路由分析时刷新拓扑。
+// switchPage 切换页面并重置页面滚动位置。
 func (a *App) switchPage(index int) {
 	if index == a.page {
 		return
@@ -524,12 +524,6 @@ func (a *App) switchPage(index int) {
 	a.page = index
 	a.activePage.Store(int32(index))
 	a.pageScroll.Y = 0
-	if index == pageDiagnostics {
-		a.topologyScroll.Y = 0
-		if !a.proxyCoreDisabled && a.proxyTunnelUp() {
-			a.refreshTopology()
-		}
-	}
 }
 
 // bindShortcuts 提供 Ctrl+1..9 切换页面与 F5 刷新，提升键盘操作效率。

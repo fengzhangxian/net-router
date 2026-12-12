@@ -46,9 +46,13 @@ type App struct {
 	backups                     []Backup
 	page                        int
 	activePage                  atomic.Int32
+	windowHidden                atomic.Bool
 	settingsTab                 int
 	diagTab                     int
 	topo                        TopologyWorkbenchState
+	traffic                     interfaceTrafficTracker
+	trafficWatch                bool
+	trafficWatchMu              sync.Mutex
 	lastSwitchDuration          time.Duration
 	busy                        bool
 	status                      string
@@ -594,6 +598,7 @@ func (a *App) captureForegroundProgram() {
 	a.capturingWindow = true
 	a.status = "窗口识别将在 3 秒后捕获；请切换到目标程序"
 	if a.win != nil {
+		a.windowHidden.Store(true)
 		a.win.Hide()
 	}
 	go func() {
@@ -605,6 +610,7 @@ func (a *App) captureForegroundProgram() {
 		a.postUI(func() {
 			a.capturingWindow = false
 			if a.win != nil {
+				a.windowHidden.Store(false)
 				a.win.Show()
 				a.win.Focus()
 			}
