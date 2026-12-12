@@ -23,6 +23,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 	"gopkg.in/yaml.v3"
 	"net-router/internal/logging"
+	"net-router/internal/network"
 	"net-router/internal/storage"
 )
 
@@ -50,10 +51,33 @@ type flClashPreferences struct {
 }
 
 type flClashFlutterConfig struct {
+	CurrentProfileID json.RawMessage `json:"currentProfileId"`
 	PatchClashConfig struct {
 		ExternalController string `json:"external-controller"`
 		Secret             string `json:"secret"`
+		InterfaceNameMode  string `json:"interface-name-mode"`
+		InterfaceName      string `json:"interface-name"`
 	} `json:"patchClashConfig"`
+}
+
+// parseFlClashProfileID extracts currentProfileId whether FlClash stored it as
+// a JSON integer (Snowflake ID, e.g. 377137777185132544) or a JSON string.
+func parseFlClashProfileID(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var num json.Number
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&num) == nil {
+		return strings.TrimSpace(num.String())
+	}
+	return ""
 }
 
 type flClashExpectedRuntime struct {
@@ -325,6 +349,122 @@ func discoverFlClashController(proxyDataDir string) (flClashController, error) {
 		baseURL: baseURL,
 		secret:  strings.TrimSpace(config.PatchClashConfig.Secret),
 	}, nil
+}
+
+// discoverFlClashActiveProfile locates the active local profile YAML of an
+// installed Clash/FlClash client so first-time setup requires zero manual input.
+func discoverFlClashActiveProfile(proxyDataDir string) string {
+	for _, prefPath := range flClashPreferencesCandidates(proxyDataDir) {
+		raw, err := os.ReadFile(prefPath)
+		if err != nil {
+			continue
+		}
+		var preferences flClashPreferences
+		if json.Unmarshal(raw, &preferences) != nil || strings.TrimSpace(preferences.FlutterConfig) == "" {
+			continue
+		}
+		var config flClashFlutterConfig
+		if json.Unmarshal([]byte(preferences.FlutterConfig), &config) != nil {
+			continue
+		}
+		baseDir := filepath.Dir(prefPath)
+		if id := parseFlClashProfileID(config.CurrentProfileID); id != "" {
+			for _, ext := range []string{".yaml", ".yml"} {
+				cand := filepath.Join(baseDir, "profiles", id+ext)
+				if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() && info.Size() > 0 {
+					return cand
+				}
+			}
+		}
+		fallback := filepath.Join(baseDir, "config.yaml")
+		if info, statErr := os.Stat(fallback); statErr == nil && !info.IsDir() && info.Size() > 0 {
+			return fallback
+		}
+	}
+	return ""
+}
+
+// healStaleFlClashInterfacePreference clears a stale or disconnected custom
+// outbound adapter (such as "WLAN" carried over from a laptop or unplugged USB
+// Wi-Fi) in FlClash's shared_preferences.json while another physical adapter is
+// actively online, so FlClash never locks itself to an offline/missing NIC.
+func healStaleFlClashInterfacePreference(proxyDataDir string, snapshot network.Snapshot) (bool, string) {
+	hasOnlinePhysical := false
+	for _, adapter := range snapshot.Adapters {
+		if adapter.Up && isPhysicalAdapter(adapter) {
+			hasOnlinePhysical = true
+			break
+		}
+	}
+	if !hasOnlinePhysical {
+		return false, ""
+	}
+	for _, prefPath := range flClashPreferencesCandidates(proxyDataDir) {
+		healed, staleName := healStaleFlClashInterfacePreferenceFile(prefPath, snapshot)
+		if healed {
+			return true, staleName
+		}
+	}
+	return false, ""
+}
+
+func healStaleFlClashInterfacePreferenceFile(prefPath string, snapshot network.Snapshot) (bool, string) {
+	raw, err := os.ReadFile(prefPath)
+	if err != nil {
+		return false, ""
+	}
+	var prefs map[string]any
+	prefsDec := json.NewDecoder(bytes.NewReader(raw))
+	prefsDec.UseNumber()
+	if prefsDec.Decode(&prefs) != nil {
+		return false, ""
+	}
+	cfgRaw, ok := prefs["flutter.config"].(string)
+	if !ok || strings.TrimSpace(cfgRaw) == "" {
+		return false, ""
+	}
+	var cfg map[string]any
+	cfgDec := json.NewDecoder(strings.NewReader(cfgRaw))
+	cfgDec.UseNumber()
+	if cfgDec.Decode(&cfg) != nil {
+		return false, ""
+	}
+	patch, ok := cfg["patchClashConfig"].(map[string]any)
+	if !ok {
+		return false, ""
+	}
+	mode, _ := patch["interface-name-mode"].(string)
+	pinned, _ := patch["interface-name"].(string)
+	pinned = strings.TrimSpace(pinned)
+	if !strings.EqualFold(strings.TrimSpace(mode), "custom") || pinned == "" {
+		return false, ""
+	}
+	// Keep custom binding only when that exact adapter is currently online.
+	for _, adapter := range snapshot.Adapters {
+		if adapter.Up && strings.EqualFold(strings.TrimSpace(adapter.Name), pinned) {
+			return false, ""
+		}
+	}
+	patch["interface-name-mode"] = "clear"
+	patch["interface-name"] = ""
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return false, ""
+	}
+	prefs["flutter.config"] = string(cfgBytes)
+	outBytes, err := json.Marshal(prefs)
+	if err != nil {
+		return false, ""
+	}
+	tmpPath := prefPath + ".netrouter.tmp"
+	if err := os.WriteFile(tmpPath, outBytes, 0600); err != nil {
+		return false, ""
+	}
+	if err := os.Rename(tmpPath, prefPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return false, ""
+	}
+	return true, pinned
 }
 
 func normalizeLoopbackController(value string) (string, error) {

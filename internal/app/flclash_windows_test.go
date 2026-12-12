@@ -65,3 +65,13 @@ func TestResolveProxyEndpointsHandlesLiteralServerWithoutDNS(t *testing.T) {
 		t.Fatalf("literal proxy endpoint = %v", got)
 	}
 }
+
+func TestAddWifiNetworksExcludesAllActivePhysicalLANs(t *testing.T) {
+	snapshot := fixture()
+	snapshot.Adapters[0].Addresses = []string{"192.168.30.133/24"}
+	snapshot.Adapters[1].Addresses = []string{"192.168.0.41/24"}
+	got := addWifiNetworks(ProfileOptions{Wired: "Ethernet"}, snapshot)
+	if !strings.Contains(got.Exclusions, "192.168.30.0/24") || !strings.Contains(got.Exclusions, "192.168.0.0/24") {
+		t.Fatalf("expected both active physical LANs excluded, got %q", got.Exclusions)
+	}
+}

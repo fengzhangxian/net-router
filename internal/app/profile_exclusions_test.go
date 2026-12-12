@@ -78,3 +78,20 @@ func TestMergeTunnelExclusionsIncludesGatewayRoutedVPNSubnets(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeTunnelExclusionsIncludesVPNDNSServers(t *testing.T) {
+	snapshot := fixture()
+	snapshot.Adapters = append(snapshot.Adapters, network.Adapter{
+		ID: "ovpn1", Name: "OpenVPN", Kind: "Virtual", IfType: 53, Tunnel: true, Up: true,
+		DNS: []string{"10.80.0.2", "198.18.0.2", "127.0.0.1"},
+	})
+	got := mergeTunnelExclusions("", snapshot)
+	if !strings.Contains("\n"+got+"\n", "\n10.80.0.2/32\n") {
+		t.Fatalf("expected VPN DNS 10.80.0.2/32 excluded, got %q", got)
+	}
+	for _, unwanted := range []string{"198.18.0.2/32", "127.0.0.1/32"} {
+		if strings.Contains("\n"+got+"\n", "\n"+unwanted+"\n") {
+			t.Fatalf("unexpected %s in %q", unwanted, got)
+		}
+	}
+}

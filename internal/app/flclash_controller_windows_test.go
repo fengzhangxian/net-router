@@ -1012,3 +1012,62 @@ func TestApplyFlClashRuntimeRollbackRestoresDespiteDNSServfail(t *testing.T) {
 		t.Fatalf("rollback did not record active runtime: %+v err=%v", state, err)
 	}
 }
+
+func TestDiscoverFlClashActiveProfileAndHealStaleInterface(t *testing.T) {
+	proxyDir := t.TempDir()
+	profilesDir := filepath.Join(proxyDir, "profiles")
+	if err := os.MkdirAll(profilesDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := filepath.Join(profilesDir, "377137777185132544.yaml")
+	if err := os.WriteFile(profilePath, []byte("proxies: []\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Real FlClash stores currentProfileId as a 64-bit JSON integer (Snowflake ID).
+	prefs := `{"flutter.config":"{\"currentProfileId\":377137777185132544,\"patchClashConfig\":{\"external-controller\":\"127.0.0.1:9090\",\"secret\":\"top-secret\",\"interface-name-mode\":\"custom\",\"interface-name\":\"WLAN\"}}"}`
+	prefPath := filepath.Join(proxyDir, "shared_preferences.json")
+	if err := os.WriteFile(prefPath, []byte(prefs), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl, err := discoverFlClashController(proxyDir)
+	if err != nil || ctrl.secret != "top-secret" {
+		t.Fatalf("discoverFlClashController failed with numeric currentProfileId: ctrl=%+v err=%v", ctrl, err)
+	}
+	if got := discoverFlClashActiveProfile(proxyDir); got != profilePath {
+		t.Fatalf("discoverFlClashActiveProfile=%q, want %q", got, profilePath)
+	}
+
+	// Online WLAN should NOT be healed.
+	onlineDual := fixture()
+	if healed, _ := healStaleFlClashInterfacePreference(proxyDir, onlineDual); healed {
+		t.Fatal("should not heal when pinned WLAN is online")
+	}
+
+	// Disconnected WLAN while Ethernet is up SHOULD be healed to clear.
+	offlineWifi := fixture()
+	offlineWifi.Adapters[1].Up = false
+	healed, stale := healStaleFlClashInterfacePreference(proxyDir, offlineWifi)
+	if !healed || stale != "WLAN" {
+		t.Fatalf("expected stale WLAN healed, got healed=%t stale=%q", healed, stale)
+	}
+	raw, err := os.ReadFile(prefPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outer map[string]any
+	if err := json.Unmarshal(raw, &outer); err != nil {
+		t.Fatal(err)
+	}
+	var inner flClashFlutterConfig
+	if err := json.Unmarshal([]byte(outer["flutter.config"].(string)), &inner); err != nil {
+		t.Fatal(err)
+	}
+	if inner.PatchClashConfig.InterfaceNameMode != "clear" || inner.PatchClashConfig.InterfaceName != "" {
+		t.Fatalf("unexpected healed prefs: %+v", inner.PatchClashConfig)
+	}
+	// Verify 64-bit Snowflake currentProfileId survived round-trip with zero precision loss.
+	if got := parseFlClashProfileID(inner.CurrentProfileID); got != "377137777185132544" {
+		t.Fatalf("64-bit currentProfileId corrupted by heal: got %q", got)
+	}
+}

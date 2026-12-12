@@ -68,6 +68,24 @@ func mergeTunnelExclusions(configured string, snapshot network.Snapshot, managed
 			prefixes = append(prefixes, prefix.String())
 		}
 	}
+	// Also exclude IPv4 DNS servers advertised on active non-managed VPN tunnels
+	// so corporate/VPN internal DNS queries never loop into the proxy TUN.
+	for _, adapter := range snapshot.Adapters {
+		if !adapter.Up || !network.IsTunnel(adapter) || (len(managed) > 0 && managed[0] != nil && managed[0](adapter)) {
+			continue
+		}
+		for _, rawDNS := range adapter.DNS {
+			addr, err := netip.ParseAddr(strings.TrimSpace(rawDNS))
+			if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || managedTunnelFakeIPBlock.Contains(addr) {
+				continue
+			}
+			hostPrefix := netip.PrefixFrom(addr, 32).String()
+			if !seen[hostPrefix] {
+				seen[hostPrefix] = true
+				prefixes = append(prefixes, hostPrefix)
+			}
+		}
+	}
 	sort.Strings(prefixes)
 	return strings.Join(prefixes, "\n")
 }

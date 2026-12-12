@@ -329,8 +329,12 @@ func (a *App) refresh() {
 		networkPolicy, policyErr := a.routingPolicyStore.Load()
 		appSettings, settingsErr := a.appSettingsStore.Load()
 		var envProbe ProxyEnvironmentProbe
+		var discoveredProfile string
 		if settingsErr == nil {
 			envProbe = ProbeProxyEnvironment(a.engine.Store.Root, appSettings)
+			if !appSettings.ProxyCoreDisabled && (scheme == nil || len(schemeSubscriptionSources(*scheme, false)) == 0) {
+				discoveredProfile = discoverFlClashActiveProfile(appSettings.ProxyDataDirectory)
+			}
 		}
 		proxyGroups := loadProxyGroups(a.engine.Store.Root)
 		// Build the persisted editor base before touching the UI. A dirty draft
@@ -454,7 +458,10 @@ func (a *App) refresh() {
 				}
 				a.manualSingleNIC = false
 			} else {
-				if a.scheme.AutoAdaptNICs {
+				_, wiredExists := s.Adapter(a.scheme.WiredID)
+				_, wifiExists := s.Adapter(a.scheme.WifiID)
+				missingSavedAdapter := (a.scheme.WiredID != "" && wiredExists != nil) || (a.scheme.WifiID != "" && wifiExists != nil)
+				if a.scheme.AutoAdaptNICs || missingSavedAdapter {
 					adapted := resolveSchemeAdapters(*a.scheme, s)
 					if adapted.WiredName != "" {
 						a.wired = adapted.WiredName
@@ -464,7 +471,9 @@ func (a *App) refresh() {
 					} else {
 						a.wifi = ""
 					}
-					a.manualSingleNIC = false
+					if a.scheme.AutoAdaptNICs {
+						a.manualSingleNIC = false
+					}
 				} else if a.scheme.WifiID == "" && topo.HasSecondary {
 					a.manualSingleNIC = true
 				}
@@ -474,6 +483,17 @@ func (a *App) refresh() {
 				if strings.EqualFold(a.wifi, a.wired) {
 					a.wifi = ""
 				}
+			}
+			if discoveredProfile != "" && len(a.subscriptions) == 0 && strings.TrimSpace(a.source) == "" && strings.TrimSpace(a.subscriptionURL) == "" {
+				a.source = discoveredProfile
+				a.profileReady = true
+				a.subscriptions = normalizeSubscriptionSources([]SubscriptionSource{{
+					ID:            "auto-local-proxy-profile",
+					Name:          "本机代理配置（自动识别）",
+					ProfileSource: discoveredProfile,
+					Enabled:       true,
+					Priority:      1,
+				}})
 			}
 			if a.companyDNS == "" {
 				if wired, nicErr := a.named(a.wired); nicErr == nil {

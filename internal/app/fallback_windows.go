@@ -342,6 +342,16 @@ func resolveSchemeAdapters(scheme DesktopScheme, snapshot network.Snapshot) Desk
 	if scheme.AutoAdaptNICs {
 		scheme = adaptSchemeToTopology(scheme, snapshot)
 	}
+	// If a saved secondary NIC (e.g. WLAN from a laptop) does not exist at all
+	// on a single-NIC desktop while the primary line carries traffic, clear the
+	// ghost secondary binding automatically so no manual cleanup is needed.
+	if scheme.WifiID != "" && adapterCarriesTraffic(snapshot, scheme.WiredID) {
+		if _, err := snapshot.Adapter(scheme.WifiID); err != nil {
+			if DetectNetworkTopology(snapshot).Kind == EnvTopologySingleNIC {
+				scheme.WifiID, scheme.WifiName = "", ""
+			}
+		}
+	}
 	return scheme
 }
 

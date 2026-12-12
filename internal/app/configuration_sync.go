@@ -679,6 +679,9 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 							return nil
 						}
 						result.FlClashApplied = true
+						if healed, staleName := healStaleFlClashInterfacePreference(settings.ProxyDataDirectory, snapshot); healed {
+							result.Warnings = append(result.Warnings, "已自动清理代理客户端中本机不存在的旧出站网卡绑定："+staleName)
+						}
 						return nil
 					}); err != nil {
 						return err

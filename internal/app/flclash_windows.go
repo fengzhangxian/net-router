@@ -451,7 +451,12 @@ func addWifiNetworks(options ProfileOptions, snapshot network.Snapshot) ProfileO
 		seen[line] = true
 	}
 	for _, adapter := range snapshot.Adapters {
-		if adapter.Name != options.Wifi {
+		// Automatically exclude the private IPv4 LAN subnets of the configured
+		// Wi-Fi/wired lines as well as every active physical adapter so users
+		// never have to hand-type office or home LAN CIDRs (e.g. 192.168.30.0/24).
+		matchConfigured := (options.Wifi != "" && adapter.Name == options.Wifi) ||
+			(options.Wired != "" && adapter.Name == options.Wired)
+		if !matchConfigured && !(adapter.Up && isPhysicalAdapter(adapter)) {
 			continue
 		}
 		for _, address := range adapter.Addresses {
@@ -459,10 +464,10 @@ func addWifiNetworks(options ProfileOptions, snapshot network.Snapshot) ProfileO
 			if err != nil || !prefix.Addr().Is4() || !prefix.Addr().IsPrivate() {
 				continue
 			}
-			network := prefix.Masked().String()
-			if !seen[network] {
-				lines = append(lines, network)
-				seen[network] = true
+			netPrefix := prefix.Masked().String()
+			if !seen[netPrefix] {
+				lines = append(lines, netPrefix)
+				seen[netPrefix] = true
 			}
 		}
 	}
