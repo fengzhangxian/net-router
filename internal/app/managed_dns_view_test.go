@@ -133,7 +133,7 @@ func TestManagedDNSViewShowsNotListeningWarning(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("网络与 DNS"); err != nil {
+	if err := tester.Click("网络与备份"); err != nil {
 		t.Fatal(err)
 	}
 	texts := strings.Join(tester.Texts(), "\n")
@@ -168,7 +168,7 @@ func TestManagedDNSViewShowsListeningStatus(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("网络与 DNS"); err != nil {
+	if err := tester.Click("网络与备份"); err != nil {
 		t.Fatal(err)
 	}
 	texts := strings.Join(tester.Texts(), "\n")
@@ -198,7 +198,7 @@ func TestManagedDNSViewFailureSummary(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("网络与 DNS"); err != nil {
+	if err := tester.Click("网络与备份"); err != nil {
 		t.Fatal(err)
 	}
 	texts := strings.Join(tester.Texts(), "\n")

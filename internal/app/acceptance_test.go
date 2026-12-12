@@ -97,7 +97,7 @@ func TestAcceptanceEveryPageRendersOwnContent(t *testing.T) {
 	}{
 		{pageTopology, "默认全部流量"},
 		{pageDiagnostics, "网络诊断"},
-		{pageSettings, "启动与网卡"},
+		{pageSettings, "启动与线路"},
 		{pageAbout, "软件更新"},
 	}
 	rendered := make([]string, 0, len(cases))
@@ -136,8 +136,8 @@ func TestAcceptanceSettingsPageShowsPersistedValues(t *testing.T) {
 	}
 	joined := strings.Join(allTexts, "\n")
 	for _, want := range []string{
-		"配置备份与恢复", Version, "MyGo",
-		"代理程序路径", "自动应用时若代理程序未运行则自动启动",
+		"配置备份与恢复",
+		"应用方案时若代理程序未运行则自动启动",
 		"自动连接指定的无线网络", "开机自动连接的无线网络",
 	} {
 		if !strings.Contains(joined, want) {

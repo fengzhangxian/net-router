@@ -20,7 +20,7 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 	checks := []struct{ tab, text string }{
 		{"网络拓扑", "默认全部流量"},
 		{"诊断与日志", "运行诊断"},
-		{"设置", "启动与网卡"},
+		{"设置", "启动与线路"},
 		{"关于", "软件更新"},
 	}
 	for _, check := range checks {
@@ -221,40 +221,36 @@ func TestCompactChromeAndSettingsCardBounds(t *testing.T) {
 			}
 		}
 		tester := ui.NewTester(a.settings, width, 1800)
-		if _, ok := tester.Find("启动与网卡"); !ok {
+		if _, ok := tester.Find("启动与线路"); !ok {
 			t.Fatal("missing startup card on general tab")
 		}
 		a.settingsTab = settingsTabProxy
 		tester.Frame()
-		if _, ok := tester.Find("代理内核控制接口"); !ok {
+		if _, ok := tester.Find("代理内核联动"); !ok {
 			t.Fatal("missing controller card on proxy tab")
 		}
 		a.settingsTab = settingsTabNetwork
 		tester.Frame()
-		if _, ok := tester.Find("目标断线保护（实验性）"); !ok {
-			t.Fatal("missing guard on network tab")
+		if _, ok := tester.Find("保护与 DNS"); !ok {
+			t.Fatal("missing network protection card on network tab")
 		}
-		a.settingsTab = settingsTabAdvanced
-		tester.Frame()
 		if _, ok := tester.Find("配置备份与恢复"); !ok {
-			t.Fatal("missing backup card on advanced tab")
+			t.Fatal("missing backup card on network & backup tab")
 		}
 	}
 }
 
-func TestTargetGuardCheckboxPersistsDraft(t *testing.T) {
+func TestAutoFallbackCheckboxPersistsDraft(t *testing.T) {
 	a := newAcceptanceApp(t)
 	a.applyAppSettings(testSettingsBaseline())
 	tester := ui.NewTester(a.settingsNetworkCard, 520, 700)
 	for _, enabled := range []bool{true, false} {
-		if err := tester.Click("目标断线保护（实验性）"); err != nil {
+		if err := tester.Click("线路故障自动切换（假在线自动绕开）"); err != nil {
 			t.Fatal(err)
 		}
-		if a.targetGuard != enabled || !a.settingsDirty() {
+		if a.autoFallback != enabled || !a.settingsDirty() {
 			t.Fatal("checkbox did not change settings draft")
 		}
-		// Exercise the same draft and store used by saveAppSettings, without
-		// starting the native window or applying a real network scheme.
 		if err := a.appSettingsStore.Save(a.settingsDraft()); err != nil {
 			t.Fatal(err)
 		}
@@ -262,8 +258,8 @@ func TestTargetGuardCheckboxPersistsDraft(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if saved.TargetGuardEnabled != enabled {
-			t.Fatalf("persisted guard = %v", saved.TargetGuardEnabled)
+		if saved.AutoFallback != enabled {
+			t.Fatalf("persisted autoFallback = %v", saved.AutoFallback)
 		}
 		a.applyAppSettings(saved)
 		tester.Frame()

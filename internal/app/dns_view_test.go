@@ -15,7 +15,10 @@ func TestDNSFormShowsFriendlyInputsWithoutRawYAML(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("网络与 DNS"); err != nil {
+	if err := tester.Click("网络与备份"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.Click("DNS 接管与自定义直连排除"); err != nil {
 		t.Fatal(err)
 	}
 	text := strings.Join(tester.Texts(), "\n")

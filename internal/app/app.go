@@ -217,6 +217,7 @@ type App struct {
 	showAdvanced                bool
 	showConfigOverrides         bool
 	showCustomProxyParams       bool
+	showNetworkDNSAdvanced      bool
 	configurationHistory        *ConfigurationHistory
 	configurationHistoryPreview *ConfigurationHistoryPreview
 	configurationHistoryLimit   string

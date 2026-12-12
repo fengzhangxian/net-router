@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -254,11 +255,15 @@ func (a *App) selectTopoNode(nodeID string) {
 // --- Column 1 Cards ---
 
 func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
-	accent := teal
-	targetText := "FlClash 代理"
-	if !graph.ProxyEnabled || graph.EffectiveMode == "wired" {
-		accent = blue
-		targetText = "系统直连"
+	proxyActive := graph.ProxyEnabled && graph.ProxyOnline && graph.EffectiveMode != "wired"
+	accent := blue
+	targetText := "系统直连"
+	noteText := ""
+	if proxyActive {
+		accent = teal
+		targetText = "FlClash 代理"
+	} else if graph.ProxyEnabled && !graph.ProxyOnline && graph.EffectiveMode != "wired" {
+		noteText = "待开启代理 TUN"
 	}
 	bw, bc := a.topoNodeBorder(topoNodeDefault, graph, false, accent)
 	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
@@ -278,11 +283,14 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 			ui.Text(c, "默认全部流量").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
 			ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
 		})
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "当前流向").FontSize(fontCaption).TextColor(muted).Shrink(0)
 			ui.Row(c).Shrink(0).Padding(2, 8).Radius(7).Background(accent.Alpha(0.14)).Border(1, accent.Alpha(0.35)).Children(func() {
 				ui.Text(c, targetText).FontSize(fontCaption).Bold().TextColor(accent).SingleLine()
 			})
+			if noteText != "" {
+				ui.Text(c, noteText).FontSize(fontCaption).TextColor(warning).SingleLine()
+			}
 		})
 	})
 }
@@ -451,12 +459,16 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 			ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(accent.Alpha(0.14)).Children(func() {
 				ui.Text(c, fallbackText(graph.ProxyStatusLabel, "自动识别")).FontSize(fontCaption).TextColor(accent).SingleLine()
 			})
-			if graph.ProxyEnabled && graph.EffectiveMode != "wired" && graph.ProxyUplinkName != "" {
-				uplinkText := "出口：" + graph.ProxyUplinkName
-				if graph.WifiAutoFailover {
-					uplinkText += "（自动切回）"
+			if graph.ProxyEnabled && graph.EffectiveMode != "wired" {
+				if !graph.ProxyOnline {
+					ui.Text(c, "开启虚拟网卡后自动接管").FontSize(fontCaption).TextColor(muted).SingleLine()
+				} else if graph.ProxyUplinkName != "" {
+					uplinkText := "出口：" + graph.ProxyUplinkName
+					if graph.WifiAutoFailover {
+						uplinkText += "（自动切回）"
+					}
+					ui.Text(c, uplinkText).FontSize(fontCaption).TextColor(muted).SingleLine()
 				}
-				ui.Text(c, uplinkText).FontSize(fontCaption).TextColor(muted).SingleLine()
 			}
 		})
 		if dropOver {
@@ -660,23 +672,61 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
 }
 
 // drawTopologyEdges renders smooth cubic Bézier curves connecting cards across
-// the 3 columns, using each card's recorded layout anchor coordinates.
+// the 3 columns, fanning multiple ports cleanly around each card's vertical center
+// so converging flows never pinch into a single pixel knot.
 func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGraph) {
-	if len(a.topo.Anchors) == 0 {
+	if len(a.topo.Anchors) == 0 || len(graph.Edges) == 0 {
 		return
 	}
-	for _, edge := range graph.Edges {
+	// Group visible edges by source and destination to compute clean port Y offsets.
+	outByNode := make(map[string][]int)
+	inByNode := make(map[string][]int)
+	for i, edge := range graph.Edges {
+		from, ok1 := a.topo.Anchors[edge.FromID]
+		to, ok2 := a.topo.Anchors[edge.ToID]
+		if !ok1 || !ok2 || to.LeftX <= from.RightX+4 {
+			continue
+		}
+		outByNode[edge.FromID] = append(outByNode[edge.FromID], i)
+		inByNode[edge.ToID] = append(inByNode[edge.ToID], i)
+	}
+
+	outOffset := make([]float32, len(graph.Edges))
+	inOffset := make([]float32, len(graph.Edges))
+	fanOffsets := func(indices []int, sortBy func(int) float32, dst []float32) {
+		if len(indices) <= 1 {
+			return
+		}
+		sort.SliceStable(indices, func(aIdx, bIdx int) bool {
+			return sortBy(indices[aIdx]) < sortBy(indices[bIdx])
+		})
+		step := float32(8)
+		if float32(len(indices)-1)*step > 36 {
+			step = 36 / float32(len(indices)-1)
+		}
+		mid := float32(len(indices)-1) / 2
+		for pos, edgeIdx := range indices {
+			dst[edgeIdx] = (float32(pos) - mid) * step
+		}
+	}
+	for _, list := range outByNode {
+		fanOffsets(list, func(idx int) float32 { return a.topo.Anchors[graph.Edges[idx].ToID].CenterY }, outOffset)
+	}
+	for _, list := range inByNode {
+		fanOffsets(list, func(idx int) float32 { return a.topo.Anchors[graph.Edges[idx].FromID].CenterY }, inOffset)
+	}
+
+	for i, edge := range graph.Edges {
 		from, ok1 := a.topo.Anchors[edge.FromID]
 		to, ok2 := a.topo.Anchors[edge.ToID]
 		if !ok1 || !ok2 {
 			continue
 		}
-		x1, y1 := from.RightX, from.CenterY
-		x2, y2 := to.LeftX, to.CenterY
+		x1, y1 := from.RightX, from.CenterY+outOffset[i]
+		x2, y2 := to.LeftX, to.CenterY+inOffset[i]
 		if x2 <= x1+4 {
 			continue
 		}
-		// Keep curves clipped gently inside canvas bounds.
 		if y1 < canvasRect.Y || y1 > canvasRect.Y+canvasRect.H || y2 < canvasRect.Y || y2 > canvasRect.Y+canvasRect.H {
 			continue
 		}
@@ -692,7 +742,7 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 		}
 
 		width := float32(1.8)
-		alpha := float32(0.55)
+		alpha := float32(0.58)
 		if edge.Highlighted {
 			width = 3.0
 			alpha = 0.98
@@ -703,20 +753,20 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 
 		dx := (x2 - x1) * 0.48
 		var path ui.Path
-		path.MoveTo(x1+2, y1).CubeTo(x1+dx, y1, x2-dx, y2, x2-3, y2)
+		path.MoveTo(x1+2, y1).CubeTo(x1+dx, y1, x2-dx, y2, x2-4, y2)
 		if edge.Dashed {
 			path.Dash(0, 6, 4)
 		}
 		if edge.Highlighted {
-			// Soft outer glow behind highlighted path
 			p.StrokePath(&path, width+4, color.Alpha(0.22))
 		}
 		p.StrokePath(&path, width, color.Alpha(alpha))
 
-		// Crisp arrowhead at destination port
-		arrowColor := color.Alpha(min(1, alpha+0.25))
+		// Port dot at source and crisp arrowhead at destination
+		portColor := color.Alpha(min(1, alpha+0.28))
+		p.Fill(ui.Rect{X: x1 - 1, Y: y1 - 2.5, W: 5, H: 5}, portColor, 2.5)
 		var head ui.Path
-		head.MoveTo(x2-9, y2-4).LineTo(x2-2, y2).LineTo(x2-9, y2+4)
-		p.StrokePath(&head, max(1.5, width*0.8), arrowColor)
+		head.MoveTo(x2-9, y2-3.5).LineTo(x2-2, y2).LineTo(x2-9, y2+3.5)
+		p.StrokePath(&head, max(1.5, width*0.8), portColor)
 	}
 }

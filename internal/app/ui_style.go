@@ -386,17 +386,17 @@ func (a *App) setHighContrastBackground(enabled bool) {
 	a.persistAppearance()
 }
 
-// appearanceCard 提供皮肤切换、透明度、高对比与表格密度设置。
+// appearanceCard 提供皮肤切换、透明度与高对比背景设置。
 func (a *App) appearanceCard(c *ui.Context) {
 	cardIcon(c, iconSliders, "外观", "", func() {
 		a.skinChips(c)
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "透明度").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
-			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Grow(1).MinWidth(140)
+			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Grow(1).MinWidth(100)
 			if slider.Changed() {
 				a.scheduleAppearanceSave()
 			}
-			ui.Text(c, fmt.Sprintf("%d%%", int(a.uiOpacity*100+0.5))).Width(44).Bold().TextColor(teal).SingleLine().Shrink(0)
+			ui.Text(c, fmt.Sprintf("%d%%", int(a.uiOpacity*100+0.5))).Width(42).Bold().TextColor(teal).SingleLine().Shrink(0)
 			ui.Button(c, "恢复默认").Shrink(0).OnClick(func() {
 				a.uiOpacity = defaultOverlayOpacity
 				a.uiTheme = defaultSkinID
@@ -408,34 +408,15 @@ func (a *App) appearanceCard(c *ui.Context) {
 			})
 		})
 		contrast := a.highContrastBackground()
-		ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-			if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
-				a.setHighContrastBackground(contrast)
-			}
-			ui.Box(c).Grow(1)
-			ui.Row(c).Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "表格密度").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
-				for _, option := range []struct{ id, label string }{
-					{tableDensityCompact, "紧凑"},
-					{tableDensityComfortable, "舒适"},
-				} {
-					option := option
-					active := a.effectiveTableDensity() == option.id
-					button := ui.Button(c, option.label).Height(28).Radius(8)
-					if active {
-						button.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
-					} else {
-						button.OnClick(func() { a.setTableDensity(option.id) })
-					}
-				}
-			})
-		})
+		if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
+			a.setHighContrastBackground(contrast)
+		}
 	})
 }
 
 // skinChips 是皮肤选择：色块预览 + 名称，点击立即应用。
 func (a *App) skinChips(c *ui.Context) {
-	ui.Row(c).FillWidth().Shrink(0).Gap(8).Children(func() {
+	ui.Row(c).FillWidth().Wrap().Shrink(0).Gap(8).Children(func() {
 		for _, item := range skins {
 			item := item
 			active := a.uiTheme == item.ID
@@ -592,13 +573,22 @@ func statusLed(c *ui.Context, color ui.Color, size float32) ui.Element {
 
 // connectionPill 在顶栏显示某条线路的连接状态。
 func connectionPill(c *ui.Context, label string, up bool) {
+	connectionPillWithHealth(c, label, up, false)
+}
+
+func connectionPillWithHealth(c *ui.Context, label string, up, gatewayDown bool) {
 	color := danger
-	if up {
+	tip := label + "：" + connectionText(up)
+	switch {
+	case up && !gatewayDown:
 		color = teal
+	case up && gatewayDown:
+		color = danger
+		tip = label + "：网关无应答（已自动绕开）"
 	}
 	ui.Row(c).Shrink(0).Gap(7).Padding(5, 11).Radius(11).AlignItems(ui.Center).
 		Background(panel).Border(1, line).
-		Tooltip(label + "：" + connectionText(up)).Children(func() {
+		Tooltip(tip).Children(func() {
 		statusLed(c, color, 6)
 		ui.Text(c, label).FontSize(fontCaption).TextColor(muted).SingleLine()
 	})

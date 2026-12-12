@@ -49,7 +49,7 @@ func acceptancePages() []acceptancePageCase {
 	pages[pageAbout].PrimaryTexts = []string{"检查更新"}
 	pages[pageTopology].MinCards = 1
 	pages[pageDiagnostics].MinCards = 3
-	pages[pageSettings].MinCards = 3
+	pages[pageSettings].MinCards = 2
 	pages[pageAbout].MinCards = 3
 	return pages
 }

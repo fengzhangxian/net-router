@@ -104,9 +104,6 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 				LinearGradient(ui.LinearGradient{Angle: 90, From: teal, To: cyan}).
 				Shadow(0, 0, 12, 0, teal.Alpha(0.45))
 			ui.Text(c, pageTitles[a.page]).FontSize(fontTitle).Bold().SingleLine().Grow(1).MinWidth(0)
-			if a.page == pageSettings && a.settingsTab == settingsTabNetwork {
-				ui.Button(c, "保存并应用 DNS").Height(32).Radius(9).Disabled(a.busy).OnClick(a.saveDNSSettings)
-			}
 			if a.page == pageSettings {
 				issues := settingsIssues
 				dirty := a.settingsDirtyGiven(issues)
@@ -234,9 +231,13 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 			})
 		}
 		ui.Box(c).Grow(1).Height(barHeight).DragWindow()
-		connectionPill(c, "主线路", a.adapterUp(a.wired))
+		var wiredDown, wifiDown bool
+		if a.scheme != nil {
+			wiredDown, wifiDown = a.lineGateways.unavailable(a.snapshot, *a.scheme)
+		}
+		connectionPillWithHealth(c, "主线路", a.adapterUp(a.wired), wiredDown)
 		if a.hasSecondaryWifi() {
-			connectionPill(c, "无线", a.adapterUp(a.wifi))
+			connectionPillWithHealth(c, "无线", a.adapterUp(a.wifi), wifiDown)
 		}
 		if a.snapshot.Elevated {
 			ui.Row(c).Shrink(0).Gap(6).Padding(5, 10).Radius(10).AlignItems(ui.Center).
@@ -786,13 +787,12 @@ func (a *App) diagnostics(c *ui.Context) {
 }
 
 const (
-	settingsTabGeneral  = 0
-	settingsTabProxy    = 1
-	settingsTabNetwork  = 2
-	settingsTabAdvanced = 3
+	settingsTabGeneral = 0
+	settingsTabProxy   = 1
+	settingsTabNetwork = 2
 )
 
-var settingsTabTitles = []string{"常规", "代理与订阅", "网络与 DNS", "备份与高级"}
+var settingsTabTitles = []string{"常规", "代理与订阅", "网络与备份"}
 
 func settingsIssueTab(key string) int {
 	switch key {
@@ -800,10 +800,8 @@ func settingsIssueTab(key string) int {
 		return settingsTabGeneral
 	case "controllerURL", "proxyGroup", "flclashPath", "subscriptionInterval", "profileOverrides":
 		return settingsTabProxy
-	case "managedDNSListen", "companyDNS", "additionalDirectExclusions":
-		return settingsTabNetwork
 	default:
-		return settingsTabAdvanced
+		return settingsTabNetwork
 	}
 }
 
@@ -830,7 +828,7 @@ func (a *App) settingsPinnedHeader(c *ui.Context, issues []settingsIssue, paddin
 }
 
 func (a *App) settingsTabStrip(c *ui.Context, issues []settingsIssue) {
-	tabErrors := [4]int{}
+	tabErrors := [3]int{}
 	for _, issue := range issues {
 		tabErrors[settingsIssueTab(issue.Key)]++
 	}
@@ -865,12 +863,24 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 	if a.settingsTab < 0 || a.settingsTab >= len(settingsTabTitles) {
 		a.settingsTab = settingsTabGeneral
 	}
+	width, _ := c.Size()
+	twoCol := width >= 1120
 	ui.Column(c).FillWidth().Gap(14).Children(func() {
 		switch a.settingsTab {
 		case settingsTabGeneral:
-			a.settingsStartupCard(c, issues)
-			a.appearanceCard(c)
-			a.settingsAboutCard(c)
+			if twoCol {
+				ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(14).Children(func() {
+						a.settingsStartupCard(c, issues)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(14).Children(func() {
+						a.appearanceCard(c)
+					})
+				})
+			} else {
+				a.settingsStartupCard(c, issues)
+				a.appearanceCard(c)
+			}
 		case settingsTabProxy:
 			a.settingsFlClashCard(c, issues)
 			if !a.proxyCoreDisabled {
@@ -879,16 +889,13 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 			}
 		case settingsTabNetwork:
 			a.settingsNetworkCardWithIssues(c, issues)
-			a.dnsPage(c)
-		case settingsTabAdvanced:
 			a.settingsBackupAndHistoryCard(c, issues)
-			a.settingsAdvancedNetworkCard(c, issues)
 		}
 	})
 }
 
 func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
-	cardIcon(c, iconPower, "启动与网卡", "", func() {
+	cardIcon(c, iconPower, "启动与线路", "", func() {
 		if ui.Checkbox(c, &a.startupEnabled, "登录 Windows 后自动应用 Net Router 方案").
 			Disabled(a.busy || a.startup == nil).Changed() {
 			a.setStartup(a.startupEnabled)
@@ -898,19 +905,16 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 		}
 		var wiredInput, wifiInput ui.Element
 		ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
-			wiredInput = settingsInput(c, &a.wiredDisplayName, "主有线显示名称", a.wired, 0, settingsIssueFor(issues, "wiredName"))
-			wifiInput = settingsInput(c, &a.wifiDisplayName, "无线显示名称", a.wifi, 0, settingsIssueFor(issues, "wifiName"))
+			wiredInput = settingsInput(c, &a.wiredDisplayName, "主线路名称", a.wired, 0, settingsIssueFor(issues, "wiredName"))
+			wifiInput = settingsInput(c, &a.wifiDisplayName, "无线线路名称", a.wifi, 0, settingsIssueFor(issues, "wifiName"))
 		})
 		if wiredInput.Changed() || wifiInput.Changed() {
 			a.onAdapterLabelsChanged()
 		}
 		ui.Checkbox(c, &a.autoConnectWifi, "自动连接指定的无线网络")
-		if a.autoConnectWifi || strings.TrimSpace(a.wifiAutoConnectSSID) != "" {
-			wifiNameInput := settingsInput(c, &a.wifiAutoConnectSSID, "开机自动连接的无线网络", "无线网络名称 (SSID)", 0, settingsIssueFor(issues, "wifiSSID"))
-			if wifiNameInput.Changed() && strings.TrimSpace(a.wifiAutoConnectSSID) != "" {
-				a.autoConnectWifi = true
-			}
-			if a.autoConnectWifi && strings.TrimSpace(a.wifiAutoConnectSSID) != "" && !a.wifiLocationAllowed {
+		if a.autoConnectWifi {
+			settingsInput(c, &a.wifiAutoConnectSSID, "开机自动连接的无线网络", "无线网络名称 (SSID)", 0, settingsIssueFor(issues, "wifiSSID"))
+			if strings.TrimSpace(a.wifiAutoConnectSSID) != "" && !a.wifiLocationAllowed {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "位置服务未开启").FontSize(fontCaption).TextColor(warning)
 					ui.Button(c, "修复").OnClick(a.fixWifiLocationAccess)
@@ -921,52 +925,51 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 }
 
 func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
-	cardIcon(c, iconPlug, "代理内核控制接口", "", func() {
+	cardIcon(c, iconPlug, "代理内核联动", "", func() {
 		enabled := !a.proxyCoreDisabled
-		if ui.Checkbox(c, &enabled, "自动识别并联动本地代理内核（Mihomo / Clash API）").Changed() {
+		if ui.Checkbox(c, &enabled, "自动识别并联动本地代理内核（FlClash / Mihomo）").Changed() {
 			a.proxyCoreDisabled = !enabled
 		}
 		if a.proxyCoreDisabled {
 			return
 		}
-		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.End).Children(func() {
-			settingsInput(c, &a.controllerURL, "控制器地址", "http://127.0.0.1:9090", 0, settingsIssueFor(issues, "controllerURL"))
-			settingsInput(c, &a.controllerSecret, "访问密钥", "留空自动检测", 0, "").Password()
-		})
+		ui.Checkbox(c, &a.autoStartFlClash, "应用方案时若代理程序未运行则自动启动")
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-			settingsSelect(c, &a.defaultProxyGroup, "默认程序代理组", a.proxyGroups, 0, settingsIssueFor(issues, "proxyGroup"))
-			iconButton(c, iconBolt, "测试控制器连接").OnClick(a.testControllerConnection)
+			settingsSelect(c, &a.defaultProxyGroup, "默认代理组", a.proxyGroups, 0, settingsIssueFor(issues, "proxyGroup"))
 			iconButton(c, iconRefresh, "读取代理组").OnClick(a.refreshProxyGroups)
 		})
-		if a.controllerTest != "" {
-			ui.Text(c, a.controllerTest).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(a.controllerTest)
+		if settingsIssueFor(issues, "controllerURL") != "" || settingsIssueFor(issues, "flclashPath") != "" || settingsIssueFor(issues, "profileOverrides") != "" {
+			a.showCustomProxyParams = true
 		}
-		settingsInput(c, &a.flClashExePath, "代理程序路径", "留空自动检测", 0, settingsIssueFor(issues, "flclashPath"))
-		ui.Checkbox(c, &a.autoStartFlClash, "自动应用时若代理程序未运行则自动启动")
+		ui.Collapsible(c, "高级连接与 YAML 覆盖", &a.showCustomProxyParams, func() {
+			ui.Column(c).FillWidth().Gap(8).Padding(6, 0, 0, 0).Children(func() {
+				ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.End).Children(func() {
+					settingsInput(c, &a.controllerURL, "控制器地址", "http://127.0.0.1:9090", 0, settingsIssueFor(issues, "controllerURL"))
+					settingsInput(c, &a.controllerSecret, "访问密钥", "留空自动检测", 0, "").Password()
+					iconButton(c, iconBolt, "测试控制器连接").OnClick(a.testControllerConnection)
+				})
+				if a.controllerTest != "" {
+					ui.Text(c, a.controllerTest).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(a.controllerTest)
+				}
+				settingsInput(c, &a.flClashExePath, "代理程序路径", "留空自动检测", 0, settingsIssueFor(issues, "flclashPath"))
+				ui.Text(c, "YAML 配置覆盖").FontSize(fontCaption).TextColor(muted)
+				ui.TextArea(c, &a.profileOverrides).Placeholder("name: value   # null 删除").Height(120).FillWidth()
+				if message := settingsIssueFor(issues, "profileOverrides"); message != "" {
+					ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
+				}
+			})
+		})
 	})
 }
 
 func (a *App) settingsSubscriptionCard(c *ui.Context, issues []settingsIssue) {
-	cardIcon(c, iconCloud, "订阅与覆盖", "", func() {
+	cardIcon(c, iconCloud, "订阅更新策略", "", func() {
 		ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.End).Children(func() {
-			ui.Checkbox(c, &a.autoUpdateSubscription, "定时更新订阅")
-			settingsInput(c, &a.subscriptionInterval, "间隔（分钟）", "60", 140, settingsIssueFor(issues, "subscriptionInterval"))
-		})
-		ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-			ui.Checkbox(c, &a.forceReloadUnchanged, "未变化也强制重载")
-			ui.Box(c).Grow(1)
-			overrideLabel := "展开 YAML 覆盖"
-			if a.showConfigOverrides {
-				overrideLabel = "收起 YAML 覆盖"
+			ui.Checkbox(c, &a.autoUpdateSubscription, "定时自动更新订阅")
+			if a.autoUpdateSubscription {
+				settingsInput(c, &a.subscriptionInterval, "更新间隔（分钟）", "30", 140, settingsIssueFor(issues, "subscriptionInterval"))
 			}
-			ui.Button(c, overrideLabel).OnClick(func() { a.showConfigOverrides = !a.showConfigOverrides })
 		})
-		if a.showConfigOverrides {
-			ui.TextArea(c, &a.profileOverrides).Placeholder("name: value   # null 删除").Height(140).FillWidth()
-			if message := settingsIssueFor(issues, "profileOverrides"); message != "" {
-				ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
-			}
-		}
 	})
 }
 
@@ -981,37 +984,46 @@ func (a *App) settingsNetworkCard(c *ui.Context) {
 }
 
 func (a *App) settingsNetworkCardWithIssues(c *ui.Context, issues []settingsIssue) {
-	cardIcon(c, iconShield, "出口与保护", "", func() {
-		ui.Checkbox(c, &a.autoFallback, "启用自动探测与回退")
+	cardIcon(c, iconShield, "保护与 DNS", "", func() {
+		ui.Checkbox(c, &a.autoFallback, "线路故障自动切换（假在线自动绕开）")
 		if !a.proxyCoreDisabled {
-			ui.Checkbox(c, &a.protectProxyEgress, "关闭物理网卡 IPv4 转发")
-			ui.Checkbox(c, &a.blockIPv6Egress, "分流时关闭物理网卡 IPv6 路由发现")
-		}
-		ui.Checkbox(c, &a.targetGuard, "目标断线保护（实验性）")
-		if !a.proxyCoreDisabled {
-			ui.Checkbox(c, &a.managedDNS, "域名解析先装路由再返回（实验性）")
+			ui.Checkbox(c, &a.protectProxyEgress, "防回环出口保护（关闭物理网卡 IPv4 转发）")
+			ui.Checkbox(c, &a.blockIPv6Egress, "拦截 IPv6 默认出口绕行")
+			ui.Checkbox(c, &a.managedDNS, "域名解析先装路由再返回（受管 DNS）")
 			if a.managedDNS {
 				settingsInput(c, &a.managedDNSListen, "监听地址", "127.0.0.1:5359", 240, settingsIssueFor(issues, "managedDNSListen"))
 				a.settingsManagedDNSStatus(c)
 			}
 		}
-	})
-	cardIcon(c, iconGlobe, "DNS 与直连排除", "", func() {
-		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
-			if !a.companyDNSManual {
-				detected := a.detectCompanyDNS()
-				ui.Text(c, "自动 · "+fallbackText(detected, "检测中")).FontSize(fontSmall).TextColor(muted)
-			}
+		if settingsIssueFor(issues, "companyDNS") != "" || settingsIssueFor(issues, "additionalDirectExclusions") != "" {
+			a.showNetworkDNSAdvanced = true
+		}
+		ui.Collapsible(c, "DNS 接管与自定义直连排除", &a.showNetworkDNSAdvanced, func() {
+			ui.Column(c).FillWidth().Gap(10).Padding(8, 0, 0, 0).Children(func() {
+				ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+					ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
+					if !a.companyDNSManual {
+						detected := a.detectCompanyDNS()
+						ui.Text(c, "自动 · "+fallbackText(detected, "检测中")).FontSize(fontSmall).TextColor(muted)
+					}
+				})
+				if a.companyDNSManual {
+					settingsInput(c, &a.companyDNS, "回退 DNS", "192.168.1.1", 240, settingsIssueFor(issues, "companyDNS"))
+				}
+				ui.Text(c, "额外直连排除").FontSize(fontCaption).TextColor(muted)
+				ui.TextArea(c, &a.additionalDirectExclusions).Placeholder("每行一个 IP、CIDR 或域名").Height(76).FillWidth()
+				if message := settingsIssueFor(issues, "additionalDirectExclusions"); message != "" {
+					ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
+				}
+				if !a.proxyCoreDisabled {
+					a.dnsPage(c)
+					ui.Row(c).FillWidth().Children(func() {
+						ui.Box(c).Grow(1)
+						primaryButton(c, "保存并应用 DNS").Disabled(a.busy).OnClick(a.saveDNSSettings)
+					})
+				}
+			})
 		})
-		if a.companyDNSManual {
-			settingsInput(c, &a.companyDNS, "回退 DNS", "192.168.1.1", 240, settingsIssueFor(issues, "companyDNS"))
-		}
-		ui.Text(c, "额外直连排除").FontSize(fontCaption).TextColor(muted)
-		ui.TextArea(c, &a.additionalDirectExclusions).Placeholder("每行一个 IP、CIDR 或域名").Height(80).FillWidth()
-		if message := settingsIssueFor(issues, "additionalDirectExclusions"); message != "" {
-			ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
-		}
 	})
 }
 

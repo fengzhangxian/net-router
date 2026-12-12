@@ -280,6 +280,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 
 	proxyEnabled := !settings.ProxyCoreDisabled && env.ProxyState != EnvProxyNotInstalled
 	proxyOnline := proxyEnabled && env.ProxyState == EnvProxyTunnelOnline
+	proxyActiveFlow := proxyEnabled && proxyOnline && effectiveMode != "wired"
 
 	g := FlowGraph{
 		Environment:        env,
@@ -378,7 +379,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			Health:        health,
 			HealthLabel:   healthLabel,
 			CarriesDirect: ad.ID == directID,
-			CarriesProxy:  proxyEnabled && effectiveMode != "wired" && ad.ID == proxyUplinkID,
+			CarriesProxy:  proxyActiveFlow && ad.ID == proxyUplinkID,
 			IsPrimary:     isPrimary,
 			IsSecondary:   isSecondary,
 		})
@@ -536,8 +537,8 @@ func (a *App) BuildFlowGraph() FlowGraph {
 
 	// Build Flow Edges (Column 1 -> Column 2, Column 2 -> Column 3).
 	draftEdge := a.topo.Draft.ModeOverride != "" || a.topo.Draft.ProxyCoreDisabled != nil || a.topo.Draft.ProxyUplinkNICID != "" || a.topo.Draft.PrimaryNICID != ""
-	// 1. Default traffic -> Proxy or Direct
-	if proxyEnabled && effectiveMode != "wired" {
+	// 1. Default traffic -> Proxy (only when TUN is actually online) or Direct
+	if proxyActiveFlow {
 		g.Edges = append(g.Edges, FlowEdge{
 			FromID: topoNodeDefault,
 			ToID:   topoNodeProxy,
@@ -550,7 +551,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			FromID: topoNodeDefault,
 			ToID:   topoNodeDirect,
 			Kind:   "direct",
-			Label:  "默认直连",
+			Label:  "系统直连",
 			Dashed: a.topo.Draft.ModeOverride != "" || a.topo.Draft.ProxyCoreDisabled != nil,
 		})
 	}
@@ -564,10 +565,10 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			hasProgDirect = true
 		}
 	}
-	if hasProgProxy {
+	if hasProgProxy && proxyActiveFlow {
 		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodePrograms, ToID: topoNodeProxy, Kind: "proxy", Dashed: len(a.topo.Draft.ProgramModes) > 0})
 	}
-	if hasProgDirect {
+	if hasProgDirect || (hasProgProxy && !proxyActiveFlow) {
 		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodePrograms, ToID: topoNodeDirect, Kind: "direct", Dashed: len(a.topo.Draft.ProgramModes) > 0})
 	}
 
@@ -584,7 +585,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			hasRuleDirect = true
 		}
 	}
-	if hasRuleProxy {
+	if hasRuleProxy && proxyActiveFlow {
 		g.Edges = append(g.Edges, FlowEdge{FromID: topoNodeRules, ToID: topoNodeProxy, Kind: "proxy", Dashed: len(a.topo.Draft.DomainModes) > 0})
 	}
 	if hasRuleDirect || g.TotalRules > 0 {
@@ -601,7 +602,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	}
 
 	// 4. Column 2 -> Column 3 (Handlers -> Physical NICs)
-	if proxyEnabled && effectiveMode != "wired" && g.ProxyUplinkNICID != "" {
+	if proxyActiveFlow && g.ProxyUplinkNICID != "" {
 		edgeKind := "proxy"
 		edgeLabel := "代理出口"
 		dashed := draftEdge

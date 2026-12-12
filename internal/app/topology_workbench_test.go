@@ -53,6 +53,10 @@ func TestBuildFlowGraphShowsFakeOnlineWifiFailover(t *testing.T) {
 	snap.Adapters[0].Addresses = []string{"192.168.30.2/24"}
 	snap.Adapters[1].Index = 18
 	snap.Adapters[1].Addresses = []string{"192.168.0.41/24"}
+	snap.Adapters = append(snap.Adapters, network.Adapter{
+		ID: "tun-proxy", Name: "FlClash", Kind: "Tunnel", Tunnel: true, Up: true,
+		Addresses: []string{"198.18.0.1/30"},
+	})
 
 	a := newApp(Engine{Net: &fakeNetwork{State: snap}, Store: Store{Root: t.TempDir()}})
 	a.snapshot = snap
@@ -186,5 +190,33 @@ func TestTopologyWorkbenchRendersAndOpensInspectorDrawer(t *testing.T) {
 		if a.topo.DrawerOpen {
 			t.Fatalf("%dx%d drawer stayed open after clicking close", size[0], size[1])
 		}
+	}
+}
+
+func TestBuildFlowGraphShowsDirectFlowWhenProxyTUNOff(t *testing.T) {
+	a := newAcceptanceApp(t)
+	// Controller is running, but TUN adapter is NOT present in snapshot.
+	a.envProbe = ProxyEnvironmentProbe{ExecutablePath: `C:\FlClash.exe`, ControllerOK: true, ProbedAt: time.Now()}
+
+	g := a.BuildFlowGraph()
+	if g.ProxyOnline {
+		t.Fatal("expected ProxyOnline=false when TUN adapter is absent")
+	}
+	for _, e := range g.Edges {
+		if e.FromID == topoNodeDefault && e.ToID == topoNodeProxy {
+			t.Fatal("default traffic must not draw active flow into proxy when TUN is off")
+		}
+		if e.FromID == topoNodeProxy {
+			t.Fatalf("proxy must not draw active egress edge when TUN is off: %+v", e)
+		}
+	}
+	foundDirect := false
+	for _, e := range g.Edges {
+		if e.FromID == topoNodeDefault && e.ToID == topoNodeDirect {
+			foundDirect = true
+		}
+	}
+	if !foundDirect {
+		t.Fatalf("expected default traffic to flow into direct when TUN is off, edges=%+v", g.Edges)
 	}
 }

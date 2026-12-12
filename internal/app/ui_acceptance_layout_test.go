@@ -335,7 +335,7 @@ func countCardColumns(cards []layoutNode) int {
 }
 
 func TestSettingsLayoutAcrossWindowSizes(t *testing.T) {
-	minTabCards := []int{3, 2, 2, 3}
+	minTabCards := []int{2, 2, 2}
 	for _, size := range acceptanceLayoutSizes {
 		size := size
 		t.Run(fmt.Sprintf("%dx%d", size.Width, size.Height), func(t *testing.T) {
@@ -370,11 +370,11 @@ func TestSettingsLayoutAcrossWindowSizes(t *testing.T) {
 func TestSettingsPinnedHeaderStaysFixedOnScroll(t *testing.T) {
 	a := acceptanceLayoutApp(t)
 	a.page = pageSettings
-	a.settingsTab = settingsTabAdvanced
+	a.settingsTab = settingsTabNetwork
 	tester := ui.NewTester(a.view, 800, 560)
 	before := readLayoutNodes(t, tester)
 
-	pinnedLabels := []string{"保存设置", "常规", "代理与订阅", "网络与 DNS", "备份与高级"}
+	pinnedLabels := []string{"保存设置", "常规", "代理与订阅", "网络与备份"}
 	beforeY := map[string]float32{}
 	for _, label := range pinnedLabels {
 		node, ok := findText(before, label)
