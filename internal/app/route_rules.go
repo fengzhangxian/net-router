@@ -624,14 +624,23 @@ func routeRuleAdapter(snapshot network.Snapshot, id, name string) (network.Adapt
 	return adapterByIDOrName(snapshot, id, name)
 }
 
-// adapterByIDOrName requires an exact match for every saved ID, including VPNs.
-// Legacy name-only bindings require a unique match before acquiring an ID.
+// adapterByIDOrName prefers an exact saved ID match. When a saved GUID is
+// absent (for example after reinstalling an OpenVPN/NIC driver or migrating a
+// config across PCs), it automatically heals the binding if and only if the
+// saved adapter display name uniquely matches one adapter in the live snapshot.
 func adapterByIDOrName(snapshot network.Snapshot, id, name string) (network.Adapter, error) {
 	if id != "" {
 		for _, adapter := range snapshot.Adapters {
 			if adapter.ID == id {
 				return adapter, nil
 			}
+		}
+		matches := adaptersByName(snapshot, name)
+		if len(matches) == 1 {
+			return matches[0], nil
+		}
+		if len(matches) > 1 {
+			return network.Adapter{}, errors.New("目标网卡名称不唯一，请重新关联目标连接")
 		}
 		return network.Adapter{}, errors.New("目标网卡身份已变化，请重新关联目标连接")
 	}

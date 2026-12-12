@@ -251,12 +251,16 @@ func planManagedDNSPublications(snapshot network.Snapshot, rules []RouteRule, do
 	ranges, _ := effectiveFakeIPRanges(mergedRanges)
 	target, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
 	if err != nil {
-		return nil, err
+		if rule.OfflinePolicy == OfflineBackup {
+			target, err = adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s (%v)", errManagedDNSTargetUnavailable, domain, err)
+		}
 	}
 	if !target.Up && rule.OfflinePolicy == OfflineBackup {
-		target, err = adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName)
-		if err != nil {
-			return nil, err
+		if fallback, fbErr := adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName); fbErr == nil {
+			target = fallback
 		}
 	}
 	if !target.Up || target.LUID == 0 {

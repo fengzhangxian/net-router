@@ -662,6 +662,31 @@ func TestManagedDNSPublicationAllTargetsOfflinePublishesNothing(t *testing.T) {
 	}
 }
 
+func TestManagedDNSPublicationStaleTargetIDHealsAndMissingTargetSkips(t *testing.T) {
+	// 1. Stale GUID with unique matching display name heals automatically and publishes.
+	root, s, rules, settings, routes, guards := publicationFixture(t)
+	rules[0].TargetID = "{STALE-GUID-FROM-OTHER-PC}"
+	result, err := publishManagedDNSBatchWithOperators(context.Background(), root, s, rules, []managedDNSAnswer{{domain: "example.test", addresses: publicationAddresses("203.0.113.7")}}, settings, routes, guards)
+	if err != nil {
+		t.Fatalf("stale GUID with unique name should heal automatically, got err=%v", err)
+	}
+	if result.skipped("example.test") || routes.addCalls != 1 {
+		t.Fatalf("expected healed publication, skipped=%v adds=%d", result.skippedDomains, routes.addCalls)
+	}
+
+	// 2. Truly removed adapter (not found by ID or name) is skipped without aborting the batch.
+	root2, s2, rules2, settings2, routes2, guards2 := publicationFixture(t)
+	rules2[0].TargetID = "{REMOVED-GUID}"
+	rules2[0].TargetName = "Removed VPN"
+	result2, err2 := publishManagedDNSBatchWithOperators(context.Background(), root2, s2, rules2, []managedDNSAnswer{{domain: "example.test", addresses: publicationAddresses("203.0.113.7")}}, settings2, routes2, guards2)
+	if err2 != nil {
+		t.Fatalf("removed target adapter should skip cleanly instead of aborting batch, got err=%v", err2)
+	}
+	if !result2.skipped("example.test") || routes2.addCalls != 0 {
+		t.Fatalf("expected removed adapter skipped, skipped=%v adds=%d", result2.skippedDomains, routes2.addCalls)
+	}
+}
+
 // 地址安全错误不属于逐域可恢复原因：即使同批另有离线域名，也必须整批失败。
 func TestManagedDNSPublicationSafetyErrorStillAbortsBatch(t *testing.T) {
 	root, s, rules, settings, routes, guards := publicationFixture(t)

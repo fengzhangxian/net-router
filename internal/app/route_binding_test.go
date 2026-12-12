@@ -17,10 +17,10 @@ func TestRuleBindingRebuiltAdapter(t *testing.T) {
 		wantID       string
 		wantWarning  string
 	}{
-		{"physical stale ID is not migrated", "Ethernet", nil, "", "目标网卡身份已变化"},
-		{"VPN re-registration still requires reassociation", "OpenVPN", nil, "", "目标网卡身份已变化"},
-		{"unique-name VPN does not heal a saved ID", "OpenVPN", []network.Adapter{{ID: "vpn2", Name: "OpenVPN Wintun", Kind: "Virtual", Up: true}}, "", "目标网卡身份已变化"},
-		{"duplicate name cannot heal saved ID", "OpenVPN", []network.Adapter{{ID: "vpn2", Name: "OpenVPN", Kind: "Virtual", Up: true}}, "", "目标网卡身份已变化"},
+		{"physical stale ID heals by unique name", "Ethernet", nil, "wired", ""},
+		{"VPN re-registration heals by unique name", "OpenVPN", nil, "vpn", ""},
+		{"unique-name VPN heals when other VPN has distinct name", "OpenVPN", []network.Adapter{{ID: "vpn2", Name: "OpenVPN Wintun", Kind: "Virtual", Up: true}}, "vpn", ""},
+		{"duplicate name cannot heal saved ID", "OpenVPN", []network.Adapter{{ID: "vpn2", Name: "OpenVPN", Kind: "Virtual", Up: true}}, "", "目标网卡名称不唯一"},
 		{"absent", "Removed adapter", nil, "", "目标网卡身份已变化"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

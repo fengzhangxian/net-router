@@ -107,8 +107,8 @@ func TestTargetGuardRebuiltPhysicalAdapterRequiresReassociation(t *testing.T) {
 		luid             uint64
 		duplicate        bool
 	}{
-		{"rebuilt online", "Ethernet", "old", true, true, 0, false},
-		{"rebuilt offline", "Ethernet", "old", false, true, 0, false},
+		{"rebuilt online", "Ethernet", "old", true, false, 22, false},
+		{"rebuilt offline", "Ethernet", "old", false, false, 0, false},
 		{"duplicate name", "Ethernet", "old", true, true, 0, true},
 		{"ID wins", "Other", "current", true, false, 11, false},
 		{"absent", "Absent", "old", true, true, 0, false},

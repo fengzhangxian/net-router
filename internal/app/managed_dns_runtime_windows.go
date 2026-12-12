@@ -535,12 +535,16 @@ func managedDNSRootsReady(root string, snapshot network.Snapshot, rules []RouteR
 		}
 		target, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName)
 		if err != nil {
-			return false
+			if rule.OfflinePolicy == OfflineBackup {
+				target, err = adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName)
+			}
+			if err != nil {
+				continue
+			}
 		}
 		if !target.Up && rule.OfflinePolicy == OfflineBackup {
-			target, err = adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName)
-			if err != nil {
-				return false
+			if fallback, fbErr := adapterByIDOrName(snapshot, rule.FallbackID, rule.FallbackName); fbErr == nil {
+				target = fallback
 			}
 		}
 		if !target.Up || target.LUID == 0 {
