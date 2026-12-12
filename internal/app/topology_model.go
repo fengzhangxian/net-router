@@ -424,6 +424,13 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			fallbackReason = secondaryFailoverReason(snapshot, workingScheme, settings, true)
 		}
 	}
+	// When the primary NIC is simply unplugged (e.g. a laptop using Wi-Fi with no
+	// cable attached) and another physical NIC carries traffic normally, do not
+	// show a persistent warning banner; reserve the notice strip for genuine
+	// outages (offline, fake-online gateway/upstream failures, or proxy errors).
+	if effectiveMode == "wifi" && !wiredDown {
+		fallbackReason = ""
+	}
 	effectiveScheme := workingScheme
 	effectiveScheme.Mode = effectiveMode
 	effectiveScheme = effectiveSplitSchemeForGateways(effectiveScheme, snapshot, wiredDown, wifiDown)
@@ -536,10 +543,15 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		})
 	}
 	// Order physical NICs by explicit DefaultEgress priority when configured,
-	// falling back to live role & usability ranking for all 4 physical layouts.
+	// otherwise use online-first RecommendedPhysicalOrder so Topology Column 3
+	// always matches the top bar pills and Settings priority list.
 	egressOrderRank := make(map[string]int)
 	if len(workingScheme.DefaultEgress) > 0 {
 		for idx, pref := range EffectiveEgressOrder(snapshot, workingScheme.DefaultEgress) {
+			egressOrderRank[pref.ID] = idx
+		}
+	} else {
+		for idx, pref := range RecommendedPhysicalOrder(snapshot) {
 			egressOrderRank[pref.ID] = idx
 		}
 	}

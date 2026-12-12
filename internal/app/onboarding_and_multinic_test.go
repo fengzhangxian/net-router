@@ -943,3 +943,46 @@ func TestPerAdapterCustomDisplayNames(t *testing.T) {
 		t.Fatalf("FlowGraph did not invalidate cache after clearing custom name: %q", graph2.DirectNICName)
 	}
 }
+
+func TestLaptopWifiOnlyUnpluggedEthernetHidesFallbackBanner(t *testing.T) {
+	snap := network.Snapshot{
+		Elevated: true,
+		Adapters: []network.Adapter{
+			{ID: "eth1", Name: "公司线路", Kind: "Ethernet", Up: false, Metric: 25},
+			{ID: "wifi1", Name: "WLAN", Kind: "Wi-Fi", Up: true, Metric: 35, Addresses: []string{"192.168.31.50/24"}},
+			{ID: "eth2", Name: "以太网 2", Kind: "Ethernet", Up: false, Metric: 25},
+		},
+		Routes: []network.Route{
+			{InterfaceID: "wifi1", Prefix: "0.0.0.0/0", NextHop: "192.168.31.1", Metric: 0},
+		},
+	}
+	root := t.TempDir()
+	a := newApp(Engine{Net: &fakeNetwork{State: snap}, Store: Store{Root: root}})
+	defer a.stopBackground()
+	settings, err := a.appSettingsStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.applyAppSettings(settings)
+	a.snapshot = snap
+	a.onboarding.Open = false
+	// Legacy migrated scheme where WiredID was Ethernet and DefaultEgress was not yet saved.
+	a.scheme = &DesktopScheme{
+		ID: "default", Name: "通用网络路由", Mode: "split", Enabled: true,
+		WiredID: "eth1", WiredName: "公司线路", WifiID: "wifi1", WifiName: "WLAN",
+	}
+
+	g := a.BuildFlowGraph()
+	if g.FallbackReason != "" {
+		t.Fatalf("unplugged Ethernet on Wi-Fi laptop must not show persistent fallback banner, got %q", g.FallbackReason)
+	}
+	if len(g.NICs) < 3 || g.NICs[0].ID != "wifi1" {
+		t.Fatalf("expected online WLAN ranked #1 to match top bar when no custom DefaultEgress is pinned, got %+v", g.NICs)
+	}
+	a.page = pageTopology
+	tester := ui.NewTester(a.view, 1280, 820)
+	texts := strings.Join(tester.Texts(), "\n")
+	if strings.Contains(texts, "有线线路不可用") {
+		t.Fatalf("topology page still rendered unplugged-wired warning banner:\n%s", texts)
+	}
+}
