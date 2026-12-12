@@ -41,46 +41,47 @@ type skin struct {
 }
 
 // skins 是内置皮肤，顺序即设置页中的显示顺序。
+// 均采用「极光玻璃 (Frosted Glass)」材质体系：深邃暮色画布 + 柔和多色环境极光 + 中性磨砂白高光边。
 var skins = []skin{
 	{
 		ID: "aurora", Name: "青碧",
-		Ink: ui.Hex("#e8f4fa"), Muted: ui.Hex("#8aa2b3"),
-		Accent: ui.Hex("#3fe8b4"), AccentHover: ui.Hex("#6cf2cb"), AccentPressed: ui.Hex("#28c99a"), AccentText: ui.Hex("#04211a"),
-		Accent2: ui.Hex("#4cb0ff"), Blue: ui.Hex("#4cb0ff"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff7d8d"),
-		Deep:       ui.Hex("#070d13"),
-		AmbientTop: ui.Hex("#0b151d"), AmbientMid: ui.Hex("#080f15"), AmbientBottom: ui.Hex("#060a0f"),
-		Panel: ui.RGBA(13, 24, 32, 0.66), Raised: ui.RGBA(23, 39, 50, 0.78),
-		SidebarTop: ui.Hex("#091118"), SidebarBottom: ui.Hex("#060c11"),
+		Ink: ui.Hex("#f8fafc"), Muted: ui.Hex("#9eb0c7"),
+		Accent: ui.Hex("#34d399"), AccentHover: ui.Hex("#6ee7b7"), AccentPressed: ui.Hex("#10b981"), AccentText: ui.Hex("#042419"),
+		Accent2: ui.Hex("#60a5fa"), Blue: ui.Hex("#60a5fa"), Warning: ui.Hex("#fcd34d"), Danger: ui.Hex("#fb7185"),
+		Deep:       ui.Hex("#090f1d"),
+		AmbientTop: ui.Hex("#0e172a"), AmbientMid: ui.Hex("#111d34"), AmbientBottom: ui.Hex("#090f1e"),
+		Panel: ui.RGBA(17, 27, 46, 0.54), Raised: ui.RGBA(27, 41, 66, 0.66),
+		SidebarTop: ui.Hex("#0a1020"), SidebarBottom: ui.Hex("#080d1a"),
 	},
 	{
 		ID: "ocean", Name: "幽蓝",
-		Ink: ui.Hex("#e6f1ff"), Muted: ui.Hex("#89a0bd"),
-		Accent: ui.Hex("#4c9dff"), AccentHover: ui.Hex("#74b4ff"), AccentPressed: ui.Hex("#2f7fe0"), AccentText: ui.Hex("#041526"),
-		Accent2: ui.Hex("#38d9e8"), Blue: ui.Hex("#38d9e8"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff7d8d"),
-		Deep:       ui.Hex("#050a12"),
-		AmbientTop: ui.Hex("#0a1320"), AmbientMid: ui.Hex("#070e18"), AmbientBottom: ui.Hex("#050911"),
-		Panel: ui.RGBA(12, 20, 33, 0.66), Raised: ui.RGBA(20, 32, 50, 0.78),
-		SidebarTop: ui.Hex("#070d16"), SidebarBottom: ui.Hex("#050910"),
+		Ink: ui.Hex("#f8fafc"), Muted: ui.Hex("#9eb2cc"),
+		Accent: ui.Hex("#60a5fa"), AccentHover: ui.Hex("#93c5fd"), AccentPressed: ui.Hex("#3b82f6"), AccentText: ui.Hex("#041526"),
+		Accent2: ui.Hex("#34d399"), Blue: ui.Hex("#60a5fa"), Warning: ui.Hex("#fcd34d"), Danger: ui.Hex("#fb7185"),
+		Deep:       ui.Hex("#0a1120"),
+		AmbientTop: ui.Hex("#0d1629"), AmbientMid: ui.Hex("#111d36"), AmbientBottom: ui.Hex("#0a1122"),
+		Panel: ui.RGBA(18, 28, 48, 0.52), Raised: ui.RGBA(28, 43, 70, 0.65),
+		SidebarTop: ui.Hex("#0a101f"), SidebarBottom: ui.Hex("#080d1a"),
 	},
 	{
 		ID: "nebula", Name: "紫夜",
-		Ink: ui.Hex("#efeaff"), Muted: ui.Hex("#a49cc4"),
-		Accent: ui.Hex("#a78bfa"), AccentHover: ui.Hex("#bfa8ff"), AccentPressed: ui.Hex("#8b6cf0"), AccentText: ui.Hex("#170a33"),
-		Accent2: ui.Hex("#f472b6"), Blue: ui.Hex("#7aa2ff"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff7d8d"),
-		Deep:       ui.Hex("#0a0713"),
-		AmbientTop: ui.Hex("#130f22"), AmbientMid: ui.Hex("#0c0918"), AmbientBottom: ui.Hex("#08050f"),
-		Panel: ui.RGBA(22, 16, 36, 0.66), Raised: ui.RGBA(33, 25, 52, 0.78),
-		SidebarTop: ui.Hex("#0e0a18"), SidebarBottom: ui.Hex("#090610"),
+		Ink: ui.Hex("#f5f3ff"), Muted: ui.Hex("#b4a9d6"),
+		Accent: ui.Hex("#c084fc"), AccentHover: ui.Hex("#d8b4fe"), AccentPressed: ui.Hex("#a855f7"), AccentText: ui.Hex("#1a0836"),
+		Accent2: ui.Hex("#f472b6"), Blue: ui.Hex("#818cf8"), Warning: ui.Hex("#fcd34d"), Danger: ui.Hex("#fb7185"),
+		Deep:       ui.Hex("#0d0919"),
+		AmbientTop: ui.Hex("#161029"), AmbientMid: ui.Hex("#110c21"), AmbientBottom: ui.Hex("#0b0716"),
+		Panel: ui.RGBA(24, 18, 42, 0.54), Raised: ui.RGBA(37, 28, 62, 0.66),
+		SidebarTop: ui.Hex("#100b1e"), SidebarBottom: ui.Hex("#0b0715"),
 	},
 	{
 		ID: "ember", Name: "琥珀",
-		Ink: ui.Hex("#fdf0e4"), Muted: ui.Hex("#b39a86"),
-		Accent: ui.Hex("#ffb547"), AccentHover: ui.Hex("#ffc66f"), AccentPressed: ui.Hex("#e89a2a"), AccentText: ui.Hex("#2a1602"),
-		Accent2: ui.Hex("#ff7d5c"), Blue: ui.Hex("#ff9e6b"), Warning: ui.Hex("#f7c862"), Danger: ui.Hex("#ff6b6b"),
-		Deep:       ui.Hex("#0f0a06"),
-		AmbientTop: ui.Hex("#1a120b"), AmbientMid: ui.Hex("#100b07"), AmbientBottom: ui.Hex("#0a0705"),
-		Panel: ui.RGBA(30, 20, 13, 0.66), Raised: ui.RGBA(45, 31, 20, 0.78),
-		SidebarTop: ui.Hex("#140e09"), SidebarBottom: ui.Hex("#0d0906"),
+		Ink: ui.Hex("#fff7ed"), Muted: ui.Hex("#c7ae98"),
+		Accent: ui.Hex("#fbbf24"), AccentHover: ui.Hex("#fcd34d"), AccentPressed: ui.Hex("#f59e0b"), AccentText: ui.Hex("#261402"),
+		Accent2: ui.Hex("#fb7185"), Blue: ui.Hex("#fb923c"), Warning: ui.Hex("#fcd34d"), Danger: ui.Hex("#f87171"),
+		Deep:       ui.Hex("#110b07"),
+		AmbientTop: ui.Hex("#1d130c"), AmbientMid: ui.Hex("#150e09"), AmbientBottom: ui.Hex("#0e0906"),
+		Panel: ui.RGBA(32, 22, 15, 0.56), Raised: ui.RGBA(48, 33, 22, 0.68),
+		SidebarTop: ui.Hex("#150e09"), SidebarBottom: ui.Hex("#0f0a06"),
 	},
 }
 
@@ -108,8 +109,18 @@ var (
 	panel  ui.Color
 	raised ui.Color
 
-	glassHover ui.Color
-	glassTint  ui.Color
+	glassHover      ui.Color
+	glassTint       ui.Color
+	glassEdgeTop    ui.Color
+	glassEdgeBottom ui.Color
+	glassPillBg     ui.Color
+	glassPillBorder ui.Color
+	glassNavActive  ui.Color
+	glassNavBorder  ui.Color
+	glassWell       ui.Color
+	glassDotGrid    ui.Color
+	glassAurora3    ui.Color
+	healthyGreen    = ui.Hex("#34d399")
 
 	ambientTop    ui.Color
 	ambientMid    ui.Color
@@ -131,6 +142,7 @@ var (
 	ambientCacheBase    ui.LinearGradient
 	ambientCacheGlow1   ui.RadialGradient
 	ambientCacheGlow2   ui.RadialGradient
+	ambientCacheGlow3   ui.RadialGradient
 	ambientCacheValid   bool
 )
 
@@ -191,8 +203,8 @@ func applySkin(item skin) {
 	teal, cyan, blue = item.Accent, item.Accent2, item.Blue
 	warning, danger, deep = item.Warning, item.Danger, item.Deep
 	accentHover, accentPressed, accentText = item.AccentHover, item.AccentPressed, item.AccentText
-	line = item.Accent2.Alpha(0.14)
-	// Default is the original glass look: the overlay transparency alone decides
+	line = ui.RGBA(255, 255, 255, 0.12)
+	// Default is the frosted glass look: the overlay transparency alone decides
 	// how much desktop shows through. The opt-in contrast mode raises the
 	// opacity of surfaces that carry text, inputs and status information.
 	if highContrastRendering.Load() {
@@ -200,8 +212,21 @@ func applySkin(item skin) {
 	} else {
 		panel, raised = item.Panel, item.Raised
 	}
-	glassHover = item.Accent2.Alpha(0.07)
-	glassTint = item.Accent.Alpha(0.13)
+	glassHover = ui.RGBA(255, 255, 255, 0.06)
+	glassTint = ui.RGBA(255, 255, 255, 0.10)
+	glassEdgeTop = ui.RGBA(255, 255, 255, 0.28)
+	glassEdgeBottom = ui.RGBA(255, 255, 255, 0.055)
+	glassPillBg = ui.RGBA(255, 255, 255, 0.075)
+	glassPillBorder = ui.RGBA(255, 255, 255, 0.14)
+	glassNavActive = ui.RGBA(255, 255, 255, 0.095)
+	glassNavBorder = ui.RGBA(255, 255, 255, 0.14)
+	glassWell = ui.RGBA(10, 16, 30, 0.36)
+	glassDotGrid = ui.RGBA(255, 255, 255, 0.085)
+	if item.ID == "ember" {
+		glassAurora3 = ui.Hex("#f43f5e")
+	} else {
+		glassAurora3 = ui.Hex("#a855f7")
+	}
 	ambientTop, ambientMid, ambientBottom = item.AmbientTop, item.AmbientMid, item.AmbientBottom
 	sidebarTop, sidebarBottom = item.SidebarTop, item.SidebarBottom
 }
@@ -231,8 +256,8 @@ func appTheme() *ui.Theme {
 	theme.Selection = teal.Alpha(0.28)
 	theme.Inverse = raised
 	theme.InverseText = ink
-	theme.Scrollbar = cyan.Alpha(0.35)
-	theme.ScrollbarWidth = 8
+	theme.Scrollbar = ui.RGBA(255, 255, 255, 0.26)
+	theme.ScrollbarWidth = 7
 	theme.Radius = 10
 	theme.Font = activeFontStack()
 	theme.FontSize = fontBody
@@ -409,31 +434,32 @@ func (a *App) setHighContrastBackground(enabled bool) {
 }
 
 // appearanceCard 提供皮肤切换、字体选择、透明度与高对比背景设置。
-func (a *App) appearanceCard(c *ui.Context) {
-	cardIcon(c, iconSliders, "外观", "", func() {
+func (a *App) appearanceCard(c *ui.Context) ui.Element {
+	return secondaryCard(c, iconSliders, "外观", "", func() {
+		ui.Button(c, "恢复默认").Height(26).Radius(7).Shrink(0).OnClick(func() {
+			a.uiOpacity = defaultOverlayOpacity
+			a.uiTheme = defaultSkinID
+			a.uiFont = defaultFontID
+			applyUIFont(defaultFontID)
+			a.tableDensity = defaultTableDensity
+			setHighContrastRendering(false)
+			a.appSettings.HighContrastBackground = false
+			a.applyWindowSkin()
+			a.persistAppearance()
+		})
+	}, func() {
 		a.skinChips(c)
 		a.fontChips(c)
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "透明度").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
+			ui.Text(c, "透明度").Width(44).FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
 			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Grow(1).MinWidth(100)
 			if slider.Changed() {
 				a.scheduleAppearanceSave()
 			}
 			ui.Text(c, fmt.Sprintf("%d%%", int(a.uiOpacity*100+0.5))).Width(42).Bold().TextColor(teal).SingleLine().Shrink(0)
-			ui.Button(c, "恢复默认").Shrink(0).OnClick(func() {
-				a.uiOpacity = defaultOverlayOpacity
-				a.uiTheme = defaultSkinID
-				a.uiFont = defaultFontID
-				applyUIFont(defaultFontID)
-				a.tableDensity = defaultTableDensity
-				setHighContrastRendering(false)
-				a.appSettings.HighContrastBackground = false
-				a.applyWindowSkin()
-				a.persistAppearance()
-			})
 		})
 		contrast := a.highContrastBackground()
-		if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
+		if ui.Checkbox(c, &contrast, "高对比背景").Tooltip("增强文字与边框可读性").Changed() {
 			a.setHighContrastBackground(contrast)
 		}
 	})
@@ -443,7 +469,7 @@ func (a *App) appearanceCard(c *ui.Context) {
 func (a *App) fontChips(c *ui.Context) {
 	current := fontPresetByID(a.uiFont).ID
 	ui.Row(c).FillWidth().Wrap().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "字体").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
+		ui.Text(c, "字体").Width(44).FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
 		for _, item := range uiFonts {
 			item := item
 			active := current == item.ID
@@ -484,11 +510,12 @@ func (a *App) fontChips(c *ui.Context) {
 
 // skinChips 是皮肤选择：色块预览 + 名称，点击立即应用。
 func (a *App) skinChips(c *ui.Context) {
-	ui.Row(c).FillWidth().Wrap().Shrink(0).Gap(8).Children(func() {
+	ui.Row(c).FillWidth().Wrap().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "主题").Width(44).FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
 		for _, item := range skins {
 			item := item
 			active := a.uiTheme == item.ID
-			chip := ui.Row(c).Shrink(0).Gap(8).Padding(6, 12).Radius(10).
+			chip := ui.Row(c).Shrink(0).Gap(8).Padding(5, 11).Radius(9).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 			hovered := chip.Hovered()
 			bg := ui.Transparent
@@ -501,6 +528,8 @@ func (a *App) skinChips(c *ui.Context) {
 			chip.Background(bg)
 			if active {
 				chip.Border(1, item.Accent.Alpha(0.45))
+			} else {
+				chip.Border(1, line)
 			}
 			chip.OnClick(func() {
 				a.uiTheme = item.ID
@@ -514,7 +543,7 @@ func (a *App) skinChips(c *ui.Context) {
 				if active {
 					color = item.Accent
 				}
-				ui.Text(c, item.Name).FontSize(fontSmall).TextColor(color)
+				ui.Text(c, item.Name).FontSize(fontSmall).TextColor(color).SingleLine()
 			})
 		}
 	})
@@ -574,63 +603,100 @@ func (a *App) bindShortcuts(c *ui.Context) {
 	}
 }
 
-// navItem 绘制一个导航项：图标 + 文字，选中时青绿渐变、左侧光条与外发光。
+// navItem 绘制一个磨砂玻璃导航项：柔光胶囊底、1px 顶部微高光、清晰白字与主题色图标。
 func (a *App) navItem(c *ui.Context, index int, title string) {
 	active := a.page == index
-	item := ui.Row(c).FillWidth().Height(38).Shrink(0).Padding(0, 12).Gap(10).
+	item := ui.Row(c).FillWidth().Height(36).Shrink(0).Padding(0, 11).Gap(10).
 		Radius(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 	hovered := item.Hovered()
 
 	bg := ui.Transparent
 	switch {
 	case active:
-		bg = glassTint
+		bg = glassNavActive
 	case hovered:
 		bg = glassHover
 	}
 	item.Background(item.AnimateColor("nav-bg", bg, ui.Animation{Duration: 150 * time.Millisecond}))
 	if active {
-		item.Border(1, teal.Alpha(0.28)).Shadow(0, 0, 20, 0, teal.Alpha(0.10))
+		item.Border(1, glassNavBorder).
+			BorderLinearGradient(glassBorderGradient()).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.20)).
+			Shadow(0, 6, 16, -6, ui.RGBA(4, 9, 20, 0.34))
 	}
 	shortcutDigit := (index + 1) % 10
 	item.Label(title).Tooltip(fmt.Sprintf("%s · Ctrl+%d", title, shortcutDigit))
 	item.OnClick(func() { a.switchPage(index) })
 	item.Children(func() {
 		if active {
-			ui.Box(c).Absolute().Left(0).Top(9).Width(3).Height(20).Radius(2).
-				LinearGradient(ui.LinearGradient{Angle: 90, From: teal, To: cyan})
+			ui.Box(c).Absolute().Left(3).Top(10).Width(3).Height(16).Radius(1.5).Background(teal)
 		}
-		color := muted
+		iconColor := muted
+		textColor := muted
 		switch {
 		case active:
-			color = teal
+			iconColor = teal
+			textColor = ink
 		case hovered:
-			color = ink
+			iconColor = ink
+			textColor = ink
 		}
 		icon := iconOverview
 		if index < len(navIcons) {
 			icon = navIcons[index]
 		}
-		ui.Icon(c, icon).Size(18, 18).TextColor(color)
-		text := ui.Text(c, title).FontSize(fontBody).TextColor(color).SingleLine()
+		ui.Icon(c, icon).Size(17, 17).TextColor(iconColor)
+		text := ui.Text(c, title).FontSize(fontBody).TextColor(textColor).SingleLine()
 		if active {
 			text.Bold()
 		}
 		ui.Column(c).Grow(1)
 		if index == pageAbout && a.updateState.Available && !active {
-			ui.Box(c).Size(6, 6).Radius(3).Background(warning).
-				Shadow(0, 0, 8, 0, warning.Alpha(0.8))
-		} else if active {
-			ui.Box(c).Size(5, 5).Radius(3).Background(teal).
-				Shadow(0, 0, 8, 0, teal.Alpha(0.8))
+			ui.Box(c).Size(6, 6).Radius(3).Background(warning)
 		}
 	})
 }
 
-// statusLed 是一枚带外发光的状态灯。
+// statusLed 是一枚精致的状态圆点（柔和微光，克制不刺眼）。
 func statusLed(c *ui.Context, color ui.Color, size float32) ui.Element {
 	return ui.Box(c).Size(size, size).Radius(size/2).Background(color).
-		Shadow(0, 0, size*1.6, 0, color.Alpha(0.55))
+		Shadow(0, 0, size*0.9, 0, color.Alpha(0.32))
+}
+
+// glassIconWell 绘制带柔和主题底色的玻璃微图标徽章（方案 C 核心视觉元素）。
+func glassIconWell(c *ui.Context, icon *ui.SVG, color ui.Color, size float32) ui.Element {
+	iconSize := size * 0.56
+	return ui.Box(c).Size(size, size).Radius(7).Center().Shrink(0).
+		Background(color.Alpha(0.16)).Border(1, color.Alpha(0.30)).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.14)).Children(func() {
+		ui.Icon(c, icon).Size(iconSize, iconSize).TextColor(color)
+	})
+}
+
+// glassCardGradient 返回磨砂玻璃卡片表面斜向微光泽渐变（左上受光、右下柔和）。
+func glassCardGradient(hovered bool) ui.LinearGradient {
+	if highContrastRendering.Load() {
+		topCol := panel.Mix(ui.Hex("#ffffff"), 0.085)
+		botCol := panel.Mix(deep, 0.14)
+		if hovered {
+			topCol = raised.Mix(ui.Hex("#ffffff"), 0.11)
+			botCol = panel.Mix(ui.Hex("#ffffff"), 0.02)
+		}
+		return ui.LinearGradient{Angle: 155, From: topCol, To: botCol}
+	}
+	if hovered {
+		return ui.LinearGradient{Angle: 155, From: ui.RGBA(255, 255, 255, 0.14), To: ui.RGBA(255, 255, 255, 0.055)}
+	}
+	return ui.LinearGradient{Angle: 155, From: ui.RGBA(255, 255, 255, 0.095), To: ui.RGBA(255, 255, 255, 0.032)}
+}
+
+// glassBorderGradient 返回玻璃折射描边渐变（顶部锐利白高光、底部柔和隐去）。
+func glassBorderGradient() ui.LinearGradient {
+	return ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+		{Color: glassEdgeTop, At: 0},
+		{Color: ui.RGBA(255, 255, 255, 0.11), At: 0.28},
+		{Color: glassEdgeBottom, At: 1},
+	}}
 }
 
 // connectionPill 在顶栏显示某条线路的连接状态。
@@ -648,36 +714,45 @@ func connectionPillWithHealth(c *ui.Context, label string, up, gatewayDown bool)
 		color = danger
 		tip = label + "：网关无应答（已自动绕开）"
 	}
-	ui.Row(c).Shrink(0).Gap(7).Padding(5, 11).Radius(11).AlignItems(ui.Center).
-		Background(panel).Border(1, line).
+	ui.Row(c).Shrink(0).Gap(7).Padding(5, 11).Radius(999).AlignItems(ui.Center).
+		Background(glassPillBg).Border(1, glassPillBorder).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.12)).
 		Tooltip(tip).Children(func() {
 		statusLed(c, color, 6)
-		ui.Text(c, label).FontSize(fontCaption).TextColor(muted).SingleLine()
+		ui.Text(c, label).FontSize(fontCaption).TextColor(ink.Alpha(0.88)).SingleLine()
 	})
 }
 
-// modeCard 是侧边栏底部的当前模式卡片。
+// modeCard 是侧边栏底部的磨砂玻璃当前模式卡片。
 func (a *App) modeCard(c *ui.Context) {
-	mode, color := a.modeStatus()
-	ui.Column(c).FillWidth().Shrink(0).Padding(12, 14).Gap(6).Radius(12).
-		Background(panel).Border(1, line).
+	mode, modeColor := a.modeStatus()
+	ledColor := healthyGreen
+	statusLabel := "运行中"
+	if modeColor == danger {
+		ledColor = danger
+		statusLabel = "未联网"
+	} else if modeColor == warning {
+		ledColor = warning
+		statusLabel = "已切回"
+	}
+	cardEl := ui.Column(c).FillWidth().Shrink(0).Padding(12, 13).Gap(5).Radius(14).
+		Border(1, line).BorderLinearGradient(glassBorderGradient()).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.15)).
+		Shadow(0, 8, 22, -6, ui.RGBA(4, 9, 20, 0.32)).
 		Cursor(ui.CursorPointer).Focusable().Tooltip("打开网络拓扑并查看模式").OnClick(func() {
-			a.switchPage(pageTopology)
-			a.topo.SelectedNodeID = topoNodeDefault
-			a.topo.DrawerOpen = true
-		}).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			p.FillRadialGradient(ui.Rect{X: r.X - 40, Y: r.Y - 60, W: 200, H: 200}, ui.RadialGradient{
-				Stops: []ui.GradientStop{{Color: color.Alpha(0.10), At: 0}, {Color: ui.Transparent, At: 1}},
-			}, 0)
-			p.Fill(ui.Rect{X: r.X + 14, Y: r.Y, W: 34, H: 2}, color, 1)
-		}).Children(func() {
-		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-			statusLed(c, color, 6)
-			ui.Text(c, "当前模式").FontSize(fontCaption).LetterSpacing(0.8).TextColor(muted)
+		a.switchPage(pageTopology)
+		a.topo.SelectedNodeID = topoNodeDefault
+		a.topo.DrawerOpen = true
+	})
+	cardEl.LinearGradient(glassCardGradient(cardEl.Hovered()))
+	cardEl.Children(func() {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			statusLed(c, ledColor, 6)
+			ui.Text(c, "当前模式").FontSize(fontCaption).TextColor(muted).Grow(1).SingleLine()
+			ui.Text(c, statusLabel).FontSize(fontCaption).TextColor(ledColor).SingleLine().Shrink(0)
 		})
-		ui.Text(c, mode).FontSize(fontHeading).Bold().TextColor(color).SingleLine()
-		ui.Text(c, "最后同步 "+formatShortSyncTime(a.lastSync)).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(fallbackText(a.lastSync, "尚未同步"))
+		ui.Text(c, mode).FontSize(fontHeading).Bold().TextColor(ink).SingleLine()
+		ui.Text(c, "最后同步 "+formatShortSyncTime(a.lastSync)).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted).SingleLine().Tooltip(fallbackText(a.lastSync, "尚未同步"))
 	})
 }
 
@@ -697,13 +772,15 @@ func ambientGradient(vibrant bool, alpha float32) ui.LinearGradient {
 	return ui.LinearGradient{Angle: 165, Stops: stops}
 }
 
-// drawAmbient 绘制工作区背景：深色渐变与皮肤光晕（按皮肤与透明度缓存，零每帧分配）。
+// drawAmbient 绘制工作区背景：暮色深底 + 三色极光氛围光晕（按皮肤与透明度缓存，零每帧分配）。
 func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
 	alpha = max(0, min(alpha, 1))
 	if !ambientCacheValid || ambientCacheSkin != activeSkinID || ambientCacheVibrant != vibrant || ambientCacheAlpha != alpha {
 		ambientCacheBase = ambientGradient(vibrant, alpha)
-		ambientCacheGlow1 = ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.085), At: 0}, {Color: ui.Transparent, At: 0.72}}}
-		ambientCacheGlow2 = ui.RadialGradient{Stops: []ui.GradientStop{{Color: blue.Alpha(0.07), At: 0}, {Color: ui.Transparent, At: 0.72}}}
+		glowScale := float32(0.55) + 0.45*alpha
+		ambientCacheGlow1 = ui.RadialGradient{Stops: []ui.GradientStop{{Color: cyan.Alpha(0.20 * glowScale), At: 0}, {Color: ui.Transparent, At: 0.70}}}
+		ambientCacheGlow2 = ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.22 * glowScale), At: 0}, {Color: ui.Transparent, At: 0.70}}}
+		ambientCacheGlow3 = ui.RadialGradient{Stops: []ui.GradientStop{{Color: glassAurora3.Alpha(0.15 * glowScale), At: 0}, {Color: ui.Transparent, At: 0.72}}}
 		ambientCacheSkin = activeSkinID
 		ambientCacheVibrant = vibrant
 		ambientCacheAlpha = alpha
@@ -711,23 +788,38 @@ func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
 	}
 	p.FillGradient(r, ambientCacheBase, 0)
 
-	p.FillRadialGradient(ui.Rect{X: r.X + r.W*0.42, Y: r.Y - r.H*0.38, W: r.W * 0.95, H: r.H * 0.95}, ambientCacheGlow1, 0)
-	p.FillRadialGradient(ui.Rect{X: r.X - r.W*0.28, Y: r.Y + r.H*0.52, W: r.W * 0.8, H: r.H * 0.8}, ambientCacheGlow2, 0)
+	// 左上翡翠/青光、右上冰蓝/主光、底部暮紫光晕，营造 VisionOS 级通透深度。
+	p.FillRadialGradient(ui.Rect{X: r.X - r.W*0.18, Y: r.Y - r.H*0.26, W: r.W * 0.78, H: r.H * 0.85}, ambientCacheGlow1, 0)
+	p.FillRadialGradient(ui.Rect{X: r.X + r.W*0.36, Y: r.Y - r.H*0.32, W: r.W * 0.86, H: r.H * 0.88}, ambientCacheGlow2, 0)
+	p.FillRadialGradient(ui.Rect{X: r.X + r.W*0.12, Y: r.Y + r.H*0.42, W: r.W * 0.82, H: r.H * 0.82}, ambientCacheGlow3, 0)
 }
 
-// primaryButton 是主操作按钮：在主题强调色的基础上加外发光和内高光。
+// primaryButton 是主操作按钮：在主题强调色的基础上加柔和投影和顶部折光高光。
 func primaryButton(c *ui.Context, label string) ui.Element {
-	return ui.PrimaryButton(c, label).Radius(9).
-		Shadow(0, 6, 18, -2, teal.Alpha(0.30)).
-		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18))
+	return ui.PrimaryButton(c, label).Radius(10).
+		Shadow(0, 6, 18, -4, teal.Alpha(0.32)).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.24))
+}
+
+// primaryButtonState renders a crisp muted glass button when disabled
+// and full primary chrome only when actionable.
+func primaryButtonState(c *ui.Context, label string, disabled bool) ui.Element {
+	if disabled {
+		return ui.Button(c, label).Radius(10).Disabled(true).
+			Background(glassPillBg).Border(1, line).
+			TextColor(muted)
+	}
+	return primaryButton(c, label)
 }
 
 // emptyState 在列表为空时给出明确引导，避免大片留白。
 func emptyState(c *ui.Context, title, hint string) {
-	ui.Column(c).FillWidth().Shrink(0).Padding(22, 0).Gap(5).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, title).FontSize(fontSmall).TextColor(muted)
+	ui.Column(c).FillWidth().Shrink(0).Padding(18, 16).Gap(6).Radius(12).
+		Background(glassWell).Border(1, line).
+		AlignItems(ui.Center).Children(func() {
+		ui.Text(c, title).FontSize(fontSmall).Bold().TextColor(ink.Alpha(0.90)).TextAlign(ui.Center)
 		if hint != "" {
-			ui.Text(c, hint).FontSize(fontCaption).TextColor(muted)
+			ui.Text(c, hint).FontSize(fontCaption).TextColor(muted).TextAlign(ui.Center)
 		}
 	})
 }

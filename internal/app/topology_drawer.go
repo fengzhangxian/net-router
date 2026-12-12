@@ -18,17 +18,21 @@ func (a *App) topologyInspectorDrawer(c *ui.Context, graph FlowGraph, width floa
 		return
 	}
 	title := a.topoDrawerTitle(graph, a.topo.SelectedNodeID)
-	ui.Column(c).Width(width).FillHeight().Shrink(0).Radius(14).
-		Background(panel).Border(1, line).Children(func() {
+	drawerBg := deep.Mix(ambientMid, 0.92).Alpha(0.97)
+	ui.Column(c).Width(width).FillHeight().Shrink(0).Radius(16).
+		Background(drawerBg).Border(1, glassNavBorder).
+		BorderLinearGradient(glassBorderGradient()).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.16)).
+		Shadow(-16, 0, 42, -6, ui.RGBA(2, 6, 18, 0.62)).Children(func() {
 		// Pinned drawer header
-		ui.Row(c).FillWidth().Shrink(0).Padding(12, 14, 10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Width(3).Height(16).Radius(2).Background(teal)
+		ui.Row(c).FillWidth().Shrink(0).Padding(13, 15, 11, 15).Gap(8).AlignItems(ui.Center).Children(func() {
+			statusLed(c, teal, 7)
 			ui.Text(c, title).FontSize(fontHeading).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(title)
 			iconButton(c, iconClose, "关闭详情面板").OnClick(func() {
 				a.topo.DrawerOpen = false
 			})
 		})
-		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.7))
+		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.75))
 
 		// Scrollable drawer body
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("节点详情滚动区").Children(func() {
@@ -163,14 +167,15 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 			modeVal = "代理"
 		}
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			if ui.Select(c, &modeVal, modeOptions).Label("去向").Width(96).Changed() {
+			if ui.Select(c, &modeVal, modeOptions).Label("去向").Grow(1).MinWidth(100).Changed() {
 				if graph.ProxyFeatureEnabled && modeVal == "代理" {
 					a.programMode = "proxy"
 				} else {
 					a.programMode = "direct"
 				}
 			}
-			primaryButton(c, "添加").Grow(1).Height(32).Disabled(a.busy || strings.TrimSpace(a.programProcess) == "").OnClick(func() {
+			addDisabled := a.busy || strings.TrimSpace(a.programProcess) == ""
+			primaryButtonState(c, "添加", addDisabled).Width(76).Height(32).Shrink(0).OnClick(func() {
 				if !graph.ProxyFeatureEnabled || a.programMode == "" {
 					a.programMode = "direct"
 				}
@@ -187,6 +192,10 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 	drawerSectionLabel(c, "已有程序规则")
 	if a.topo.DrawerGroupTarget != "" {
 		a.drawerGroupFilterPill(c)
+	}
+	if len(a.programs) == 0 {
+		emptyState(c, "暂无程序规则", "在上方输入程序名，或点击捕获窗口添加")
+		return
 	}
 	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选程序").Placeholder("搜索程序名…").FillWidth()
 
@@ -250,7 +259,7 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 	drawerSectionLabel(c, "快速添加域名 / IP / 网段")
 	ui.Column(c).FillWidth().Padding(10).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
-		ui.TextInput(c, &a.topo.QuickRuleInput).Label("目标地址").Placeholder("如 github.com、10.80.0.18 或 172.30.0.0/16").FillWidth()
+		ui.TextInput(c, &a.topo.QuickRuleInput).Label("目标地址").Placeholder("如 github.com 或 10.80.0.0/16").FillWidth()
 		targets := []string{"直连"}
 		if graph.ProxyFeatureEnabled {
 			targets = []string{"代理", "直连"}
@@ -273,7 +282,8 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 		}
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Select(c, &a.topo.QuickRuleMode, targets).Label("出口").Grow(1).MinWidth(100)
-			primaryButton(c, "添加").Height(32).Shrink(0).Disabled(a.busy || strings.TrimSpace(a.topo.QuickRuleInput) == "").OnClick(func() {
+			addDisabled := a.busy || strings.TrimSpace(a.topo.QuickRuleInput) == ""
+			primaryButtonState(c, "添加", addDisabled).Width(76).Height(32).Shrink(0).OnClick(func() {
 				a.addQuickTopologyRule(graph)
 			})
 		})
@@ -282,6 +292,16 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 	drawerSectionLabel(c, "域名与网段规则")
 	if a.topo.DrawerGroupTarget != "" {
 		a.drawerGroupFilterPill(c)
+	}
+	customRouteCount := 0
+	for _, rr := range a.routeRules {
+		if !rr.BuiltIn {
+			customRouteCount++
+		}
+	}
+	if len(a.domainRules) == 0 && customRouteCount == 0 {
+		emptyState(c, "暂无域名或网段规则", "在上方输入域名、IP 或网段并选择出口")
+		return
 	}
 	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选规则").Placeholder("搜索域名或网段…").FillWidth()
 	filter := strings.ToLower(strings.TrimSpace(a.topo.DrawerFilter))

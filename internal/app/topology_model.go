@@ -137,6 +137,7 @@ type TopologyWorkbenchState struct {
 	DrawerGroupTarget  string // optional target node filter when opening rules/programs drawer from a sub-group
 	DrawerGroupLabel   string
 	DrawerOpen         bool
+	ShowOfflineNICs    bool
 	TraceInput         string
 	TraceLastInput     string
 	TracePendingInput  string
@@ -1253,7 +1254,7 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 	case "process":
 		srcNode = topoNodePrograms
 	case "ip", "domain":
-		if res.Matched != "" && res.Matched != "MATCH" && res.Matched != "系统路由" {
+		if res.Matched != "" && res.Matched != "MATCH" && res.Matched != "系统路由" && res.Matched != "本地/内网直连" && res.Matched != "GEOIP,LAN,DIRECT" {
 			srcNode = topoNodeRules
 		}
 	}

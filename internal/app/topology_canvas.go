@@ -25,24 +25,44 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 		if graph.FallbackReason != "" || (graph.Environment.Topology == EnvTopologyOffline) {
 			a.topologyNoticeStrip(c, graph)
 		}
-		ui.Row(c).FillWidth().Grow(1).MinHeight(0).Gap(12).AlignItems(ui.Stretch).Children(func() {
-			// Full-height bordered topology canvas frame that aligns bottom-to-bottom
-			// with the right-hand inspector drawer and leaves zero dead void below.
-			ui.Column(c).Grow(1).MinWidth(0).FillHeight().Radius(14).
-				Background(panel.Alpha(0.38)).Border(1, line.Alpha(0.65)).Children(func() {
+		// Full-width topology canvas container; inspector drawer slides over the
+		// right edge as an elevated overlay so the 3-column diagram NEVER gets
+		// crushed or clipped at any window size (including 1040×720).
+		ui.Box(c).FillWidth().Grow(1).MinHeight(0).Children(func() {
+			ui.Column(c).Fill().Radius(16).
+				Background(glassWell).Border(1, line).
+				InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.10)).Children(func() {
+				if graph.TraceActive && graph.TraceSummary != "" {
+					ui.Row(c).FillWidth().Shrink(0).Padding(8, 14).Gap(8).
+						Background(topoColTrace.Alpha(0.12)).AlignItems(ui.Center).Children(func() {
+						ui.Icon(c, iconSearch).Size(14, 14).TextColor(topoColTrace).Shrink(0)
+						ui.Text(c, "流向命中").FontSize(fontCaption).Bold().TextColor(topoColTrace).Shrink(0)
+						ui.Text(c, graph.TraceSummary).FontSize(fontSmall).Bold().TextColor(ink).Grow(1).MinWidth(0).SingleLine().Tooltip(graph.TraceSummary)
+						if a.topo.TraceResult != nil && a.topo.TraceResult.Matched != "" {
+							ui.Text(c, a.topo.TraceResult.Matched).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+						}
+					})
+					ui.Box(c).FillWidth().Height(1).Background(topoColTrace.Alpha(0.32))
+				}
 				ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("网络拓扑画布").Children(func() {
 					a.topologyFlowCanvas(c, graph, compact, tall)
 				})
-				ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.55))
+				ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.65))
 				a.topologyCanvasFooter(c, graph, compact)
 			})
-			// Contextual slide-in inspector drawer when a node is selected.
 			if a.topo.DrawerOpen && a.topo.SelectedNodeID != "" {
 				drawerWidth := float32(340)
 				if width < 1180 {
-					drawerWidth = 300
+					drawerWidth = 316
 				}
-				a.topologyInspectorDrawer(c, graph, drawerWidth)
+				// Dimmed clickable backdrop scrim prevents underlying canvas text
+				// from distracting and lets clicking outside dismiss the drawer.
+				ui.Box(c).Absolute().Fill().Radius(16).
+					Background(deep.Alpha(0.56)).
+					OnClick(func() { a.topo.DrawerOpen = false })
+				ui.Box(c).Absolute().Right(0).Top(0).Bottom(0).Width(drawerWidth).Children(func() {
+					a.topologyInspectorDrawer(c, graph, drawerWidth)
+				})
 			}
 		})
 	})
@@ -57,7 +77,8 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 			// in pure routing mode keep the toolbar clean and focused on universal routing.
 			if graph.ProxyFeatureEnabled {
 				splitActive := graph.PersistedMode != "wired"
-				ui.Row(c).Shrink(0).Padding(3).Gap(3).Radius(10).Background(panel).Border(1, line).Children(func() {
+				ui.Row(c).Shrink(0).Padding(3).Gap(3).Radius(11).Background(glassPillBg).Border(1, glassPillBorder).
+					InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.12)).Children(func() {
 					a.modeSegmentBtn(c, "智能分流", splitActive, func() {
 						if a.topo.Draft.Dirty() {
 							a.topo.Draft.SetModeOverride("split")
@@ -74,39 +95,59 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 					})
 				})
 			} else {
-				ui.Row(c).Shrink(0).Gap(6).Padding(5, 11).Radius(9).
-					Background(blue.Alpha(0.10)).Border(1, blue.Alpha(0.32)).AlignItems(ui.Center).
+				ui.Row(c).Shrink(0).Gap(6).Padding(6, 12).Radius(10).
+					Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.36)).
+					InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.14)).AlignItems(ui.Center).
 					Tooltip("当前为通用网络路由模式（不依赖代理与订阅），可在「设置 → 代理与订阅」按需开启代理联动").
 					Children(func() {
-						statusLed(c, blue, 6)
-						ui.Text(c, "通用网络路由").FontSize(fontCaption).Bold().TextColor(blue).SingleLine()
+						statusLed(c, teal, 6)
+						ui.Text(c, "通用网络路由").FontSize(fontCaption).Bold().TextColor(teal).SingleLine()
 					})
 			}
 
-			// Environment pill
-			envColor := teal
+			// Environment chip (frosted neutral pill so it never competes with mode pill)
+			envColor := ink.Alpha(0.78)
+			envBg := glassPillBg
+			envBorder := glassPillBorder
 			if graph.Environment.Topology == EnvTopologyOffline {
 				envColor = danger
+				envBg = danger.Alpha(0.14)
+				envBorder = danger.Alpha(0.34)
 			} else if graph.WifiAutoFailover {
 				envColor = warning
+				envBg = warning.Alpha(0.14)
+				envBorder = warning.Alpha(0.34)
 			}
-			ui.Row(c).Shrink(0).Gap(6).Padding(5, 10).Radius(9).
-				Background(envColor.Alpha(0.10)).Border(1, envColor.Alpha(0.32)).AlignItems(ui.Center).Children(func() {
-				statusLed(c, envColor, 6)
-				ui.Text(c, graph.Environment.StrategyTitle).FontSize(fontCaption).TextColor(envColor).SingleLine()
+			envLabel := fallbackText(graph.Environment.TopologyLabel, graph.Environment.StrategyTitle)
+			if graph.ProxyFeatureEnabled {
+				envLabel = graph.Environment.StrategyTitle
+			}
+			ui.Row(c).Shrink(0).Gap(6).Padding(6, 11).Radius(10).
+				Background(envBg).Border(1, envBorder).AlignItems(ui.Center).Children(func() {
+				statusLed(c, envColor, 5)
+				ui.Text(c, envLabel).FontSize(fontCaption).TextColor(envColor).SingleLine()
 			})
 
-			// Live path tracer input
-			ui.Row(c).Grow(1).MinWidth(220).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Width(1).Height(18).Background(line).Shrink(0)
+
+			// Recessed frosted glass path tracer search input with integrated clear button
+			ui.Row(c).Grow(1).MinWidth(220).Padding(0, 8, 0, 11).Gap(7).Radius(11).
+				Background(glassWell).Border(1, glassPillBorder).
+				InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.08)).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, iconSearch).Size(14, 14).TextColor(muted).Shrink(0)
 				tracer := ui.TextInput(c, &a.topo.TraceInput).
 					Label("流向探测").
 					Placeholder("输入域名、IP 或程序名查看流向（如 github.com）").
-					Grow(1).MinWidth(160)
+					Border(0, ui.Transparent).Background(ui.Transparent).
+					Grow(1).MinWidth(140)
 				if tracer.Changed() {
 					a.topo.TraceLastInput = ""
+					if strings.TrimSpace(a.topo.TraceInput) != "" && a.topo.DrawerOpen {
+						a.topo.DrawerOpen = false
+					}
 				}
 				if strings.TrimSpace(a.topo.TraceInput) != "" {
-					iconButton(c, iconClose, "清除流向探测").OnClick(func() {
+					iconButton(c, iconClose, "清除流向探测").Width(24).Height(24).OnClick(func() {
 						a.topo.stopTraceTimer()
 						a.topo.TraceInput = ""
 						a.topo.TraceLastInput = ""
@@ -125,7 +166,7 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 						ui.Box(c).Size(6, 6).Radius(3).Background(warning)
 						ui.Text(c, fmt.Sprintf("待应用 %d 项", count)).FontSize(fontCaption).TextColor(warning).SingleLine()
 					})
-					primaryButton(c, "应用变更").Disabled(a.busy).OnClick(a.applyTopologyDraft)
+					primaryButtonState(c, "应用变更", a.busy).OnClick(a.applyTopologyDraft)
 					ui.Button(c, "撤销").Disabled(a.busy).OnClick(func() {
 						a.topo.Draft.Reset()
 						a.status = "已撤销未应用的拓扑变更"
@@ -133,19 +174,6 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 				})
 			}
 		})
-
-		// Compact trace result strip when user typed a query
-		if graph.TraceActive && graph.TraceSummary != "" {
-			ui.Row(c).FillWidth().Shrink(0).Padding(7, 12).Gap(8).Radius(9).
-				Background(teal.Alpha(0.10)).Border(1, teal.Alpha(0.35)).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconSearch).Size(14, 14).TextColor(teal).Shrink(0)
-				ui.Text(c, "流向命中").FontSize(fontCaption).Bold().TextColor(teal).Shrink(0)
-				ui.Text(c, graph.TraceSummary).FontSize(fontSmall).Bold().TextColor(ink).Grow(1).MinWidth(0).SingleLine().Tooltip(graph.TraceSummary)
-				if a.topo.TraceResult != nil && a.topo.TraceResult.Matched != "" {
-					ui.Text(c, a.topo.TraceResult.Matched).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
-				}
-			})
-		}
 	})
 }
 
@@ -199,22 +227,25 @@ func (a *App) topologyNoticeStrip(c *ui.Context, graph FlowGraph) {
 // topologyFlowCanvas draws the 3-column visual topology with smooth bezier flow
 // curves connecting Left (Sources) -> Middle (Handlers/Tunnels) -> Right (NICs).
 func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall bool) {
-	colGap := float32(56)
+	colGap := float32(58)
 	colMinWidth := float32(180)
-	cardGap := float32(12)
+	cardGap := float32(13)
+	padTop, padH := float32(28), float32(18)
 	if compact {
-		colGap = 18
-		colMinWidth = 140
+		colGap = 40
+		colMinWidth = 148
 		cardGap = 10
+		padTop, padH = 18, 12
 	}
 	chipLimit := 6
 	if tall {
 		chipLimit = 12
 	}
-	canvas := ui.Box(c).FillWidth().Padding(14, 12, 16, 12)
+	canvas := ui.Box(c).FillWidth().Padding(padTop, padH, 22, padH)
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.topo.CanvasOriginX = r.X
 		a.topo.CanvasOriginY = r.Y
+		drawCanvasDotGrid(p, r, 24, glassDotGrid)
 		a.drawTopologyEdges(p, r, graph)
 	})
 	canvas.DrawOver(func(p *ui.Painter, r ui.Rect) {
@@ -226,8 +257,8 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(cardGap).Children(func() {
 				topoColumnHeader(c, "流量来源", "拖拽卡片到右侧节点即可改分流")
 				a.topoDefaultSourceCard(c, graph)
-				a.topoProgramsSourceCard(c, graph, chipLimit)
-				a.topoRulesSourceCard(c, graph, chipLimit)
+				a.topoProgramsSourceCard(c, graph, chipLimit, compact)
+				a.topoRulesSourceCard(c, graph, chipLimit, compact)
 			})
 
 			// Column 2: Processing & Tunnels
@@ -240,9 +271,9 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 				if graph.ProxyFeatureEnabled {
 					a.topoProxyHandlerCard(c, graph)
 				}
-				a.topoDirectHandlerCard(c, graph)
+				a.topoDirectHandlerCard(c, graph, compact)
 				for _, vpn := range graph.VPNs {
-					a.topoVPNHandlerCard(c, graph, vpn)
+					a.topoVPNHandlerCard(c, graph, vpn, compact)
 				}
 			})
 
@@ -254,8 +285,50 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 						ui.Text(c, "未检测到物理网卡").FontSize(fontSmall).TextColor(muted)
 					})
 				} else {
+					var onlineNICs []FlowNICNode
+					var offlineNICs []FlowNICNode
 					for _, nic := range graph.NICs {
-						a.topoNICCard(c, graph, nic)
+						if nic.Up || nic.CarriesDirect || nic.CarriesProxy || a.topo.SelectedNodeID == nic.NodeID {
+							onlineNICs = append(onlineNICs, nic)
+						} else {
+							offlineNICs = append(offlineNICs, nic)
+						}
+					}
+					collapseOffline := len(onlineNICs) > 0 && len(offlineNICs) >= 2
+					if !collapseOffline {
+						for _, nic := range graph.NICs {
+							a.topoNICCard(c, graph, nic, compact)
+						}
+					} else {
+						for _, nic := range onlineNICs {
+							a.topoNICCard(c, graph, nic, compact)
+						}
+						if a.topo.ShowOfflineNICs {
+							for _, nic := range offlineNICs {
+								a.topoNICCard(c, graph, nic, compact)
+							}
+						}
+						toggleText := fmt.Sprintf("已断开网卡 (%d) · 点击展开", len(offlineNICs))
+						if compact {
+							toggleText = fmt.Sprintf("已断开网卡 (%d)", len(offlineNICs))
+						}
+						toggleIcon := iconDown
+						if a.topo.ShowOfflineNICs {
+							toggleText = fmt.Sprintf("收起已断开网卡 (%d)", len(offlineNICs))
+							if compact {
+								toggleText = fmt.Sprintf("收起 (%d)", len(offlineNICs))
+							}
+							toggleIcon = iconUp
+						}
+						ui.Row(c).FillWidth().Padding(9, 12).Gap(8).Radius(12).
+							Background(glassPillBg).Border(1, line).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).
+							OnClick(func() { a.topo.ShowOfflineNICs = !a.topo.ShowOfflineNICs }).
+							Children(func() {
+								ui.Box(c).Size(6, 6).Radius(3).Background(muted.Alpha(0.7)).Shrink(0)
+								ui.Text(c, toggleText).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
+								ui.Icon(c, toggleIcon).Size(13, 13).TextColor(muted).Shrink(0)
+							})
 					}
 				}
 			})
@@ -267,6 +340,7 @@ var (
 	topoColProxy  = ui.Hex("#34d399") // 青绿：代理
 	topoColDirect = ui.Hex("#60a5fa") // 天蓝：系统直连
 	topoColVPN    = ui.Hex("#c084fc") // 紫罗兰：VPN 隧道
+	topoColTrace  = ui.Hex("#fbbf24") // 琥珀金：流向探测高亮（与直连/代理/VPN 完全区分）
 	topoColWhite  = ui.Hex("#ffffff")
 )
 
@@ -294,11 +368,18 @@ func (a *App) topologyCanvasFooter(c *ui.Context, graph FlowGraph, compact bool)
 		if len(graph.VPNs) > 0 {
 			topoLegendDot(c, topoFlowColor("vpn"), "VPN 隧道")
 		}
-		topoLegendDot(c, topoFlowColor("draft"), "自动切回/草稿")
+		if graph.TraceActive {
+			topoLegendDot(c, topoColTrace, "追踪路径")
+		} else if graph.WifiAutoFailover || a.topo.Draft.Dirty() {
+			topoLegendDot(c, topoFlowColor("draft"), "自动切回 / 待应用")
+		}
 		ui.Box(c).Grow(1)
-		if !compact {
+		if compact {
+			summary := fmt.Sprintf("%d 路由 · %d 程序 · %d 规则", len(a.snapshot.Routes), graph.TotalPrograms, graph.TotalRules)
+			ui.Text(c, summary).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted.Alpha(0.88)).SingleLine().Shrink(0)
+		} else {
 			summary := fmt.Sprintf("%d 条 IPv4 路由 · %d 程序 · %d 规则", len(a.snapshot.Routes), graph.TotalPrograms, graph.TotalRules)
-			ui.Text(c, summary).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+			ui.Text(c, summary).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted.Alpha(0.92)).SingleLine().Shrink(0)
 		}
 	})
 }
@@ -312,8 +393,7 @@ func topoLegendDot(c *ui.Context, color ui.Color, label string) {
 
 func topoColumnHeader(c *ui.Context, title, tooltip string) {
 	ui.Row(c).FillWidth().Padding(0, 4, 2, 4).Gap(6).AlignItems(ui.Center).Tooltip(tooltip).Children(func() {
-		ui.Box(c).Size(6, 6).Radius(3).Background(teal.Alpha(0.75))
-		ui.Text(c, title).FontSize(fontCaption).Bold().LetterSpacing(0.8).TextColor(muted).SingleLine()
+		ui.Text(c, title).FontSize(fontCaption).Bold().LetterSpacing(1.0).TextColor(muted.Alpha(0.82)).SingleLine()
 	})
 }
 
@@ -343,9 +423,9 @@ func (a *App) topoNodeBorder(nodeID string, graph FlowGraph, dropHighlight bool,
 		return 2, teal
 	}
 	if graph.TraceActive && graph.TraceHighlightNode[nodeID] {
-		return 1.8, accent
+		return 2.0, topoColTrace
 	}
-	if a.topo.DrawerOpen && a.topo.SelectedNodeID == nodeID {
+	if a.topo.DrawerOpen && a.topo.SelectedNodeID == nodeID && !graph.TraceActive {
 		return 1.5, accent.Alpha(0.85)
 	}
 	return 1, line
@@ -398,20 +478,29 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 	if graph.ProxyFeatureEnabled {
 		defaultTip = "点击查看模式策略；也可拖到「代理内核」或「系统直连」切换默认流向"
 	}
-	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
-		Background(panel).Border(bw, bc).Cursor(ui.CursorPointer).
+	cardBox := ui.Column(c).FillWidth().Padding(13, 14).Gap(7).Radius(15).
+		Border(bw, bc).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.22)).
+		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.36)).
+		Cursor(ui.CursorPointer).
 		Tooltip(defaultTip).
 		OnClick(func() { a.selectTopoNode(topoNodeDefault) })
+	if bw <= 1 {
+		cardBox.BorderLinearGradient(glassBorderGradient())
+	}
+	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 	if !a.busy && graph.ProxyFeatureEnabled {
 		cardBox.Drag(topoDragPayload{Kind: topoDragDefault, ID: topoNodeDefault, Label: "默认全部流量"})
 	}
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(topoNodeDefault, r)
-		p.Fill(ui.Rect{X: r.X, Y: r.Y + 12, W: 3, H: max(12, r.H-24)}, accent, 2)
+	})
+	cardBox.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		p.Fill(ui.Rect{X: r.X + 1, Y: r.Y + 14, W: 2.5, H: max(12, r.H-28)}, accent, 1.5)
 	})
 	cardBox.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, iconGlobe).Size(16, 16).TextColor(accent).Shrink(0)
+			glassIconWell(c, iconGlobe, accent, 24)
 			ui.Text(c, "默认全部流量").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
 			if graph.ProxyFeatureEnabled {
 				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
@@ -419,7 +508,7 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 		})
 		ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "当前流向").FontSize(fontCaption).TextColor(muted).Shrink(0)
-			ui.Row(c).Shrink(0).Padding(2, 8).Radius(7).Background(accent.Alpha(0.14)).Border(1, accent.Alpha(0.35)).Children(func() {
+			ui.Row(c).Shrink(0).Padding(2, 8).Radius(7).Background(accent.Alpha(0.18)).Border(1, accent.Alpha(0.36)).Children(func() {
 				ui.Text(c, targetText).FontSize(fontCaption).Bold().TextColor(accent).SingleLine()
 			})
 			if noteText != "" {
@@ -429,23 +518,51 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 	})
 }
 
-func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph, maxChips int) {
+func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph, maxChips int, compact bool) {
 	bw, bc := a.topoNodeBorder(topoNodePrograms, graph, false, topoFlowColor("direct"))
-	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).
-		Background(panel).Border(bw, bc).
+	padV, padH := float32(12), float32(13)
+	if compact {
+		padV, padH = 10, 10
+	}
+	cardBox := ui.Column(c).FillWidth().Padding(padV, padH).Gap(8).Radius(15).
+		Border(bw, bc).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.20)).
+		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.34)).
 		Label("程序分流")
+	if bw <= 1 {
+		cardBox.BorderLinearGradient(glassBorderGradient())
+	}
+	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(topoNodePrograms, r)
 	})
 	cardBox.Children(func() {
-		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+		titleSize := fontBody
+		if compact {
+			titleSize = fontSmall
+		}
+		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).
 			Tooltip("点击查看全部程序分流规则").
 			OnClick(func() { a.selectTopoNode(topoNodePrograms) }).Children(func() {
-			ui.Icon(c, iconApp).Size(16, 16).TextColor(topoFlowColor("direct")).Shrink(0)
-			ui.Text(c, fmt.Sprintf("程序分流 (%d)", graph.TotalPrograms)).FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
-			ui.Button(c, "+ 添加").Height(24).Radius(7).Shrink(0).OnClick(func() {
-				a.selectTopoNode(topoNodePrograms)
-			})
+			if compact {
+				ui.Icon(c, iconApp).Size(14, 14).TextColor(topoFlowColor("direct")).Shrink(0)
+			} else {
+				glassIconWell(c, iconApp, topoFlowColor("direct"), 22)
+			}
+			ui.Text(c, fmt.Sprintf("程序分流 (%d)", graph.TotalPrograms)).FontSize(titleSize).Bold().Grow(1).MinWidth(0).SingleLine()
+			if compact {
+				ui.Button(c, "+").Width(22).Height(22).Padding(0).Radius(6).Shrink(0).
+					Background(glassPillBg).Border(1, glassPillBorder).
+					Label("+ 添加").Tooltip("添加程序分流规则").OnClick(func() {
+					a.selectTopoNode(topoNodePrograms)
+				})
+			} else {
+				ui.Button(c, "+ 添加").Height(23).Padding(0, 8).Radius(7).FontSize(fontCaption).Shrink(0).
+					Background(glassPillBg).Border(1, glassPillBorder).
+					Label("+ 添加").Tooltip("添加程序分流规则").OnClick(func() {
+					a.selectTopoNode(topoNodePrograms)
+				})
+			}
 		})
 		if len(graph.ProgramGroups) == 0 {
 			ui.Text(c, "暂无程序规则，点击添加").FontSize(fontCaption).TextColor(muted)
@@ -461,23 +578,51 @@ func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph, maxChips in
 	})
 }
 
-func (a *App) topoRulesSourceCard(c *ui.Context, graph FlowGraph, maxChips int) {
+func (a *App) topoRulesSourceCard(c *ui.Context, graph FlowGraph, maxChips int, compact bool) {
 	bw, bc := a.topoNodeBorder(topoNodeRules, graph, false, topoFlowColor("direct"))
-	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).
-		Background(panel).Border(bw, bc).
+	padV, padH := float32(12), float32(13)
+	if compact {
+		padV, padH = 10, 10
+	}
+	cardBox := ui.Column(c).FillWidth().Padding(padV, padH).Gap(8).Radius(15).
+		Border(bw, bc).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.20)).
+		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.34)).
 		Label("域名与网段")
+	if bw <= 1 {
+		cardBox.BorderLinearGradient(glassBorderGradient())
+	}
+	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(topoNodeRules, r)
 	})
 	cardBox.Children(func() {
-		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+		titleSize := fontBody
+		if compact {
+			titleSize = fontSmall
+		}
+		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).
 			Tooltip("点击管理全部域名与网段规则").
 			OnClick(func() { a.selectTopoNode(topoNodeRules) }).Children(func() {
-			ui.Icon(c, iconShield).Size(16, 16).TextColor(topoFlowColor("direct")).Shrink(0)
-			ui.Text(c, fmt.Sprintf("域名与网段 (%d)", graph.TotalRules)).FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
-			ui.Button(c, "+ 添加").Height(24).Radius(7).Shrink(0).OnClick(func() {
-				a.selectTopoNode(topoNodeRules)
-			})
+			if compact {
+				ui.Icon(c, iconShield).Size(14, 14).TextColor(topoFlowColor("direct")).Shrink(0)
+			} else {
+				glassIconWell(c, iconShield, topoFlowColor("direct"), 22)
+			}
+			ui.Text(c, fmt.Sprintf("域名与网段 (%d)", graph.TotalRules)).FontSize(titleSize).Bold().Grow(1).MinWidth(0).SingleLine()
+			if compact {
+				ui.Button(c, "+").Width(22).Height(22).Padding(0).Radius(6).Shrink(0).
+					Background(glassPillBg).Border(1, glassPillBorder).
+					Label("+ 添加").Tooltip("添加域名或网段规则").OnClick(func() {
+					a.selectTopoNode(topoNodeRules)
+				})
+			} else {
+				ui.Button(c, "+ 添加").Height(23).Padding(0, 8).Radius(7).FontSize(fontCaption).Shrink(0).
+					Background(glassPillBg).Border(1, glassPillBorder).
+					Label("+ 添加").Tooltip("添加域名或网段规则").OnClick(func() {
+					a.selectTopoNode(topoNodeRules)
+				})
+			}
 		})
 		if len(graph.RuleGroups) == 0 {
 			ui.Text(c, "点击管理自定义域名与网段").FontSize(fontCaption).TextColor(muted)
@@ -578,10 +723,13 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 	}
 
 	dropOver := false
-	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(7).Radius(12).
-		Background(panel).Cursor(ui.CursorPointer).
+	cardBox := ui.Column(c).FillWidth().Padding(13, 14).Gap(7).Radius(15).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18)).
+		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
+		Cursor(ui.CursorPointer).
 		Tooltip("拖动此卡片到右侧物理网卡可指定代理出口；也可把程序/域名卡片拖放至此").
 		OnClick(func() { a.selectTopoNode(topoNodeProxy) })
+	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
@@ -612,15 +760,20 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 
 	bw, bc := a.topoNodeBorder(topoNodeProxy, graph, dropOver, accent)
 	cardBox.Border(bw, bc)
+	if bw <= 1 {
+		cardBox.BorderLinearGradient(glassBorderGradient())
+	}
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(topoNodeProxy, r)
+	})
+	cardBox.DrawOver(func(p *ui.Painter, r ui.Rect) {
 		if graph.ProxyEnabled && graph.EffectiveMode != "wired" {
-			p.Fill(ui.Rect{X: r.X, Y: r.Y + 12, W: 3, H: max(12, r.H-24)}, accent, 2)
+			p.Fill(ui.Rect{X: r.X + 1, Y: r.Y + 14, W: 2.5, H: max(12, r.H-28)}, accent, 1.5)
 		}
 	})
 	cardBox.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-			statusLed(c, accent, 7)
+			glassIconWell(c, iconBolt, accent, 24)
 			ui.Text(c, "代理内核 (FlClash)").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
 			if graph.ProxyEnabled {
 				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
@@ -628,7 +781,7 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 		})
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Grow(1).MinWidth(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(accent.Alpha(0.14)).Children(func() {
+				ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(accent.Alpha(0.18)).Border(1, accent.Alpha(0.32)).Children(func() {
 					ui.Text(c, fallbackText(graph.ProxyStatusLabel, "自动识别")).FontSize(fontCaption).TextColor(accent).SingleLine()
 				})
 				if graph.ProxyEnabled && graph.EffectiveMode != "wired" {
@@ -644,7 +797,7 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 				}
 			})
 			if rate := formatByteRate(graph.ProxyTrafficBPS); graph.ProxyTrafficBPS >= trafficMinBPSTunnel && rate != "" {
-				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(accent).SingleLine().Shrink(0)
+				ui.Text(c, rate).FontSize(fontCaption).Bold().Font(activeMonoFontStack()).TextColor(accent).SingleLine().Shrink(0)
 			}
 		})
 		if dropOver {
@@ -653,16 +806,25 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 	})
 }
 
-func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
+func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph, compact bool) {
 	dropOver := false
 	directTip := "把网段或域名规则拖放至此即可走系统直连"
 	if graph.ProxyFeatureEnabled {
 		directTip = "把程序、域名或默认流量拖放至此即可走系统直连"
 	}
-	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
-		Background(panel).Cursor(ui.CursorPointer).
+	padV, padH := float32(13), float32(14)
+	iconSz := float32(24)
+	if compact {
+		padV, padH = 10, 11
+		iconSz = 20
+	}
+	cardBox := ui.Column(c).FillWidth().Padding(padV, padH).Gap(7).Radius(15).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18)).
+		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
+		Cursor(ui.CursorPointer).
 		Tooltip(directTip).
 		OnClick(func() { a.selectTopoNode(topoNodeDirect) })
+	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
@@ -695,19 +857,28 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
 	directColor := topoFlowColor("direct")
 	bw, bc := a.topoNodeBorder(topoNodeDirect, graph, dropOver, directColor)
 	cardBox.Border(bw, bc)
+	if bw <= 1 {
+		cardBox.BorderLinearGradient(glassBorderGradient())
+	}
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(topoNodeDirect, r)
-		p.Fill(ui.Rect{X: r.X, Y: r.Y + 12, W: 3, H: max(12, r.H-24)}, directColor, 2)
+	})
+	cardBox.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		p.Fill(ui.Rect{X: r.X + 1, Y: r.Y + 14, W: 2.5, H: max(12, r.H-28)}, directColor, 1.5)
 	})
 	cardBox.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-			statusLed(c, directColor, 7)
+			glassIconWell(c, iconRoute, directColor, iconSz)
 			ui.Text(c, "系统直连").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
 		})
-		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "经 "+fallbackText(graph.DirectNICName, "主出口")+" 直接出站").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
+		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+			sub := "经 " + fallbackText(graph.DirectNICName, "主出口") + " 直接出站"
+			if compact {
+				sub = "经 " + fallbackText(graph.DirectNICName, "主出口")
+			}
+			ui.Text(c, sub).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
 			if rate := formatByteRate(graph.DirectTrafficBPS); graph.DirectTrafficBPS >= trafficMinBPSPhysical && rate != "" {
-				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(directColor).SingleLine().Shrink(0)
+				ui.Text(c, rate).FontSize(fontCaption).Bold().Font(activeMonoFontStack()).TextColor(directColor).SingleLine().Shrink(0)
 			}
 		})
 		if dropOver {
@@ -716,17 +887,26 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
 	})
 }
 
-func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode) {
+func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode, compact bool) {
 	dropOver := false
 	vpnColor := topoFlowColor("vpn")
 	vpnTip := "已自动识别该 VPN 专网段并保留直连路由；拖入网段规则可指定走此隧道"
 	if graph.ProxyFeatureEnabled {
 		vpnTip = "已自动识别并从代理 TUN 排除该 VPN 专网段；拖入网段规则可指定走此隧道"
 	}
-	cardBox := ui.Column(c).FillWidth().Padding(11, 14).Gap(6).Radius(12).
-		Background(panel).Cursor(ui.CursorPointer).
+	padV, padH := float32(12), float32(14)
+	iconSz := float32(22)
+	if compact {
+		padV, padH = 10, 10
+		iconSz = 19
+	}
+	cardBox := ui.Column(c).FillWidth().Padding(padV, padH).Gap(6).Radius(15).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18)).
+		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
+		Cursor(ui.CursorPointer).
 		Tooltip(vpnTip).
 		OnClick(func() { a.selectTopoNode(vpn.NodeID) })
+	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok && payload.Kind == topoDragRoute {
@@ -740,39 +920,55 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 
 	bw, bc := a.topoNodeBorder(vpn.NodeID, graph, dropOver, vpnColor)
 	cardBox.Border(bw, bc)
+	if bw <= 1 {
+		cardBox.BorderLinearGradient(glassBorderGradient())
+	}
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(vpn.NodeID, r)
-		p.Fill(ui.Rect{X: r.X, Y: r.Y + 10, W: 3, H: max(10, r.H-20)}, vpnColor, 2)
+	})
+	cardBox.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		p.Fill(ui.Rect{X: r.X + 1, Y: r.Y + 14, W: 2.5, H: max(12, r.H-28)}, vpnColor, 1.5)
 	})
 	cardBox.Children(func() {
-		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-			statusLed(c, vpnColor, 6)
+		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+			glassIconWell(c, iconShield, vpnColor, iconSz)
 			vpnLabel := fallbackText(vpn.DisplayName, vpn.Name)
-			ui.Text(c, vpnLabel).FontSize(fontSmall).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(vpn.Name)
-			ui.Row(c).Shrink(0).Padding(2, 6).Radius(5).Background(vpnColor.Alpha(0.16)).Children(func() {
+			vpnTitleSize := fontSmall
+			if compact {
+				vpnTitleSize = fontCaption
+			}
+			ui.Text(c, vpnLabel).FontSize(vpnTitleSize).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(vpn.Name)
+			ui.Row(c).Shrink(0).Padding(1, 6).Radius(6).Background(vpnColor.Alpha(0.18)).Border(1, vpnColor.Alpha(0.32)).Children(func() {
 				ui.Text(c, "VPN").FontSize(fontCaption).TextColor(vpnColor).SingleLine()
 			})
 		})
-		detail := fmt.Sprintf("自动接管 %d 条专网路由", vpn.RouteCount)
+		detail := fmt.Sprintf("接管 %d 段", vpn.RouteCount)
 		if vpn.IPv4 != "" {
-			detail = vpn.IPv4 + " · " + detail
+			if compact {
+				detail = vpn.IPv4
+			} else {
+				detail = vpn.IPv4 + " · " + fmt.Sprintf("%d 段", vpn.RouteCount)
+			}
 		}
-		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, detail).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine().Tooltip(detail)
+		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, detail).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted).Grow(1).MinWidth(0).SingleLine().Tooltip(detail)
 			if rate := formatByteRate(vpn.TrafficBPS); vpn.TrafficBPS >= trafficMinBPSTunnel && rate != "" {
-				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(vpnColor).SingleLine().Shrink(0)
+				ui.Text(c, rate).FontSize(fontCaption).Bold().Font(activeMonoFontStack()).TextColor(vpnColor).SingleLine().Shrink(0)
 			}
 		})
 		if len(vpn.SampleCIDRs) > 0 {
 			ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(4).Children(func() {
 				limit := min(len(vpn.SampleCIDRs), 2)
+				if compact {
+					limit = min(len(vpn.SampleCIDRs), 1)
+				}
 				for _, cidr := range vpn.SampleCIDRs[:limit] {
-					ui.Row(c).Shrink(0).Padding(1, 6).Radius(5).Background(raised).Border(1, vpnColor.Alpha(0.24)).Children(func() {
-						ui.Text(c, cidr).FontSize(fontCaption).TextColor(muted).SingleLine()
+					ui.Row(c).Shrink(0).Padding(2, 6).Radius(6).Background(glassPillBg).Border(1, glassPillBorder).Children(func() {
+						ui.Text(c, cidr).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(ink.Alpha(0.84)).SingleLine()
 					})
 				}
 				if vpn.RouteCount > limit {
-					ui.Row(c).Shrink(0).Padding(1, 6).Radius(5).Background(raised).Children(func() {
+					ui.Row(c).Shrink(0).Padding(2, 6).Radius(6).Background(glassPillBg).Border(1, line).Children(func() {
 						ui.Text(c, fmt.Sprintf("+%d 段", vpn.RouteCount-limit)).FontSize(fontCaption).TextColor(muted).SingleLine()
 					})
 				}
@@ -783,13 +979,15 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 
 // --- Column 3 Cards (Physical NICs) ---
 
-func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
-	healthColor := teal
+func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compact bool) {
+	healthColor := healthyGreen
 	switch nic.Health {
 	case nicHealthDegraded:
 		healthColor = warning
-	case nicHealthDown, nicHealthOffline:
+	case nicHealthDown:
 		healthColor = danger
+	case nicHealthOffline:
+		healthColor = muted
 	}
 
 	dropOver := false
@@ -798,10 +996,19 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
 	if graph.ProxyFeatureEnabled {
 		nicTip = "拖拽到其他网卡可调换默认主出口；可把「代理内核」或网段规则拖放至此"
 	}
-	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
-		Background(panel).Cursor(ui.CursorPointer).
+	padV, padH := float32(13), float32(14)
+	iconSz := float32(24)
+	if compact {
+		padV, padH = 10, 11
+		iconSz = 20
+	}
+	cardBox := ui.Column(c).FillWidth().Padding(padV, padH).Gap(7).Radius(15).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18)).
+		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
+		Cursor(ui.CursorPointer).
 		Tooltip(nicTip).
 		OnClick(func() { a.selectTopoNode(nic.NodeID) })
+	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
@@ -854,43 +1061,74 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
 
 	bw, bc := a.topoNodeBorder(nic.NodeID, graph, dropOver, healthColor)
 	cardBox.Border(bw, bc)
+	if bw <= 1 {
+		cardBox.BorderLinearGradient(glassBorderGradient())
+	}
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(nic.NodeID, r)
-		p.Fill(ui.Rect{X: r.X + r.W - 3, Y: r.Y + 12, W: 3, H: max(12, r.H-24)}, healthColor, 2)
+	})
+	cardBox.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		barColor := healthColor
+		if nic.Health == nicHealthOffline {
+			barColor = muted.Alpha(0.45)
+		}
+		p.Fill(ui.Rect{X: r.X + 1, Y: r.Y + 14, W: 2.5, H: max(12, r.H-28)}, barColor, 1.5)
 	})
 	cardBox.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Gap(7).AlignItems(ui.Center).Children(func() {
-			statusLed(c, healthColor, 7)
+			glassIconWell(c, iconServer, topoFlowColor("direct"), iconSz)
 			ui.Text(c, nic.DisplayName).FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(nic.Name)
-			ui.Row(c).Shrink(0).Padding(2, 6).Radius(5).Background(raised).Border(1, line).Children(func() {
-				ui.Text(c, fmt.Sprintf("#%d %s", nic.Priority, nic.KindLabel)).FontSize(fontCaption).TextColor(muted).SingleLine()
+			ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(glassPillBg).Border(1, glassPillBorder).Children(func() {
+				ui.Text(c, fmt.Sprintf("#%d %s", nic.Priority, nic.KindLabel)).FontSize(fontCaption).TextColor(ink.Alpha(0.75)).SingleLine()
 			})
-			if nic.Up {
-				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
-			}
 		})
-		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Grow(1).MinWidth(0).Gap(5).AlignItems(ui.Center).Children(func() {
+				statusLed(c, healthColor, 5)
 				ui.Text(c, nic.HealthLabel).FontSize(fontCaption).TextColor(healthColor).SingleLine()
-				if nic.IPv4 != "" {
-					ui.Text(c, nic.IPv4).FontSize(fontCaption).TextColor(muted).SingleLine()
-				}
 			})
 			if rate := formatByteRate(nic.TrafficBPS); nic.TrafficBPS >= trafficMinBPSPhysical && rate != "" {
-				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(healthColor).SingleLine().Shrink(0)
+				speedCol := topoFlowColor("direct")
+				if nic.CarriesProxy && !nic.CarriesDirect {
+					speedCol = topoFlowColor("proxy")
+				}
+				ui.Text(c, rate).FontSize(fontCaption).Bold().Font(activeMonoFontStack()).TextColor(speedCol).SingleLine().Shrink(0)
 			}
 		})
-		if nic.CarriesDirect || nic.CarriesProxy {
+		if compact {
+			if nic.IPv4 != "" {
+				ui.Text(c, nic.IPv4).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted).SingleLine()
+			}
+			if nic.CarriesDirect || nic.CarriesProxy {
+				directColor := topoFlowColor("direct")
+				proxyColor := topoFlowColor("proxy")
+				ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+					if nic.CarriesDirect {
+						ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(directColor.Alpha(0.18)).Border(1, directColor.Alpha(0.32)).Children(func() {
+							ui.Text(c, "直连出口").FontSize(fontCaption).TextColor(directColor).SingleLine()
+						})
+					}
+					if nic.CarriesProxy {
+						ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(proxyColor.Alpha(0.18)).Border(1, proxyColor.Alpha(0.32)).Children(func() {
+							ui.Text(c, "代理出口").FontSize(fontCaption).TextColor(proxyColor).SingleLine()
+						})
+					}
+				})
+			}
+		} else if nic.IPv4 != "" || nic.CarriesDirect || nic.CarriesProxy {
 			directColor := topoFlowColor("direct")
 			proxyColor := topoFlowColor("proxy")
-			ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).Children(func() {
+			ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+				if nic.IPv4 != "" {
+					ui.Text(c, nic.IPv4).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
+				}
 				if nic.CarriesDirect {
-					ui.Row(c).Shrink(0).Padding(2, 7).Radius(5).Background(directColor.Alpha(0.15)).Children(func() {
+					ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(directColor.Alpha(0.18)).Border(1, directColor.Alpha(0.32)).Children(func() {
 						ui.Text(c, "直连出口").FontSize(fontCaption).TextColor(directColor).SingleLine()
 					})
 				}
 				if nic.CarriesProxy {
-					ui.Row(c).Shrink(0).Padding(2, 7).Radius(5).Background(proxyColor.Alpha(0.15)).Children(func() {
+					ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(proxyColor.Alpha(0.18)).Border(1, proxyColor.Alpha(0.32)).Children(func() {
 						ui.Text(c, "代理出口").FontSize(fontCaption).TextColor(proxyColor).SingleLine()
 					})
 				}
@@ -977,9 +1215,9 @@ func (a *App) ensureEdgeCurves(graph FlowGraph) []topoCachedEdge {
 		sort.SliceStable(indices, func(aIdx, bIdx int) bool {
 			return sortBy(indices[aIdx]) < sortBy(indices[bIdx])
 		})
-		step := float32(8)
-		if float32(len(indices)-1)*step > 36 {
-			step = 36 / float32(len(indices)-1)
+		step := float32(22)
+		if float32(len(indices)-1)*step > 52 {
+			step = 52 / float32(len(indices)-1)
 		}
 		mid := float32(len(indices)-1) / 2
 		for pos, edgeIdx := range indices {
@@ -1006,10 +1244,10 @@ func (a *App) ensureEdgeCurves(graph FlowGraph) []topoCachedEdge {
 			continue
 		}
 		dx := (x2 - x1) * 0.48
-		sx, sy := x1+2, y1
+		sx, sy := x1+3, y1
 		c1x, c1y := x1+dx, y1
 		c2x, c2y := x2-dx, y2
-		ex, ey := x2-4, y2
+		ex, ey := x2-6, y2
 		ce := topoCachedEdge{
 			sx: sx, sy: sy, c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, ex: ex, ey: ey,
 			kind: edge.Kind, dashed: edge.Dashed, highlighted: edge.Highlighted, dimmed: edge.Dimmed, trafficBPS: edge.TrafficBPS,
@@ -1049,6 +1287,8 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 		width := float32(1.9)
 		alpha := float32(0.68)
 		if ce.highlighted {
+			// Unify all hops of an active Path Trace into one unmistakable trace color.
+			color = topoColTrace
 			width = 3.0
 			alpha = 0.98
 		} else if ce.dimmed {
@@ -1074,14 +1314,27 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 			p.StrokePolyline(worldPts[:], width, opaqueLine)
 		}
 
-		// Port dot at source and crisp 2-segment GPU arrowhead at destination.
-		portColor := color.Alpha(min(1, alpha+0.28))
-		x1 := ox + ce.sx - 2
-		x2 := ox + ce.ex + 4
-		p.Fill(ui.Rect{X: x1 - 1, Y: y1 - 2.5, W: 5, H: 5}, portColor, 2.5)
-		arrowW := max(1.5, width*0.8)
-		p.StrokePolyline([][2]float32{{x2 - 9, y2 - 3.5}, {x2 - 2, y2}}, arrowW, portColor)
-		p.StrokePolyline([][2]float32{{x2 - 9, y2 + 3.5}, {x2 - 2, y2}}, arrowW, portColor)
+		// Clean frosted glass port circles cleanly anchored outside both cards (no jagged chevrons).
+		portColor := color.Alpha(min(1, alpha+0.30))
+		x1 := ox + ce.sx
+		x2 := ox + ce.ex + 2
+		p.Fill(ui.Rect{X: x1 - 3, Y: y1 - 3, W: 6, H: 6}, portColor.Alpha(0.28), 3)
+		p.Fill(ui.Rect{X: x1 - 2, Y: y1 - 2, W: 4, H: 4}, portColor, 2)
+		p.Fill(ui.Rect{X: x2 - 3, Y: y2 - 3, W: 6, H: 6}, portColor.Alpha(0.28), 3)
+		p.Fill(ui.Rect{X: x2 - 2, Y: y2 - 2, W: 4, H: 4}, portColor, 2)
+	}
+}
+
+// drawCanvasDotGrid paints a crisp, understated 24px engineering dot grid on the
+// topology canvas background (runs only on canvas repaint, not at 30fps).
+func drawCanvasDotGrid(p *ui.Painter, r ui.Rect, step float32, color ui.Color) {
+	if step < 12 || r.W <= 0 || r.H <= 0 {
+		return
+	}
+	for y := r.Y + step*0.5; y < r.Y+r.H-4; y += step {
+		for x := r.X + step*0.5; x < r.X+r.W-4; x += step {
+			p.Fill(ui.Rect{X: x, Y: y, W: 1.8, H: 1.8}, color, 0.9)
+		}
 	}
 }
 
@@ -1102,7 +1355,11 @@ func (a *App) drawTopologyPulses(p *ui.Painter, canvasRect ui.Rect, graph FlowGr
 			continue
 		}
 		anyPulse = true
-		drawFlowTrafficPulses(p, ox+ce.sx, oy+ce.sy, ox+ce.c1x, oy+ce.c1y, ox+ce.c2x, oy+ce.c2y, ox+ce.ex, oy+ce.ey, topoFlowColor(ce.kind), ce.trafficBPS, nowSec, i)
+		pulseColor := topoFlowColor(ce.kind)
+		if ce.highlighted {
+			pulseColor = topoColTrace
+		}
+		drawFlowTrafficPulses(p, ox+ce.sx, oy+ce.sy, ox+ce.c1x, oy+ce.c1y, ox+ce.c2x, oy+ce.c2y, ox+ce.ex, oy+ce.ey, pulseColor, ce.trafficBPS, nowSec, i)
 	}
 	if anyPulse && a.win != nil && !a.windowHidden.Load() && a.activePage.Load() == pageTopology {
 		p.AnimationFrameRate(30)
@@ -1163,30 +1420,32 @@ func cubicBezierPoint(x0, y0, x1, y1, x2, y2, x3, y3, t float32) (float32, float
 }
 
 func drawFlowTrafficPulses(p *ui.Painter, x0, y0, x1, y1, x2, y2, x3, y3 float32, color ui.Color, bps, nowSec float64, edgeIdx int) {
+	span := float32(math.Hypot(float64(x3-x0), float64(y3-y0)))
 	dotCount := 1
-	periodSec := 2.1
+	periodSec := 2.2
 	switch {
-	case bps >= 512*1024:
-		dotCount = 3
-		periodSec = 1.15
-	case bps >= 32*1024:
+	case bps >= 512*1024 && span >= 95:
 		dotCount = 2
-		periodSec = 1.55
+		periodSec = 1.45
+	case bps >= 32*1024:
+		dotCount = 1
+		periodSec = 1.75
 	}
-	basePhase := math.Mod(nowSec/periodSec+float64(edgeIdx)*0.19, 1.0)
-	coreColor := color.Mix(topoColWhite, 0.72)
+	basePhase := math.Mod(nowSec/periodSec+float64(edgeIdx)*0.23, 1.0)
+	coreColor := color.Mix(topoColWhite, 0.78)
 	for d := 0; d < dotCount; d++ {
-		t := float32(math.Mod(basePhase+float64(d)/float64(dotCount), 1.0))
+		rawT := float32(math.Mod(basePhase+float64(d)/float64(dotCount), 1.0))
+		t := 0.08 + rawT*0.84
 		fade := float32(1.0)
-		if t < 0.08 {
-			fade = t / 0.08
-		} else if t > 0.92 {
-			fade = (1 - t) / 0.08
+		if rawT < 0.14 {
+			fade = rawT / 0.14
+		} else if rawT > 0.86 {
+			fade = (1 - rawT) / 0.14
 		}
 		px, py := cubicBezierPoint(x0, y0, x1, y1, x2, y2, x3, y3, t)
-		// Soft outer halo -> luminous mid ring -> bright core (all GPU SDF fills)
-		p.Fill(ui.Rect{X: px - 7.5, Y: py - 7.5, W: 15, H: 15}, color.Alpha(0.24*fade), 7.5)
-		p.Fill(ui.Rect{X: px - 4.2, Y: py - 4.2, W: 8.4, H: 8.4}, color.Alpha(0.58*fade), 4.2)
-		p.Fill(ui.Rect{X: px - 2.1, Y: py - 2.1, W: 4.2, H: 4.2}, coreColor.Alpha(0.96*fade), 2.1)
+		// Sleek luminous light bead: subtle soft halo + bright pinpoint core (never a fat caterpillar).
+		p.Fill(ui.Rect{X: px - 4.2, Y: py - 4.2, W: 8.4, H: 8.4}, color.Alpha(0.24*fade), 4.2)
+		p.Fill(ui.Rect{X: px - 2.3, Y: py - 2.3, W: 4.6, H: 4.6}, color.Alpha(0.70*fade), 2.3)
+		p.Fill(ui.Rect{X: px - 1.3, Y: py - 1.3, W: 2.6, H: 2.6}, coreColor.Alpha(0.98*fade), 1.3)
 	}
 }

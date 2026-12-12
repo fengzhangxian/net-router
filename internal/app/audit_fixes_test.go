@@ -486,6 +486,7 @@ func TestAuditEngineApplyAdapterMetricMarksFailedAndOnboardingSwitchPage(t *test
 	root2 := t.TempDir()
 	snap := fixture()
 	a := newApp(Engine{Net: &fakeNetwork{State: snap}, Store: Store{Root: root2}})
+	t.Cleanup(func() { a.stopBackground() })
 	a.snapshot = snap
 	a.page = pageSettings
 	a.activePage.Store(int32(pageSettings))

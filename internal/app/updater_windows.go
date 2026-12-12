@@ -36,6 +36,22 @@ func openExternalURL(raw string) error {
 	return windows.ShellExecute(0, verb, target, nil, nil, windows.SW_SHOWNORMAL)
 }
 
+func openLocalDir(dir string) error {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return errors.New("无效目录")
+	}
+	verb, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	target, err := windows.UTF16PtrFromString(clean)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, verb, target, nil, nil, windows.SW_SHOWNORMAL)
+}
+
 func shellLaunchExe(exePath, workDir string) error {
 	verb, err := windows.UTF16PtrFromString("open")
 	if err != nil {

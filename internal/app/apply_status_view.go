@@ -4,11 +4,11 @@ import "github.com/egoist/mygo/ui"
 
 const secondarySectionGap = 8
 
-// secondaryCard keeps secondary views aligned with unified card styling.
+// secondaryCard keeps secondary views aligned with unified frosted glass card styling.
 func secondaryCard(c *ui.Context, icon *ui.SVG, title, hint string, actions, body func()) ui.Element {
 	return cardPanel(c, 16, 10).Children(func() {
-		ui.Row(c).FillWidth().Gap(secondarySectionGap).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, icon).Size(17, 17).TextColor(teal)
+		ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
+			glassIconWell(c, icon, teal, 26)
 			titleEl := ui.Text(c, title).FontSize(fontHeading).Bold().Grow(1).SingleLine()
 			if hint != "" {
 				titleEl.Tooltip(hint)

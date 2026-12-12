@@ -478,44 +478,53 @@ func (a *App) onboardingWizardView(c *ui.Context, bar ui.TitleBar) {
 			ui.Button(c, "跳过引导").Height(30).Radius(8).Shrink(0).Disabled(a.busy).OnClick(a.skipOnboardingWizard)
 		})
 
+		// Centered wizard container (max-width 900px) so large monitors have
+		// balanced proportions instead of edge-to-edge stretched cards.
+		sidePad := max(padX, (width-900)/2)
+		wizardContainer := func(paddingTop, paddingBottom float32, body func()) {
+			ui.Column(c).FillWidth().Shrink(0).Padding(paddingTop, sidePad, paddingBottom, sidePad).Gap(12).Children(body)
+		}
+
 		// Step indicator bar
-		ui.Row(c).FillWidth().Shrink(0).Padding(4, padX, 12, padX).Gap(10).AlignItems(ui.Center).Children(func() {
-			stepLabels := []string{"1. 确认主线路", "2. 选择工作模式", "3. 启动与生效"}
-			for idx, label := range stepLabels {
-				idx, label := idx, label
-				active := a.onboarding.Step == idx
-				done := a.onboarding.Step > idx
-				col := muted
-				bg := panel.Alpha(0.6)
-				border := line
-				if active {
-					col = teal
-					bg = teal.Alpha(0.14)
-					border = teal.Alpha(0.55)
-				} else if done {
-					col = blue
-					bg = blue.Alpha(0.10)
-					border = blue.Alpha(0.35)
-				}
-				stepPill := ui.Row(c).Grow(1).Padding(8, 12).Gap(8).Radius(10).
-					Background(bg).Border(1, border).AlignItems(ui.Center).Cursor(ui.CursorPointer).
-					OnClick(func() {
-						a.onboarding.Step = idx
-					})
-				stepPill.Children(func() {
-					if done {
-						ui.Icon(c, iconCheck).Size(14, 14).TextColor(col).Shrink(0)
-					} else {
-						statusLed(c, col, 6)
+		wizardContainer(6, 12, func() {
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+				stepLabels := []string{"1. 确认主线路", "2. 选择工作模式", "3. 启动与生效"}
+				for idx, label := range stepLabels {
+					idx, label := idx, label
+					active := a.onboarding.Step == idx
+					done := a.onboarding.Step > idx
+					col := muted
+					bg := panel.Alpha(0.6)
+					border := line
+					if active {
+						col = teal
+						bg = teal.Alpha(0.14)
+						border = teal.Alpha(0.55)
+					} else if done {
+						col = blue
+						bg = blue.Alpha(0.10)
+						border = blue.Alpha(0.35)
 					}
-					ui.Text(c, label).FontSize(fontSmall).Bold().TextColor(col).SingleLine()
-				})
-			}
+					stepPill := ui.Row(c).Grow(1).Padding(8, 12).Gap(8).Radius(10).
+						Background(bg).Border(1, border).Center().Cursor(ui.CursorPointer).
+						OnClick(func() {
+							a.onboarding.Step = idx
+						})
+					stepPill.Children(func() {
+						if done {
+							ui.Icon(c, iconCheck).Size(14, 14).TextColor(col).Shrink(0)
+						} else {
+							statusLed(c, col, 6)
+						}
+						ui.Text(c, label).FontSize(fontSmall).Bold().TextColor(col).SingleLine()
+					})
+				}
+			})
 		})
 
 		// Scrollable step body
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("配置向导内容区").Children(func() {
-			ui.Column(c).FillWidth().Padding(4, padX, 16, padX).Gap(14).Children(func() {
+			ui.Column(c).FillWidth().Padding(4, sidePad, 16, sidePad).Gap(14).Children(func() {
 				switch a.onboarding.Step {
 				case onboardingStepNICs:
 					a.onboardingStepNICsBody(c)
@@ -530,33 +539,37 @@ func (a *App) onboardingWizardView(c *ui.Context, bar ui.TitleBar) {
 		// Pinned footer navigation bar
 		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.7))
 		if a.onboarding.Error != "" {
-			ui.Row(c).FillWidth().Shrink(0).Padding(8, padX, 0, padX).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconWarning).Size(14, 14).TextColor(danger).Shrink(0)
-				ui.Text(c, a.onboarding.Error).FontSize(fontSmall).TextColor(danger).Grow(1).MinWidth(0)
+			wizardContainer(8, 0, func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, iconWarning).Size(14, 14).TextColor(danger).Shrink(0)
+					ui.Text(c, a.onboarding.Error).FontSize(fontSmall).TextColor(danger).Grow(1).MinWidth(0)
+				})
 			})
 		}
-		ui.Row(c).FillWidth().Shrink(0).Padding(12, padX, 16, padX).Gap(10).AlignItems(ui.Center).Children(func() {
-			if a.onboarding.Step > onboardingStepNICs {
-				ui.Button(c, "上一步").Height(34).Radius(9).Disabled(a.busy).OnClick(func() {
-					a.onboarding.Error = ""
-					a.onboarding.Step--
-				})
-			}
-			if a.onboarding.Step == onboardingStepNICs {
-				ui.Button(c, "刷新网卡").Height(34).Radius(9).Disabled(a.busy).OnClick(func() {
-					a.onboarding.Error = ""
-					a.refresh()
-				})
-			}
-			ui.Box(c).Grow(1)
-			if a.onboarding.Step < onboardingStepStartup {
-				primaryButton(c, "下一步").Height(34).Disabled(a.busy).OnClick(func() {
-					a.onboarding.Error = ""
-					a.onboarding.Step++
-				})
-			} else {
-				primaryButton(c, "完成并启用").Height(34).Disabled(a.busy).OnClick(a.completeOnboardingWizard)
-			}
+		wizardContainer(12, 16, func() {
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+				if a.onboarding.Step > onboardingStepNICs {
+					ui.Button(c, "上一步").Height(34).Radius(9).Disabled(a.busy).OnClick(func() {
+						a.onboarding.Error = ""
+						a.onboarding.Step--
+					})
+				}
+				if a.onboarding.Step == onboardingStepNICs {
+					ui.Button(c, "刷新网卡").Height(34).Radius(9).Disabled(a.busy).OnClick(func() {
+						a.onboarding.Error = ""
+						a.refresh()
+					})
+				}
+				ui.Box(c).Grow(1)
+				if a.onboarding.Step < onboardingStepStartup {
+					primaryButtonState(c, "下一步", a.busy).Height(34).OnClick(func() {
+						a.onboarding.Error = ""
+						a.onboarding.Step++
+					})
+				} else {
+					primaryButtonState(c, "完成并启用", a.busy).Height(34).OnClick(a.completeOnboardingWizard)
+				}
+			})
 		})
 	})
 }
@@ -600,7 +613,7 @@ func onboardingTopologySummary(topo NetworkTopology) string {
 	case topo.PhysicalCount == 2 && topo.EthernetCount == 1 && topo.WiFiCount == 1:
 		return "检测到有线 + Wi-Fi 双网卡。已优先将当前已联网的网卡排在第 1 位，你可以一键切换谁做主线路。"
 	default:
-		return fmt.Sprintf("检测到 %d 块物理网卡（有线 %d / 无线 %d）。请确认主线路与备用顺位，程序将严格按你排定的顺序工作。",
+		return fmt.Sprintf("检测到 %d 块物理网卡（有线 %d / 无线 %d），请确认主线路与备用顺位，程序将按此顺位自动工作。",
 			topo.PhysicalCount, topo.EthernetCount, topo.WiFiCount)
 	}
 }
@@ -632,7 +645,7 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 	if !found {
 		stateText, stateColor = "已移除", warning
 	} else if hasDefault {
-		stateText, stateColor = "已联网", teal
+		stateText, stateColor = "已联网", healthyGreen
 	} else if online {
 		stateText, stateColor = "仅内网（无默认网关）", warning
 	}
@@ -669,7 +682,7 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 	rowCard.Children(func() {
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			if total > 1 {
-				handle := iconButton(c, iconDrag, "拖拽调整优先级").Disabled(a.busy)
+				handle := dragGripHandle(c, "拖拽调整优先级", a.busy)
 				if !a.busy {
 					handle.Drag(onboardingNICDrag{ID: pref.ID})
 				}
@@ -680,7 +693,7 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 				roleBadge = "#1 主线路"
 				roleColor = teal
 			}
-			ui.Row(c).Shrink(0).Padding(3, 8).Radius(6).Background(roleColor.Alpha(0.14)).Border(1, roleColor.Alpha(0.35)).Children(func() {
+			ui.Row(c).Width(78).Shrink(0).Center().Padding(3, 6).Radius(6).Background(roleColor.Alpha(0.14)).Border(1, roleColor.Alpha(0.35)).Children(func() {
 				ui.Text(c, roleBadge).FontSize(fontCaption).Bold().TextColor(roleColor).SingleLine()
 			})
 			nameTip := name + "\n系统网卡：" + osName
@@ -693,6 +706,15 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 					if name != osName {
 						ui.Text(c, "("+osName+")").FontSize(fontCaption).TextColor(muted).SingleLine()
 					}
+					iconButtonState(c, iconEdit, "自定义网卡名称", a.busy).Width(24).Height(24).Label("自定义网卡名称 · " + name).OnClick(func() {
+						if a.renamingAdapterID == pref.ID {
+							a.renamingAdapterID = ""
+							a.renamingAdapterText = ""
+						} else {
+							a.renamingAdapterID = pref.ID
+							a.renamingAdapterText = a.adapterCustomName(pref.ID)
+						}
+					})
 				})
 				ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Row(c).Shrink(0).Padding(1, 6).Radius(5).Background(panel).Border(1, line).Children(func() {
@@ -716,25 +738,21 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 					}
 				})
 			})
-			iconButton(c, iconEdit, "自定义网卡名称").Disabled(a.busy).OnClick(func() {
-				if a.renamingAdapterID == pref.ID {
-					a.renamingAdapterID = ""
-					a.renamingAdapterText = ""
-				} else {
-					a.renamingAdapterID = pref.ID
-					a.renamingAdapterText = a.adapterCustomName(pref.ID)
-				}
-			})
 			if total > 1 {
-				if !isPrimary {
-					ui.Button(c, "设为主线路").Height(28).Radius(7).Shrink(0).Disabled(a.busy).OnClick(func() {
+				if isPrimary {
+					ui.Row(c).Width(104).Height(28).Shrink(0).Center().Radius(7).
+						Background(teal.Alpha(0.10)).Children(func() {
+						ui.Text(c, "当前主线路").FontSize(fontCaption).TextColor(teal).SingleLine()
+					})
+				} else {
+					ui.Button(c, "设为主线路").Width(104).Height(28).Radius(7).Shrink(0).Disabled(a.busy).OnClick(func() {
 						a.onboardingSetPrimary(pref.ID)
 					})
 				}
-				iconButton(c, iconUp, "上移").Disabled(a.busy || idx == 0).OnClick(func() {
+				iconButtonState(c, iconUp, "上移", a.busy || idx == 0).Label("上移 · " + name).OnClick(func() {
 					a.onboardingMove(pref.ID, -1)
 				})
-				iconButton(c, iconDown, "下移").Disabled(a.busy || idx == total-1).OnClick(func() {
+				iconButtonState(c, iconDown, "下移", a.busy || idx == total-1).Label("下移 · " + name).OnClick(func() {
 					a.onboardingMove(pref.ID, 1)
 				})
 			}
@@ -766,7 +784,7 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 }
 
 func (a *App) onboardingStepModeBody(c *ui.Context) {
-	cardIcon(c, iconRoute, "选择适合你的工作模式", "Net Router 是通用本地网络路由软件，不强制依赖任何代理或订阅，随时可在设置中切换。", func() {
+	cardIcon(c, iconSliders, "选择适合你的工作模式", "Net Router 是通用本地网络路由软件，不强制依赖任何代理或订阅，随时可在设置中切换。", func() {
 		a.onboardingModeOptionCard(
 			c,
 			!a.onboarding.UseProxy,
@@ -805,15 +823,23 @@ func (a *App) onboardingModeOptionCard(c *ui.Context, selected bool, title, badg
 	box := ui.Column(c).FillWidth().Padding(14, 16).Gap(6).Radius(12).
 		Background(bg).Border(borderW, borderC).Cursor(ui.CursorPointer).OnClick(onClick)
 	box.Children(func() {
-		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
 			if selected {
-				ui.Icon(c, iconCheck).Size(15, 15).TextColor(accent).Shrink(0)
+				ui.Row(c).Size(18, 18).Radius(9).Center().Background(accent).Shrink(0).Children(func() {
+					ui.Icon(c, iconCheck).Size(12, 12).TextColor(deep)
+				})
 			} else {
-				statusLed(c, muted, 7)
+				ui.Box(c).Size(18, 18).Radius(9).Border(1.5, muted.Alpha(0.55)).Background(ui.Transparent).Shrink(0)
 			}
 			ui.Text(c, title).FontSize(fontHeading).Bold().TextColor(ink).SingleLine()
-			ui.Row(c).Shrink(0).Padding(2, 8).Radius(6).Background(accent.Alpha(0.14)).Children(func() {
-				ui.Text(c, badge).FontSize(fontCaption).TextColor(accent).SingleLine()
+			badgeBg := raised
+			badgeText := muted
+			if selected {
+				badgeBg = accent.Alpha(0.16)
+				badgeText = accent
+			}
+			ui.Row(c).Shrink(0).Padding(2, 8).Radius(6).Background(badgeBg).Border(1, badgeText.Alpha(0.28)).Children(func() {
+				ui.Text(c, badge).FontSize(fontCaption).TextColor(badgeText).SingleLine()
 			})
 		})
 		ui.Text(c, desc).FontSize(fontSmall).TextColor(muted)
@@ -823,7 +849,7 @@ func (a *App) onboardingModeOptionCard(c *ui.Context, selected bool, title, badg
 func (a *App) onboardingStepStartupBody(c *ui.Context) {
 	cardIcon(c, iconPower, "启动选项与一键启用", "点击「完成并启用」将一次性保存网络方案、网卡优先级与应用设置。", func() {
 		ui.Checkbox(c, &a.onboarding.StartOnLogin, "开机自启（登录系统后自动启动）").Disabled(a.startup == nil)
-		ui.Checkbox(c, &a.onboarding.AutoApply, "启动时自动应用已保存的网络路由方案")
+		ui.Checkbox(c, &a.onboarding.AutoApply, "启动时自动应用已保存的网络方案")
 		ui.Checkbox(c, &a.onboarding.SilentStart, "静默启动（启动后隐藏到系统托盘）")
 
 		primaryLabel := "未检测到物理网卡"
@@ -848,17 +874,35 @@ func (a *App) onboardingStepStartupBody(c *ui.Context) {
 		if a.onboarding.UseProxy {
 			modeText = "通用路由 + 本地代理内核联动"
 		}
-		startupText := "暂不开启"
+		var startupFlags []string
 		if a.onboarding.StartOnLogin {
-			startupText = "开启"
+			startupFlags = append(startupFlags, "开机自启")
+		}
+		if a.onboarding.AutoApply {
+			startupFlags = append(startupFlags, "启动自动应用方案")
+		}
+		if a.onboarding.SilentStart {
+			startupFlags = append(startupFlags, "静默到托盘")
+		}
+		startupText := "仅手动启动"
+		if len(startupFlags) > 0 {
+			startupText = strings.Join(startupFlags, " · ")
 		}
 
-		ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(10).Background(raised).Border(1, line).Children(func() {
-			ui.Text(c, "配置摘要").FontSize(fontCaption).Bold().TextColor(muted)
-			drawerKV(c, "默认主线路", primaryLabel)
-			drawerKV(c, "备用顺位", backupText)
-			drawerKV(c, "工作模式", modeText)
-			drawerKV(c, "开机自启", startupText)
+		summaryKV := func(k, v string) {
+			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Start).Children(func() {
+				ui.Text(c, k).FontSize(fontCaption).TextColor(muted).Width(84).Shrink(0)
+				ui.Text(c, v).FontSize(fontSmall).TextColor(ink).Grow(1).MinWidth(0)
+			})
+		}
+
+		ui.Column(c).FillWidth().Padding(14, 16).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
+			ui.Text(c, "配置摘要").FontSize(fontSmall).Bold().TextColor(ink)
+			ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.7))
+			summaryKV("默认主线路", primaryLabel)
+			summaryKV("备用顺位", backupText)
+			summaryKV("工作模式", modeText)
+			summaryKV("启动行为", startupText)
 		})
 	})
 }

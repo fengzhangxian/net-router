@@ -13,18 +13,27 @@ func (a *App) configurationHistoryCard(c *ui.Context) {
 }
 
 func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []settingsIssue) {
-	secondaryCard(c, iconHistory, "配置历史", "", func() {
-		iconButton(c, iconSave, "保存数量").Disabled(a.busy).OnClick(a.saveHistoryLimit)
-		iconButton(c, iconRefresh, "刷新历史").Disabled(a.busy || a.configurationHistory == nil).OnClick(func() { a.refreshConfigurationHistory(a.configurationHistory) })
+	secondaryCard(c, iconHistory, "配置历史", "每次应用或恢复网络配置前自动留存快照", func() {
+		ui.Button(c, "刷新").Height(28).Radius(8).Shrink(0).Disabled(a.busy || a.configurationHistory == nil).OnClick(func() { a.refreshConfigurationHistory(a.configurationHistory) })
 	}, func() {
-		settingsInput(c, &a.configurationHistoryLimit, "保留快照数量", "1–1000", 150, settingsIssueFor(issues, "historyLimit"))
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "保留快照数量").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
+			ui.TextInput(c, &a.configurationHistoryLimit).Placeholder("1–1000").Width(88)
+			ui.Button(c, "保存数量").Height(28).Radius(8).Shrink(0).Disabled(a.busy).OnClick(a.saveHistoryLimit)
+			if msg := settingsIssueFor(issues, "historyLimit"); msg != "" {
+				ui.Text(c, msg).FontSize(fontCaption).TextColor(danger).SingleLine()
+			} else {
+				ui.Text(c, "应用或恢复网络配置前自动留存，可一键回滚").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(140).SingleLine()
+			}
+		})
+		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.65))
 		if a.configurationHistory == nil {
-			ui.Text(c, "配置历史未初始化").TextColor(warning)
+			emptyState(c, "配置历史未初始化", "")
 			return
 		}
 		entries := a.configurationHistory.CachedList()
 		if len(entries) == 0 {
-			ui.Text(c, "暂无历史快照").TextColor(muted)
+			emptyState(c, "暂无历史快照", "保存并应用网络路由方案后将自动生成可回滚快照")
 		}
 		if len(entries) > 0 {
 			ui.Scroll(c).Height(float32(min(len(entries), 5) * 34)).FillWidth().Children(func() {

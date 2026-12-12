@@ -25,6 +25,14 @@ func openExternalURL(raw string) error {
 	return exec.Command("/usr/bin/open", parsed.String()).Start()
 }
 
+func openLocalDir(dir string) error {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return errors.New("无效目录")
+	}
+	return exec.Command("/usr/bin/open", clean).Start()
+}
+
 func darwinAppBundlePath(exePath string) string {
 	clean := filepath.Clean(exePath)
 	// Match .../Net Router.app/Contents/MacOS/Net Router

@@ -221,7 +221,7 @@ func (a *App) aboutPage(c *ui.Context) {
 }
 
 func (a *App) aboutIdentityCard(c *ui.Context) {
-	card(c, "Net Router", "", func() {
+	cardPanel(c, 18, 10).Children(func() {
 		ui.Row(c).FillWidth().Wrap().Gap(14).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Size(48, 48).Radius(14).Center().Shrink(0).
 				LinearGradient(ui.LinearGradient{Angle: 135, From: teal, To: blue}).
@@ -238,11 +238,11 @@ func (a *App) aboutIdentityCard(c *ui.Context) {
 						ui.Text(c, OpenSourceLicense).FontSize(fontCaption).TextColor(muted).SingleLine()
 					})
 				})
-				ui.Text(c, GitHubRepoURL).FontSize(fontSmall).TextColor(muted).SingleLine().Selectable().Tooltip(GitHubRepoURL)
+				ui.Text(c, "通用多网卡网络路由与智能分流桌面工具 · "+GitHubRepoURL).FontSize(fontSmall).TextColor(muted).SingleLine().Selectable().Tooltip(GitHubRepoURL)
 			})
 			ui.Row(c).Shrink(0).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Button(c, "GitHub 仓库").Radius(9).OnClick(func() { a.openExternalLink(GitHubRepoURL) })
-				ui.Button(c, "发行版本").Radius(9).OnClick(func() { a.openExternalLink(GitHubReleasesURL) })
+				ui.Button(c, "GitHub 仓库").Height(32).Radius(9).OnClick(func() { a.openExternalLink(GitHubRepoURL) })
+				ui.Button(c, "发行版本").Height(32).Radius(9).OnClick(func() { a.openExternalLink(GitHubReleasesURL) })
 			})
 		})
 	})
@@ -270,7 +270,7 @@ func (a *App) aboutUpdateCard(c *ui.Context) {
 			dotColor = warning
 			headline = fmt.Sprintf("发现新版本 v%s（当前 v%s）", st.LatestVersion, Version)
 		case st.Checked:
-			dotColor = teal
+			dotColor = topoColProxy
 			headline = "当前已是最新版本 v" + Version
 		}
 
@@ -281,21 +281,20 @@ func (a *App) aboutUpdateCard(c *ui.Context) {
 			})
 			ui.Row(c).Shrink(0).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				if st.Downloading {
-					ui.Button(c, "取消下载").Radius(9).OnClick(a.cancelUpdateDownload)
+					ui.Button(c, "取消下载").Height(32).Radius(9).OnClick(a.cancelUpdateDownload)
 				} else {
-					var checkBtn ui.Element
-					if st.Available {
-						checkBtn = ui.Button(c, "检查更新").Radius(9)
-					} else {
-						checkBtn = primaryButton(c, "检查更新")
+					if st.Checked && st.ReleaseURL != "" {
+						ui.Button(c, "查看详情").Height(32).Radius(9).OnClick(func() { a.openExternalLink(st.ReleaseURL) })
 					}
-					checkBtn.Disabled(st.Checking || st.Applying).OnClick(func() { a.checkForUpdates(false) })
 					if st.Available {
+						ui.Button(c, "检查更新").Height(32).Radius(9).Disabled(st.Checking || st.Applying).OnClick(func() { a.checkForUpdates(false) })
 						updateLabel := "一键更新"
 						if st.AssetSize > 0 {
 							updateLabel = fmt.Sprintf("一键更新 (%s)", formatByteSize(st.AssetSize))
 						}
-						primaryButton(c, updateLabel).Disabled(st.Checking || st.Applying).OnClick(a.startOneClickUpdate)
+						primaryButtonState(c, updateLabel, st.Checking || st.Applying).Height(32).OnClick(a.startOneClickUpdate)
+					} else {
+						primaryButtonState(c, "检查更新", st.Checking || st.Applying).Height(32).OnClick(func() { a.checkForUpdates(false) })
 					}
 				}
 			})
@@ -360,10 +359,7 @@ func (a *App) aboutUpdateCard(c *ui.Context) {
 				metaParts = append(metaParts, "SHA-256 校验：已启用")
 			}
 			ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, strings.Join(metaParts, "  ·  ")).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0)
-				if st.ReleaseURL != "" {
-					ui.Button(c, "查看详情").Radius(9).OnClick(func() { a.openExternalLink(st.ReleaseURL) })
-				}
+				ui.Text(c, strings.Join(metaParts, " · ")).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0)
 			})
 		}
 
@@ -414,17 +410,23 @@ func (a *App) aboutRuntimeCard(c *ui.Context) {
 		installMode = "安装版"
 	}
 	cardIcon(c, iconInfo, "运行信息", "", func() {
-		kvRow := func(label, value string) {
+		kvRow := func(label, value, openDir string) {
 			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, label).FontSize(fontSmall).TextColor(muted).Width(84).Shrink(0)
 				ui.Text(c, value).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Selectable().Tooltip(value)
+				if openDir != "" {
+					ui.Button(c, "打开目录").Height(26).Radius(7).Shrink(0).OnClick(func() {
+						if err := openLocalDir(openDir); err != nil {
+							a.status = "打开目录失败：" + err.Error()
+						}
+					})
+				}
 			})
 		}
-		kvRow("运行形态", fmt.Sprintf("%s · %s %s", installMode, platformOSDisplayName(), platformArchDisplayName()))
-		kvRow("开源协议", OpenSourceLicense)
-		kvRow("数据目录", a.engine.Store.Root)
+		kvRow("运行形态", fmt.Sprintf("%s · %s %s", installMode, platformOSDisplayName(), platformArchDisplayName()), "")
+		kvRow("数据目录", a.engine.Store.Root, a.engine.Store.Root)
 		if exePath != "" {
-			kvRow("程序路径", exePath)
+			kvRow("程序路径", exePath, filepath.Dir(exePath))
 		}
 	})
 }
