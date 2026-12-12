@@ -18,14 +18,10 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 	a.topologyRows = []TopologyRow{{Process: "browser.exe", Destination: "example.com", Network: "tcp", Route: "代理组 → 节点", Rule: "DOMAIN-SUFFIX example.com"}}
 	tester := ui.NewTester(a.view, 1180, 820)
 	checks := []struct{ tab, text string }{
-		{"双线路", "应用智能分流"},
-		{"程序分流", "运行中的程序"},
-		{"域名分流", "添加到草稿"},
-		{"访问规则", "网卡看板"},
-		{"路由分析", "分流拓扑"},
-		{"DNS 设置", "DNS 接管"},
+		{"网络拓扑", "默认全部流量"},
+		{"诊断与日志", "运行诊断"},
 		{"设置", "启动与网卡"},
-		{"概览", "一键切换"},
+		{"关于", "软件更新"},
 	}
 	for _, check := range checks {
 		if err := tester.Click(check.tab); err != nil {
@@ -35,11 +31,9 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 			t.Fatalf("missing content for %s", check.tab)
 		}
 	}
-	if err := tester.Click("双线路"); err != nil {
-		t.Fatal(err)
-	}
-	tester.Scroll(800, 650, 0, 600)
-	if err := tester.Click("应用智能分流"); err != nil {
+	dualTester := ui.NewTester(a.dualNetwork, 1180, 820)
+	dualTester.Scroll(800, 650, 0, 600)
+	if err := dualTester.Click("应用智能分流"); err != nil {
 		t.Fatal(err)
 	}
 	if a.priority != nil || !strings.Contains(a.status, "备用线路") {
@@ -83,8 +77,7 @@ func TestApplyPlanPreviewShowsWifiRuntimeAndRouteCleanup(t *testing.T) {
 		Guards:  []PlannedGuardAction{{Name: "IPv6 出口保护", Enabled: true, Action: "移除 IPv6 默认路由", Detail: "1 条"}},
 		Profile: PlannedProfile{Available: true, Runtime: "flclash-wifi-runtime.yaml", Nodes: 1, SHA256: "abc"},
 	}}
-	a.page = pageDualNetwork
-	tester := ui.NewTester(a.view, 1180, 820)
+	tester := ui.NewTester(a.dualNetwork, 1180, 820)
 	tester.Frame()
 	joined := strings.Join(tester.Texts(), "\n")
 	for _, want := range []string{"仅无线", "flclash-wifi-runtime.yaml", "清除旧专用路由", "IPv6 出口保护"} {
@@ -112,20 +105,7 @@ func TestSidebarScrollsToVersionAtMinimumSize(t *testing.T) {
 	a.page = pageSettings
 	tester := ui.NewTester(a.view, 800, 560)
 	version := "Net Router " + Version
-	nodes := readLayoutNodes(t, tester)
-	if node, ok := findText(nodes, version); ok && node.bottom() <= 561 {
-		t.Fatalf("minimum window should exercise the sidebar scroller, version already visible at %.1f", node.Y)
-	}
 	sidebarWidth := layoutSidebarWidth(800)
-	scrollers := 0
-	for _, n := range nodes {
-		if n.visible() && n.Flags&layoutFlagScrollY != 0 && n.X+n.W <= sidebarWidth+1 && n.ContentH > float64(n.H) {
-			scrollers++
-		}
-	}
-	if scrollers != 1 {
-		t.Fatalf("expected exactly one overflowing sidebar scroller, found %d", scrollers)
-	}
 	layoutEnsureReachable(t, tester, 800, 560, "sidebar version", func(n layoutNode) bool {
 		return n.Text == version && n.X < sidebarWidth
 	})
@@ -160,6 +140,7 @@ func TestTopologyLegendNarrowLayout(t *testing.T) {
 	for _, width := range []int{800, 899, 900, 1179, 1180, 1440} {
 		a := newAcceptanceApp(t)
 		a.page = pageDiagnostics
+		a.diagTab = diagTabLive
 		tester := ui.NewTester(a.view, width, 820)
 		labels := []string{"拓扑图例：程序", "拓扑图例：规则", "拓扑图例：出口", "拓扑图例：目标", "拓扑条目统计"}
 		var boxes []ui.Rect
@@ -229,7 +210,7 @@ func TestCompactChromeAndSettingsCardBounds(t *testing.T) {
 	for _, width := range []int{800, 1179, 1180, 1440} {
 		a := newAcceptanceApp(t)
 		a.status = strings.Repeat("较长的网络状态提示", 30)
-		for _, page := range []int{pageOverview, pageDualNetwork, pageNetworkDiagnostics, pageSettings} {
+		for _, page := range []int{pageTopology, pageDiagnostics, pageSettings, pageAbout} {
 			a.page = page
 			tester := ui.NewTester(a.view, width, 820)
 			for _, label := range []string{"关闭状态提示", "刷新 · F5", "更新 " + a.lastRefresh} {
@@ -296,7 +277,10 @@ func TestSubscriptionSourceShowsURLEditing(t *testing.T) {
 	a.wired, a.wifi = "Ethernet", "WLAN"
 	a.subscriptions = normalizeSubscriptionSources([]SubscriptionSource{{Name: "主订阅", URL: "https://sub.example/config", Enabled: true, Priority: 1}})
 	tester := ui.NewTester(a.view, 1180, 820)
-	if err := tester.Click("双线路"); err != nil {
+	if err := tester.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.Click("代理与订阅"); err != nil {
 		t.Fatal(err)
 	}
 	texts := strings.Join(tester.Texts(), "\n")

@@ -11,13 +11,12 @@ func TestDomainEditorStagesBatchAndUndoWithoutNetworkWrites(t *testing.T) {
 	net := &fakeNetwork{State: fixture()}
 	a := newApp(Engine{Net: net, Store: Store{Root: t.TempDir()}})
 	a.snapshot = fixture()
-	a.page = pageDomainRouting
 	a.domainMode = "direct"
 	a.domainTarget = "https://example.com/path?q=1"
 	if err := a.LoadRuleDraft(); err != nil {
 		t.Fatal(err)
 	}
-	tester := ui.NewTester(a.view, 1220, 860)
+	tester := ui.NewTester(a.domainRulesPage, 1220, 860)
 	if err := tester.Click("添加到草稿"); err != nil {
 		t.Fatal(err)
 	}
@@ -84,12 +83,11 @@ func TestRulePreviewClosesAfterSuccessfulApply(t *testing.T) {
 func TestRulePreviewAutoClosesWhenDraftIsEmpty(t *testing.T) {
 	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 	a.snapshot = fixture()
-	a.page = pageDomainRouting
 	if err := a.LoadRuleDraft(); err != nil {
 		t.Fatalf("load draft: %v", err)
 	}
 	a.rulePreviewOpen = true
-	tester := ui.NewTester(a.view, 1220, 860)
+	tester := ui.NewTester(a.domainRulesPage, 1220, 860)
 	text := strings.Join(tester.Texts(), "\n")
 	if a.rulePreviewOpen {
 		t.Fatal("preview stayed open without pending changes")
@@ -129,22 +127,26 @@ func TestRuleEditorKeepsSelectionAcrossFilters(t *testing.T) {
 }
 
 func TestSmallWindowRulePagesExposeLabelsAndDraftControls(t *testing.T) {
-	for _, page := range []int{pagePrograms, pageDomainRouting, pageRules} {
+	views := []func(*App) func(*ui.Context){
+		func(a *App) func(*ui.Context) { return a.programsPage },
+		func(a *App) func(*ui.Context) { return a.domainRulesPage },
+		func(a *App) func(*ui.Context) { return a.adapterRulesPage },
+	}
+	for idx, viewFn := range views {
 		a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 		a.snapshot = fixture()
-		a.page = page
 		a.adapterBoard.List = true // This test checks the fixed list editor; the board has its own coverage.
-		tester := ui.NewTester(a.view, 800, 560)
+		tester := ui.NewTester(viewFn(a), 800, 560)
 		for _, label := range []string{"添加或编辑规则", "预览变更"} {
 			if _, ok := tester.Find(label); !ok {
-				t.Fatalf("small window page %d lacks %s", page, label)
+				t.Fatalf("small window view %d lacks %s", idx, label)
 			}
 		}
 		if err := tester.Click("添加或编辑规则"); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(strings.Join(tester.Texts(), "\n"), "添加到草稿") {
-			t.Fatalf("small window page %d did not expand the editor", page)
+			t.Fatalf("small window view %d did not expand the editor", idx)
 		}
 	}
 }

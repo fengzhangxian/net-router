@@ -482,12 +482,12 @@ func TestModeSwitchDoesNotShiftTopLayout(t *testing.T) {
 	a.snapshot = fixture()
 	a.wired = "Ethernet"
 	a.scheme = &DesktopScheme{Enabled: true, Mode: "split", WiredID: "wired", WiredName: "Ethernet"}
-	a.page = pageOverview
+	a.page = pageTopology
 
 	tester := ui.NewTester(a.view, 1180, 820)
-	idleBox, ok := tester.Find("一键切换")
+	idleBox, ok := tester.Find("智能分流")
 	if !ok {
-		t.Fatal("missing overview switch card before apply")
+		t.Fatal("missing topology mode switch before apply")
 	}
 	idleY := idleBox.Y
 
@@ -496,9 +496,9 @@ func TestModeSwitchDoesNotShiftTopLayout(t *testing.T) {
 	scope := a.BeginApplyStatus(operationScheme, "应用智能分流")
 	a.busy = true
 	tester.Frame()
-	busyBox, ok := tester.Find("一键切换")
+	busyBox, ok := tester.Find("智能分流")
 	if !ok {
-		t.Fatal("missing overview switch card during apply")
+		t.Fatal("missing topology mode switch during apply")
 	}
 	if busyBox.Y != idleY {
 		t.Fatalf("top layout shifted during mode switch: idleY=%.1f busyY=%.1f", idleY, busyBox.Y)
@@ -541,7 +541,8 @@ func TestDNSLineSelectorSingleNICDoesNotMutateSettings(t *testing.T) {
 	a.dnsSettings.Enabled = true
 	a.dnsSettings.DirectViaWifi = true
 	a.dnsSettings.NodeViaWired = false
-	a.page = pageDNS
+	a.page = pageSettings
+	a.settingsTab = settingsTabNetwork
 
 	tester := ui.NewTester(a.view, 1180, 820)
 	tester.Frame()

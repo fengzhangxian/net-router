@@ -95,26 +95,14 @@ func TestAcceptanceEveryPageRendersOwnContent(t *testing.T) {
 		page   int
 		marker string
 	}{
-		{pageOverview, "Windows IPv4"},
-		{pageDualNetwork, "订阅源"},
-		{pagePrograms, "GameViewerServer.exe"},
-		{pageDomainRouting, "uuyc.163.com"},
-		{pageRules, "172.30.0.0/16"},
-		{pageDiagnostics, "代理内核 / Windows"},
-		{pageDNS, "DNS 接管"},
+		{pageTopology, "默认全部流量"},
+		{pageDiagnostics, "网络诊断"},
 		{pageSettings, "启动与网卡"},
+		{pageAbout, "软件更新"},
 	}
 	rendered := make([]string, 0, len(cases))
 	for _, item := range cases {
 		a.page = item.page
-		if item.page == pageRules {
-			// Group cards default to collapsed; the acceptance check wants the
-			// board's route rows on screen.
-			a.adapterBoard.Expanded = map[string]bool{}
-			for _, group := range buildAdapterBoard(a.snapshot, a.routeRules) {
-				a.adapterBoard.Expanded[group.Key] = true
-			}
-		}
 		tester.Frame()
 		texts := tester.Texts()
 		joined := strings.Join(texts, "\n")
@@ -179,10 +167,10 @@ func TestAcceptanceModeIsSingleSplitChoice(t *testing.T) {
 		t.Fatalf("unexpected effective mode label: %s", label)
 	}
 	tester := ui.NewTester(a.view, 1180, 820)
-	a.page = pageOverview
+	a.page = pageTopology
 	tester.Frame()
 	joined := strings.Join(tester.Texts(), "\n")
 	if strings.Contains(joined, "有线保底运行中") {
-		t.Fatal("overview still exposes the legacy wired keep-alive mode label")
+		t.Fatal("topology still exposes the legacy wired keep-alive mode label")
 	}
 }

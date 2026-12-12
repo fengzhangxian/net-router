@@ -142,22 +142,22 @@ func TestAdaptiveUIEnvBadgesAndAutoDetectAction(t *testing.T) {
 	}
 	a.wired = "以太网"
 	a.envProbe = ProxyEnvironmentProbe{ProbedAt: time.Now()}
-	a.page = pageOverview
+	a.page = pageTopology
 
 	tester := ui.NewTester(a.view, 1180, 820)
-	overviewTexts := strings.Join(tester.Texts(), "\n")
-	if !strings.Contains(overviewTexts, "单网卡") || !strings.Contains(overviewTexts, "代理：未安装") || !strings.Contains(overviewTexts, "单网卡系统路由") {
-		t.Fatalf("overview missing auto-detected single-NIC no-proxy status:\n%s", overviewTexts)
+	topoTexts := strings.Join(tester.Texts(), "\n")
+	if !strings.Contains(topoTexts, "单网卡系统路由") || !strings.Contains(topoTexts, "以太网") {
+		t.Fatalf("topology missing auto-detected single-NIC no-proxy status:\n%s", topoTexts)
 	}
 
-	// Switch to Dual-Network page: subscription card should start cleanly collapsed
-	// when no proxy core is installed and no subscriptions exist, and expand on click.
-	if err := tester.Click("双线路"); err != nil {
-		t.Fatal(err)
-	}
-	dualTexts := strings.Join(tester.Texts(), "\n")
-	if !strings.Contains(dualTexts, "未检测到代理内核") {
-		t.Fatalf("expected collapsed no-proxy subscription header, got:\n%s", dualTexts)
+	// Switch to Settings -> Proxy tab: subscription card should start cleanly
+	// collapsed when no proxy core is installed and no subscriptions exist, and expand on click.
+	a.page = pageSettings
+	a.settingsTab = settingsTabProxy
+	tester.Frame()
+	subTexts := strings.Join(tester.Texts(), "\n")
+	if !strings.Contains(subTexts, "未检测到代理内核") {
+		t.Fatalf("expected collapsed no-proxy subscription header, got:\n%s", subTexts)
 	}
 	if err := tester.Click("展开"); err != nil {
 		t.Fatal(err)
@@ -166,15 +166,15 @@ func TestAdaptiveUIEnvBadgesAndAutoDetectAction(t *testing.T) {
 		t.Fatal("clicking 展开 did not expand subscription card")
 	}
 
-	// Simulate plugging in a Wi-Fi adapter and clicking 自动识别.
+	// Simulate plugging in a Wi-Fi adapter and re-evaluating dual-NIC topology.
 	a.snapshot = fixture()
-	a.manualSingleNIC = true
-	a.wifi = ""
-	if err := tester.Click("自动识别"); err != nil {
-		t.Fatal(err)
+	a.manualSingleNIC = false
+	graph := a.BuildFlowGraph()
+	if graph.Environment.Topology != EnvTopologyDualNIC || len(graph.NICs) < 2 {
+		t.Fatalf("expected dual-NIC auto-detection after plugging in Wi-Fi, got %q nics=%d", graph.Environment.Topology, len(graph.NICs))
 	}
-	if a.manualSingleNIC || a.wired != "Ethernet" || a.wifi != "WLAN" {
-		t.Fatalf("自动识别 did not re-bind to dual-NIC hardware: manual=%t wired=%q wifi=%q", a.manualSingleNIC, a.wired, a.wifi)
+	if err := tester.Click("网络拓扑"); err != nil {
+		t.Fatal(err)
 	}
 }
 

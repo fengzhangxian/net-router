@@ -43,20 +43,12 @@ func acceptancePages() []acceptancePageCase {
 	for i, title := range pageTitles {
 		pages[i] = acceptancePageCase{Page: i, Title: title, Subtitle: pageSubtitle(i), MinCards: 1}
 	}
-	pages[pageOverview].PrimaryTexts = []string{"智能分流"}
-	pages[pageDualNetwork].PrimaryTexts = []string{"生成并应用"}
-	pages[pagePrograms].PrimaryLabels = []string{"添加或编辑规则", "收起编辑表单"}
-	pages[pageDomainRouting].PrimaryLabels = []string{"添加或编辑规则", "收起编辑表单"}
-	pages[pageRules].PrimaryLabels = []string{"预览变更"}
-	pages[pageDiagnostics].PrimaryLabels = []string{"刷新拓扑", "查询实际线路"}
-	pages[pageNetworkDiagnostics].PrimaryTexts = []string{"运行诊断"}
-	pages[pageDNS].PrimaryTexts = []string{"保存并应用 DNS"}
+	pages[pageTopology].PrimaryTexts = []string{"智能分流"}
+	pages[pageDiagnostics].PrimaryTexts = []string{"运行诊断"}
 	pages[pageSettings].PrimaryTexts = []string{"保存设置"}
 	pages[pageAbout].PrimaryTexts = []string{"检查更新"}
-	pages[pageOverview].MinCards = 3
-	pages[pageDualNetwork].MinCards = 3
-	pages[pageNetworkDiagnostics].MinCards = 4
-	pages[pageDNS].MinCards = 3
+	pages[pageTopology].MinCards = 1
+	pages[pageDiagnostics].MinCards = 3
 	pages[pageSettings].MinCards = 3
 	pages[pageAbout].MinCards = 3
 	return pages

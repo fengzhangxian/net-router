@@ -300,7 +300,7 @@ func BenchmarkViewRenderOverviewAndSettings(b *testing.B) {
 	tester := ui.NewTester(a.view, 1220, 860)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		a.page = pageOverview
+		a.page = pageTopology
 		tester.Frame()
 		a.page = pageSettings
 		a.settingsTab = i % len(settingsTabTitles)

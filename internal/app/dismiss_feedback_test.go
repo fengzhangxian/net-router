@@ -8,11 +8,19 @@ import (
 )
 
 func TestRuleFeedbackDismissAcrossPages(t *testing.T) {
-	for _, page := range []int{pagePrograms, pageDomainRouting, pageRules, pageDualNetwork} {
-		t.Run(string(rune('0'+page)), func(t *testing.T) {
+	views := []struct {
+		name string
+		fn   func(*App) func(*ui.Context)
+	}{
+		{"programs", func(a *App) func(*ui.Context) { return a.programsPage }},
+		{"domains", func(a *App) func(*ui.Context) { return a.domainRulesPage }},
+		{"rules", func(a *App) func(*ui.Context) { return a.adapterRulesPage }},
+		{"dual", func(a *App) func(*ui.Context) { return a.dualNetwork }},
+	}
+	for _, item := range views {
+		t.Run(item.name, func(t *testing.T) {
 			a := newRuleEditTestApp(t)
 			a.snapshot = fixture()
-			a.page = page
 			if err := a.LoadRuleDraft(); err != nil {
 				t.Fatal(err)
 			}
@@ -24,7 +32,7 @@ func TestRuleFeedbackDismissAcrossPages(t *testing.T) {
 			a.ruleFormError = "duplicate target"
 			a.status = a.ruleFormError
 			a.ruleFormNotice = "legacy rule notice"
-			tester := ui.NewTester(a.view, 1220, 860)
+			tester := ui.NewTester(item.fn(a), 1220, 860)
 			if err := tester.Click("关闭错误提示"); err != nil {
 				t.Fatal(err)
 			}

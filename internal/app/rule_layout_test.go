@@ -29,10 +29,10 @@ func assertRuleBoxesInside(t *testing.T, tester *ui.Tester, width int, labels []
 	return boxes
 }
 
-func ruleBatchLabels(page int) []string {
+func ruleBatchLabels(kind int) []string {
 	labels := []string{"全选筛选结果", "清空选择", "启用", "停用", "编辑"}
-	switch page {
-	case pageRules:
+	switch kind {
+	case 2:
 		return append(labels, "使用上方网卡")
 	default:
 		return append(labels, "应用线路到所选草稿")
@@ -42,6 +42,11 @@ func ruleBatchLabels(page int) []string {
 // 表单标题、说明和折叠按钮合并为一行；宽窗口筛选与批量操作并排，
 // 控件必须留在窗口内，把剩余高度留给可滚动的规则表格。
 func TestRulePagesKeepEditorCompactAndControlsReachable(t *testing.T) {
+	views := []func(*App) func(*ui.Context){
+		func(a *App) func(*ui.Context) { return a.programsPage },
+		func(a *App) func(*ui.Context) { return a.domainRulesPage },
+		func(a *App) func(*ui.Context) { return a.adapterRulesPage },
+	}
 	for _, tc := range []struct {
 		width, height int
 	}{
@@ -52,12 +57,11 @@ func TestRulePagesKeepEditorCompactAndControlsReachable(t *testing.T) {
 		{1330, 860},
 		{1600, 900},
 	} {
-		for _, page := range []int{pagePrograms, pageDomainRouting, pageRules} {
+		for page, viewFn := range views {
 			a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 			a.snapshot = fixture()
-			a.page = page
 			a.adapterBoard.List = true // This test covers the legacy list editor layout.
-			tester := ui.NewTester(a.view, tc.width, tc.height)
+			tester := ui.NewTester(viewFn(a), tc.width, tc.height)
 			batch := ruleBatchLabels(page)
 			if tc.height >= 700 {
 				// 高窗口默认展开表单，表单与列表同时可见。

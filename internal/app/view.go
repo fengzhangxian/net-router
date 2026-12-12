@@ -104,8 +104,8 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 				LinearGradient(ui.LinearGradient{Angle: 90, From: teal, To: cyan}).
 				Shadow(0, 0, 12, 0, teal.Alpha(0.45))
 			ui.Text(c, pageTitles[a.page]).FontSize(fontTitle).Bold().SingleLine().Grow(1).MinWidth(0)
-			if a.page == pageDNS {
-				primaryButton(c, "保存并应用 DNS").Disabled(a.busy).OnClick(a.saveDNSSettings)
+			if a.page == pageSettings && a.settingsTab == settingsTabNetwork {
+				ui.Button(c, "保存并应用 DNS").Height(32).Radius(9).Disabled(a.busy).OnClick(a.saveDNSSettings)
 			}
 			if a.page == pageSettings {
 				issues := settingsIssues
@@ -157,32 +157,66 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 }
 
 func fixedListPage(page int) bool {
-	return page == pagePrograms || page == pageDomainRouting || page == pageRules || page == pageDiagnostics
+	return page == pageTopology || page == pageDiagnostics
 }
 
 func (a *App) pageBody(c *ui.Context, settingsIssues []settingsIssue) {
 	switch a.page {
-	case pageOverview:
-		a.overview(c)
-	case pageDualNetwork:
-		a.dualNetwork(c)
-	case pagePrograms:
-		a.programsPage(c)
-	case pageDomainRouting:
-		a.domainRulesPage(c)
-	case pageRules:
-		a.adapterRulesPage(c)
+	case pageTopology:
+		a.topologyWorkbenchPage(c)
 	case pageDiagnostics:
-		a.diagnostics(c)
-	case pageNetworkDiagnostics:
-		a.networkDiagnostics(c)
-	case pageDNS:
-		a.dnsPage(c)
+		a.unifiedDiagnosticsPage(c)
 	case pageSettings:
 		a.settingsBodyWithIssues(c, settingsIssues)
 	case pageAbout:
 		a.aboutPage(c)
 	}
+}
+
+const (
+	diagTabCheck    = 0
+	diagTabLive     = 1
+	diagTabTimeline = 2
+)
+
+var diagTabTitles = []string{"网络诊断", "实时连接", "恢复时间线"}
+
+// unifiedDiagnosticsPage combines active diagnostics, live FlClash connection
+// routing table, and the auto-recovery event timeline under one clean header.
+func (a *App) unifiedDiagnosticsPage(c *ui.Context) {
+	if a.diagTab < 0 || a.diagTab >= len(diagTabTitles) {
+		a.diagTab = diagTabCheck
+	}
+	ui.Column(c).Fill().Gap(12).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+			for idx, title := range diagTabTitles {
+				idx, title := idx, title
+				active := a.diagTab == idx
+				btn := ui.Button(c, title).Height(32).Radius(9).Shrink(0)
+				if active {
+					btn.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
+				}
+				btn.OnClick(func() {
+					a.diagTab = idx
+					if idx == diagTabLive && !a.proxyCoreDisabled && a.proxyTunnelUp() {
+						a.refreshTopology()
+					}
+				})
+			}
+		})
+		switch a.diagTab {
+		case diagTabCheck:
+			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("网络诊断滚动区").Children(func() {
+				a.networkDiagnostics(c)
+			})
+		case diagTabLive:
+			a.diagnostics(c)
+		case diagTabTimeline:
+			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("恢复时间线滚动区").Children(func() {
+				a.networkTimelineCard(c)
+			})
+		}
+	})
 }
 
 // topBar 是可拖动的标题栏：面包屑、线路状态灯、管理员与刷新操作。
@@ -431,9 +465,9 @@ func (a *App) overview(c *ui.Context) {
 					label string
 					page  int
 				}{
-					{"双线路与订阅", pageDualNetwork},
-					{"访问规则", pageRules},
-					{"路由分析", pageDiagnostics},
+					{"网络拓扑", pageTopology},
+					{"诊断与日志", pageDiagnostics},
+					{"设置", pageSettings},
 				}
 				ui.Row(c).FillWidth().Gap(8).Children(func() {
 					for _, step := range steps {
@@ -687,7 +721,10 @@ func (a *App) diagnostics(c *ui.Context) {
 				ui.Icon(c, iconRoute).Size(17, 17).TextColor(teal)
 				ui.Text(c, "分流拓扑").Bold().FontSize(fontHeading).SingleLine().Grow(1).MinWidth(0).
 					Tooltip("实时查看程序、规则、出口与目标；筛选只影响显示。更新 " + fallbackText(a.topologyUpdated, "尚未刷新"))
-				iconButton(c, iconSearch, "查询实际线路").OnClick(func() { a.switchPage(pageNetworkDiagnostics) })
+				iconButton(c, iconSearch, "查询实际线路").OnClick(func() {
+					a.diagTab = diagTabCheck
+					a.switchPage(pageDiagnostics)
+				})
 				if !a.proxyCoreDisabled {
 					iconButton(c, iconRefresh, "刷新拓扑").Disabled(a.busy).OnClick(a.refreshTopology)
 				}
@@ -755,7 +792,7 @@ const (
 	settingsTabAdvanced = 3
 )
 
-var settingsTabTitles = []string{"常规", "代理与订阅", "网络与保护", "备份与高级"}
+var settingsTabTitles = []string{"常规", "代理与订阅", "网络与 DNS", "备份与高级"}
 
 func settingsIssueTab(key string) int {
 	switch key {
@@ -837,10 +874,12 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 		case settingsTabProxy:
 			a.settingsFlClashCard(c, issues)
 			if !a.proxyCoreDisabled {
+				a.subscriptionCard(c)
 				a.settingsSubscriptionCard(c, issues)
 			}
 		case settingsTabNetwork:
 			a.settingsNetworkCardWithIssues(c, issues)
+			a.dnsPage(c)
 		case settingsTabAdvanced:
 			a.settingsBackupAndHistoryCard(c, issues)
 			a.settingsAdvancedNetworkCard(c, issues)

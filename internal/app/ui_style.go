@@ -323,8 +323,7 @@ func topologyLegend(c *ui.Context, count, page, pages int) {
 }
 
 var navIcons = []*ui.SVG{
-	iconOverview, iconLines, iconApp, iconGlobe, iconShield,
-	iconPulse, iconMonitor, iconServer, iconGear, iconInfo,
+	iconLines, iconPulse, iconGear, iconInfo,
 }
 
 // defaultOverlayOpacity 是内容区覆盖层的默认不透明度：略低于 1，
@@ -472,17 +471,15 @@ func (a *App) skinChips(c *ui.Context) {
 	})
 }
 
-var navKeys = []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9, ui.Key0}
+var navKeys = []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4}
 
 // pageTitles 是左侧导航与页面标题的唯一来源。
-var pageTitles = []string{"概览", "双线路", "程序分流", "域名分流", "访问规则", "路由分析", "网络诊断", "DNS 设置", "设置", "关于"}
+var pageTitles = []string{"网络拓扑", "诊断与日志", "设置", "关于"}
 
 // navCaptions 给侧栏分组加小标题，只在组的首项前显示。
 var navCaptions = map[int]string{
-	0: "总览",
-	1: "分流",
-	5: "诊断",
-	8: "应用",
+	0: "工作台",
+	2: "应用",
 }
 
 // pageSubtitle is intentionally empty to keep headers crisp without explanatory clutter.
@@ -524,6 +521,8 @@ func (a *App) bindShortcuts(c *ui.Context) {
 	}
 	if c.Shortcut(0, ui.KeyEscape) {
 		switch {
+		case a.topo.DrawerOpen:
+			a.topo.DrawerOpen = false
 		case a.rulePreviewOpen:
 			a.rulePreviewOpen = false
 		case strings.TrimSpace(a.status) != "":
@@ -610,7 +609,11 @@ func (a *App) modeCard(c *ui.Context) {
 	mode, color := a.modeStatus()
 	ui.Column(c).FillWidth().Shrink(0).Padding(12, 14).Gap(6).Radius(12).
 		Background(panel).Border(1, line).
-		Cursor(ui.CursorPointer).Focusable().Tooltip("前往双线路设置").OnClick(func() { a.switchPage(pageDualNetwork) }).
+		Cursor(ui.CursorPointer).Focusable().Tooltip("打开网络拓扑并查看模式").OnClick(func() {
+			a.switchPage(pageTopology)
+			a.topo.SelectedNodeID = topoNodeDefault
+			a.topo.DrawerOpen = true
+		}).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			p.FillRadialGradient(ui.Rect{X: r.X - 40, Y: r.Y - 60, W: 200, H: 200}, ui.RadialGradient{
 				Stops: []ui.GradientStop{{Color: color.Alpha(0.10), At: 0}, {Color: ui.Transparent, At: 1}},

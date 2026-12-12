@@ -12,7 +12,10 @@ func TestDNSFormShowsFriendlyInputsWithoutRawYAML(t *testing.T) {
 	a.wifi = "WLAN"
 	a.dnsSettings = DNSSettings{Enabled: true, DirectServers: "192.168.30.1", NodeServers: "192.168.0.1", DomesticDirect: true}
 	tester := ui.NewTester(a.view, 1180, 820)
-	if err := tester.Click("DNS 设置"); err != nil {
+	if err := tester.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.Click("网络与 DNS"); err != nil {
 		t.Fatal(err)
 	}
 	text := strings.Join(tester.Texts(), "\n")

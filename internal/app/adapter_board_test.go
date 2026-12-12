@@ -387,8 +387,7 @@ func TestAdapterBoardColumnsBalanceByEstimatedHeight(t *testing.T) {
 		a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 		a.snapshot = testNetworkSnapshot()
 		a.snapshot.Adapters = append(a.snapshot.Adapters, network.Adapter{ID: "nic-3", Name: "Ethernet 3", Kind: "Ethernet", Up: true, Addresses: []string{"192.0.2.3/24"}})
-		a.page = pageRules
-		tester := ui.NewTester(a.view, size[0], size[1])
+		tester := ui.NewTester(a.adapterRulesPage, size[0], size[1])
 		columns := map[float32]bool{}
 		for _, label := range []string{"网卡分组 id:nic-1", "网卡分组 id:nic-2", "网卡分组 id:nic-3"} {
 			box, ok := tester.Find(label)
@@ -419,13 +418,12 @@ func TestAdapterBoardLayoutAndBoundedRouteRendering(t *testing.T) {
 	for _, size := range [][2]int{{800, 560}, {1180, 860}, {1600, 900}} {
 		a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 		a.snapshot = testNetworkSnapshot()
-		a.page = pageRules
 		for i := 0; i < 1000; i++ {
 			a.snapshot.Routes = append(a.snapshot.Routes, network.Route{InterfaceID: "nic-1", InterfaceName: "Ethernet", Prefix: fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)})
 		}
 		a.routeRules = []RouteRule{{ID: "long", Match: strings.Repeat("long-domain.", 18) + "example.com", TargetID: "nic-1", TargetName: "Ethernet", Enabled: true}}
 		a.adapterBoard.Expanded = map[string]bool{"id:nic-1": true, "id:nic-2": true}
-		tester := ui.NewTester(a.view, size[0], size[1])
+		tester := ui.NewTester(a.adapterRulesPage, size[0], size[1])
 		assertRuleBoxesInside(t, tester, size[0], []string{"网卡看板", "规则列表"})
 		assertRuleBoxesInside(t, tester, size[0], []string{"网卡分组 id:nic-1", "网卡分组 id:nic-2"})
 		texts := strings.Join(tester.Texts(), "\n")

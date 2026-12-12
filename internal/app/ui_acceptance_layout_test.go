@@ -240,7 +240,6 @@ func TestAccessRulesBoardLayoutAcrossWindowSizes(t *testing.T) {
 				name := fmt.Sprintf("%dx%d/expanded=%v/hidden=%v", size.Width, size.Height, expanded, hiddenTab)
 				t.Run(name, func(t *testing.T) {
 					a := acceptanceLayoutApp(t)
-					a.page = pageRules
 					state := adapterBoardState{
 						Hidden:    map[string]bool{"id:wifi": true},
 						HiddenTab: hiddenTab,
@@ -249,7 +248,7 @@ func TestAccessRulesBoardLayoutAcrossWindowSizes(t *testing.T) {
 						state.Expanded = map[string]bool{"id:wired": true, "id:vpn": true, "id:wifi": true}
 					}
 					a.adapterBoard = state
-					tester := ui.NewTester(a.view, size.Width, size.Height)
+					tester := ui.NewTester(a.adapterRulesPage, size.Width, size.Height)
 					nodes := readLayoutNodes(t, tester)
 
 					assertNoHorizontalOverflow(t, nodes, size.Width)
@@ -375,7 +374,7 @@ func TestSettingsPinnedHeaderStaysFixedOnScroll(t *testing.T) {
 	tester := ui.NewTester(a.view, 800, 560)
 	before := readLayoutNodes(t, tester)
 
-	pinnedLabels := []string{"保存设置", "常规", "代理与订阅", "网络与保护", "备份与高级"}
+	pinnedLabels := []string{"保存设置", "常规", "代理与订阅", "网络与 DNS", "备份与高级"}
 	beforeY := map[string]float32{}
 	for _, label := range pinnedLabels {
 		node, ok := findText(before, label)

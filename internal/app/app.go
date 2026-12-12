@@ -43,6 +43,8 @@ type App struct {
 	page                        int
 	activePage                  atomic.Int32
 	settingsTab                 int
+	diagTab                     int
+	topo                        TopologyWorkbenchState
 	lastSwitchDuration          time.Duration
 	busy                        bool
 	status                      string
@@ -264,14 +266,8 @@ type App struct {
 }
 
 const (
-	pageOverview = iota
-	pageDualNetwork
-	pagePrograms
-	pageDomainRouting
-	pageRules
+	pageTopology = iota
 	pageDiagnostics
-	pageNetworkDiagnostics
-	pageDNS
 	pageSettings
 	pageAbout
 )
@@ -1043,6 +1039,11 @@ func (a *App) setSilentStart(enabled bool) {
 			a.appSettings.SilentStart = settings.SilentStart
 			if a.settingsBaselineSet {
 				a.settingsBaseline.SilentStart = settings.SilentStart
+			}
+			if settings.SilentStart {
+				a.status = "已开启静默启动"
+			} else {
+				a.status = "已关闭静默启动"
 			}
 		})
 	}
