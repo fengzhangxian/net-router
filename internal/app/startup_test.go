@@ -57,6 +57,14 @@ func TestDefaultDataDirStaysInDevelopmentCheckout(t *testing.T) {
 	if got, want := defaultDataDir(executable), filepath.Join(root, "data"); got != want {
 		t.Fatalf("default data dir=%q, want %q", got, want)
 	}
+	configRoot, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseExe := filepath.Join(root, "build", "release-0.10.2", "Net-Router-0.10.2-windows-amd64.exe")
+	if got, want := defaultDataDir(releaseExe), filepath.Join(configRoot, "Net Router"); got != want {
+		t.Fatalf("release artifact data dir=%q, want %q", got, want)
+	}
 }
 
 func TestStartupControlAndFailureReadback(t *testing.T) {

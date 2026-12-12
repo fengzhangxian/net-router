@@ -485,16 +485,20 @@ func startupApplyMode(dataRoot string, scheme DesktopScheme, snapshot network.Sn
 
 func defaultDataDir(executable string) string {
 	exeDir := filepath.Dir(executable)
-	probe := exeDir
-	for depth := 0; depth < 5; depth++ {
-		if _, err := os.Stat(filepath.Join(probe, "mygo.json")); err == nil {
-			return filepath.Join(probe, "data")
+	// Release artifacts under build/release-* are shipped user binaries and
+	// must read the real user config directory instead of an empty checkout data/.
+	if !strings.HasPrefix(strings.ToLower(filepath.Base(exeDir)), "release-") {
+		probe := exeDir
+		for depth := 0; depth < 5; depth++ {
+			if _, err := os.Stat(filepath.Join(probe, "mygo.json")); err == nil {
+				return filepath.Join(probe, "data")
+			}
+			parent := filepath.Dir(probe)
+			if parent == probe {
+				break
+			}
+			probe = parent
 		}
-		parent := filepath.Dir(probe)
-		if parent == probe {
-			break
-		}
-		probe = parent
 	}
 	if configRoot, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(configRoot, "Net Router")

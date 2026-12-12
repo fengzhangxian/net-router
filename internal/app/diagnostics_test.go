@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -109,5 +110,15 @@ func TestRunNetworkDiagnosticsFetchesControllerConfigsOnce(t *testing.T) {
 	}
 	if !foundFakeIP {
 		t.Fatalf("expected fake-ip ok item, got %+v", report.Items)
+	}
+}
+
+func TestCheckFakeIPFromConfigAcceptsRedirHost(t *testing.T) {
+	report := &DiagnosticReport{}
+	checkFakeIPFromConfig(report, map[string]json.RawMessage{
+		"dns": json.RawMessage(`{"enhanced-mode":"redir-host"}`),
+	}, nil)
+	if len(report.Items) != 1 || report.Items[0].Status != "ok" || !strings.Contains(report.Items[0].Detail, "redir-host") {
+		t.Fatalf("expected ok redir-host diagnostic, got %+v", report.Items)
 	}
 }

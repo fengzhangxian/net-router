@@ -420,3 +420,43 @@ func TestTransformProfileOverridableDefaults(t *testing.T) {
 		t.Fatalf("custom DefaultRuleDoH not applied: %v", resolvers)
 	}
 }
+
+func TestTransformProfileDefaultsToRedirHostAndSnifferWithOverride(t *testing.T) {
+	source := strings.Replace(sampleProfile, "dns:\n", "dns:\n  enable: true\n  enhanced-mode: fake-ip\n", 1)
+	out, _, err := TransformProfile([]byte(source), profileOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal(out, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	dns := parsed["dns"].(map[string]any)
+	if dns["enhanced-mode"] != "redir-host" {
+		t.Fatalf("default enhanced-mode=%v, want redir-host", dns["enhanced-mode"])
+	}
+	sniffer, ok := parsed["sniffer"].(map[string]any)
+	if !ok || sniffer["enable"] != true || sniffer["parse-pure-ip"] != true {
+		t.Fatalf("expected sniffer enabled for redir-host, got %#v", parsed["sniffer"])
+	}
+
+	// Explicit ProfileOverrides opting back into fake-ip must be respected.
+	opts := profileOptions()
+	opts.ProfileOverrides = "dns:\n  enhanced-mode: fake-ip\nsniffer:\n  enable: false\n"
+	outOverride, _, err := TransformProfile([]byte(source), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedOverride map[string]any
+	if err := yaml.Unmarshal(outOverride, &parsedOverride); err != nil {
+		t.Fatal(err)
+	}
+	dnsOverride := parsedOverride["dns"].(map[string]any)
+	if dnsOverride["enhanced-mode"] != "fake-ip" {
+		t.Fatalf("override enhanced-mode=%v, want fake-ip", dnsOverride["enhanced-mode"])
+	}
+	snifferOverride := parsedOverride["sniffer"].(map[string]any)
+	if snifferOverride["enable"] != false {
+		t.Fatalf("override sniffer.enable=%v, want false", snifferOverride["enable"])
+	}
+}

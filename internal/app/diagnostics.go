@@ -473,7 +473,10 @@ func checkFakeIPFromConfig(report *DiagnosticReport, config map[string]json.RawM
 		}
 		if json.Unmarshal(raw, &dns) == nil && dns.EnhancedMode != "" {
 			item.Detail = "控制器报告 DNS 模式：" + dns.EnhancedMode
-			if dns.EnhancedMode == "fake-ip" {
+			if dns.EnhancedMode == "redir-host" {
+				item.Status = "ok"
+				item.Detail = "控制器报告 DNS 模式：redir-host（真实 IP 模式，避免私网/VPN 域名被 fake-ip 劫持）"
+			} else if dns.EnhancedMode == "fake-ip" {
 				item.Status = "ok"
 			}
 		}

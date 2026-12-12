@@ -15,6 +15,8 @@ import (
 
 const defaultExclusions = ""
 
+var managedTunnelFakeIPBlock = netip.MustParsePrefix("198.18.0.0/15")
+
 func mergeTunnelExclusions(configured string, snapshot network.Snapshot, managed ...func(network.Adapter) bool) string {
 	seen := map[string]bool{}
 	prefixes := []string{}
@@ -36,8 +38,30 @@ func mergeTunnelExclusions(configured string, snapshot network.Snapshot, managed
 			continue
 		}
 		prefix, err := netip.ParsePrefix(route.Prefix)
-		if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix.Bits() > 24 || prefix != prefix.Masked() || route.NextHop != "0.0.0.0" {
+		if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() {
 			continue
+		}
+		addr := prefix.Addr()
+		if addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+			continue
+		}
+		nextHop := strings.TrimSpace(route.NextHop)
+		if nextHop == "" || nextHop == "0.0.0.0" {
+			// On-link tunnel routes: keep subnet prefixes (<= /24), skip /32 self/broadcast.
+			if prefix.Bits() > 24 {
+				continue
+			}
+		} else {
+			// Gateway-routed VPN subnets (e.g. OpenVPN/WireGuard pushed routes such as
+			// 10.80.0.0/16 -> 10.8.0.1 or /32 corporate endpoints). Skip broad catch-all
+			// splits (< /8) and fake-IP tunnel gateways (198.18.0.0/15).
+			gw, gwErr := netip.ParseAddr(nextHop)
+			if gwErr != nil || !gw.Is4() || gw.IsUnspecified() || managedTunnelFakeIPBlock.Contains(gw) {
+				continue
+			}
+			if prefix.Bits() < 8 || prefix.Bits() > 32 || prefix.Overlaps(managedTunnelFakeIPBlock) {
+				continue
+			}
 		}
 		if !seen[prefix.String()] {
 			seen[prefix.String()] = true
@@ -783,6 +807,20 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		return nil, summary, err
 	}
 	put(dns, "ipv6", false)
+	// Default to real-IP resolution (redir-host) with TLS/HTTP/QUIC sniffing
+	// unless ProfileOverrides explicitly chooses another DNS enhanced-mode or
+	// sniffer configuration. Returning real IPs ensures domains resolving to
+	// excluded LAN/VPN subnets (such as OpenVPN 10.x/172.16-31.x endpoints)
+	// route straight through the OS routing table instead of being hijacked as
+	// fake-IPs into proxy rules or bound to the physical direct interface.
+	if !profileOverrideSetsKey(options.ProfileOverrides, "dns", "enhanced-mode") {
+		put(dns, "enhanced-mode", "redir-host")
+	}
+	if !profileOverrideSetsKey(options.ProfileOverrides, "sniffer") {
+		if err := ensureRedirHostSniffer(root); err != nil {
+			return nil, summary, err
+		}
+	}
 	if mode := field(dns, "fake-ip-filter-mode"); mode != nil && mode.Value != "blacklist" {
 		return nil, summary, errors.New("此版本仅支持 blacklist 模式的 fake-ip-filter，请先核对源配置")
 	}
@@ -1098,6 +1136,63 @@ func mergeYAMLNode(target, patch *yaml.Node) {
 		}
 		target.Content = append(target.Content, patch.Content[index], value)
 	}
+}
+
+func profileOverrideSetsKey(overrides string, path ...string) bool {
+	if strings.TrimSpace(overrides) == "" || len(path) == 0 {
+		return false
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(overrides), &doc); err != nil || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return false
+	}
+	cur := doc.Content[0]
+	for _, key := range path {
+		if cur == nil || cur.Kind != yaml.MappingNode {
+			return false
+		}
+		cur = field(cur, key)
+	}
+	return cur != nil
+}
+
+func ensureRedirHostSniffer(root *yaml.Node) error {
+	sniffer, err := mapping(root, "sniffer")
+	if err != nil {
+		return err
+	}
+	put(sniffer, "enable", true)
+	put(sniffer, "parse-pure-ip", true)
+	put(sniffer, "override-destination", true)
+	sniff, err := mapping(sniffer, "sniff")
+	if err != nil {
+		return err
+	}
+	httpNode, err := mapping(sniff, "HTTP")
+	if err != nil {
+		return err
+	}
+	if field(httpNode, "ports") == nil {
+		put(httpNode, "ports", []any{80, "8080-8880"})
+	}
+	if field(httpNode, "override-destination") == nil {
+		put(httpNode, "override-destination", true)
+	}
+	tlsNode, err := mapping(sniff, "TLS")
+	if err != nil {
+		return err
+	}
+	if field(tlsNode, "ports") == nil {
+		put(tlsNode, "ports", []any{443, 8443})
+	}
+	quicNode, err := mapping(sniff, "QUIC")
+	if err != nil {
+		return err
+	}
+	if field(quicNode, "ports") == nil {
+		put(quicNode, "ports", []any{443, 8443})
+	}
+	return nil
 }
 
 func uniqueSortedDomains(values []string) []string {
