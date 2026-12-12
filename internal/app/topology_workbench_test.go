@@ -449,4 +449,7 @@ func TestAutoRoutedVPNHasDefaultInflowEdgeAndLiveTrafficTransition(t *testing.T)
 	if liveOutflow == nil || liveOutflow.TrafficBPS <= 0 {
 		t.Fatalf("expected live outflow edge for active auto-routed VPN, got %+v", liveOutflow)
 	}
+	if gLive.DirectTrafficBPS <= 0 {
+		t.Fatalf("expected positive DirectTrafficBPS when wired NIC carries direct + VPN traffic, got %v", gLive.DirectTrafficBPS)
+	}
 }

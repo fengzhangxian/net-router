@@ -700,6 +700,9 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			statusLed(c, directColor, 7)
 			ui.Text(c, "系统直连").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
+			if rate := formatByteRate(graph.DirectTrafficBPS); graph.DirectTrafficBPS >= trafficMinBPSPhysical && rate != "" {
+				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(directColor).SingleLine().Shrink(0)
+			}
 		})
 		ui.Text(c, "经 "+fallbackText(graph.DirectNICName, "主出口")+" 直接出站").FontSize(fontCaption).TextColor(muted).SingleLine()
 		if dropOver {

@@ -277,6 +277,7 @@ type FlowGraph struct {
 	ProxyUplinkName    string
 	DirectNICID        string
 	DirectNICName      string
+	DirectTrafficBPS   float64
 	ProgramChips       []FlowChip
 	DomainAndRuleChips []FlowChip
 	ProgramGroups      []FlowRuleGroup
@@ -768,6 +769,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	if directBPS < trafficMinBPSPhysical {
 		directBPS = 0
 	}
+	g.DirectTrafficBPS = directBPS
 
 	targetTrafficBPS := func(targetNode string) float64 {
 		switch {
@@ -961,6 +963,7 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 	if directBPS < trafficMinBPSPhysical {
 		directBPS = 0
 	}
+	g.DirectTrafficBPS = directBPS
 	lookupNodeBPS := func(nodeID string) float64 {
 		switch {
 		case nodeID == topoNodeProxy:
