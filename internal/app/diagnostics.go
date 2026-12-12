@@ -327,6 +327,13 @@ type icmpEchoReply struct {
 	Options                        icmpIPOptions
 }
 
+var (
+	mtuIphlpapiDLL      = windows.NewLazySystemDLL("iphlpapi.dll")
+	procIcmpCreateFile  = mtuIphlpapiDLL.NewProc("IcmpCreateFile")
+	procIcmpCloseHandle = mtuIphlpapiDLL.NewProc("IcmpCloseHandle")
+	procIcmpSendEcho2   = mtuIphlpapiDLL.NewProc("IcmpSendEcho2")
+)
+
 // IcmpSendEcho2 returns IP_STATUS values, independent of console language.
 func runMTUPing(ctx context.Context, host string, mtu int) (mtuProbeOutcome, error) {
 	addresses, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
@@ -336,8 +343,7 @@ func runMTUPing(ctx context.Context, host string, mtu int) (mtuProbeOutcome, err
 	if len(addresses) == 0 {
 		return mtuProbeUnreachable, errors.New("no IPv4 address")
 	}
-	dll := windows.NewLazySystemDLL("iphlpapi.dll")
-	create, closeHandle, send := dll.NewProc("IcmpCreateFile"), dll.NewProc("IcmpCloseHandle"), dll.NewProc("IcmpSendEcho2")
+	create, closeHandle, send := procIcmpCreateFile, procIcmpCloseHandle, procIcmpSendEcho2
 	for _, proc := range []*windows.LazyProc{create, closeHandle, send} {
 		if err := proc.Find(); err != nil {
 			return mtuProbeUnreachable, err
@@ -454,7 +460,7 @@ func controllerConfig(dataRoot string) (flClashController, map[string]json.RawMe
 		return controller, nil, err
 	}
 	config := map[string]json.RawMessage{}
-	err = getFlClashControllerJSON(&http.Client{Timeout: 4 * time.Second}, controller, "/configs", &config)
+	err = getFlClashControllerJSON(newFlClashHTTPClient(4*time.Second), controller, "/configs", &config)
 	return controller, config, err
 }
 
@@ -527,7 +533,7 @@ func probeProxyDelay(dataRoot string) DiagnosticItem {
 	var result struct {
 		Delay int `json:"delay"`
 	}
-	if err := getFlClashControllerJSON(&http.Client{Timeout: 5 * time.Second}, controller, path, &result); err != nil {
+	if err := getFlClashControllerJSON(newFlClashHTTPClient(5*time.Second), controller, path, &result); err != nil {
 		item.Status, item.Detail = "warn", err.Error()
 	} else if result.Delay <= 0 {
 		item.Status, item.Detail = "warn", "控制器未返回有效延迟"

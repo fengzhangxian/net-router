@@ -433,7 +433,12 @@ func (a *App) CheckRuleConflicts() []RuleConflict {
 func (a *App) pushRuleEditUndoLocked() {
 	a.ruleEditSession.Undo = append(a.ruleEditSession.Undo, a.ruleEditSession.Working.clone())
 	if len(a.ruleEditSession.Undo) > ruleEditUndoLimit {
-		a.ruleEditSession.Undo = a.ruleEditSession.Undo[len(a.ruleEditSession.Undo)-ruleEditUndoLimit:]
+		drop := len(a.ruleEditSession.Undo) - ruleEditUndoLimit
+		copy(a.ruleEditSession.Undo, a.ruleEditSession.Undo[drop:])
+		for i := ruleEditUndoLimit; i < len(a.ruleEditSession.Undo); i++ {
+			a.ruleEditSession.Undo[i] = RuleEditSnapshot{}
+		}
+		a.ruleEditSession.Undo = a.ruleEditSession.Undo[:ruleEditUndoLimit]
 	}
 }
 

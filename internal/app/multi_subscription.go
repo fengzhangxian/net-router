@@ -72,11 +72,14 @@ func takeInspectedSubscriptionAt(dataRoot, identity string, now time.Time) *insp
 	inspectedSubscriptionSlot.Lock()
 	defer inspectedSubscriptionSlot.Unlock()
 	pending := inspectedSubscriptionSlot.pending
-	if pending == nil || pending.dataRoot != dataRoot || pending.identity != identity {
+	if pending == nil {
 		return nil
 	}
 	if now.Sub(pending.at) > inspectedSubscriptionTTL {
 		inspectedSubscriptionSlot.pending = nil
+		return nil
+	}
+	if pending.dataRoot != dataRoot || pending.identity != identity {
 		return nil
 	}
 	inspectedSubscriptionSlot.pending = nil
@@ -496,8 +499,19 @@ func subscriptionFetchAllowed(url string) bool {
 func recordSubscriptionFetch(url string, err error) {
 	subscriptionFailures.Lock()
 	defer subscriptionFailures.Unlock()
+	now := time.Now()
 	if err != nil {
-		subscriptionFailures.until[url] = time.Now().Add(subscriptionFetchBackoff)
+		if len(subscriptionFailures.until) >= 128 {
+			for k, exp := range subscriptionFailures.until {
+				if now.After(exp) {
+					delete(subscriptionFailures.until, k)
+				}
+			}
+			if len(subscriptionFailures.until) >= 128 {
+				subscriptionFailures.until = make(map[string]time.Time)
+			}
+		}
+		subscriptionFailures.until[url] = now.Add(subscriptionFetchBackoff)
 		return
 	}
 	delete(subscriptionFailures.until, url)

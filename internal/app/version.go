@@ -1,4 +1,4 @@
 package app
 
 // Version is the single user-visible application version.
-const Version = "0.12.4"
+const Version = "0.13.0"

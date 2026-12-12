@@ -1,7 +1,6 @@
 package app
 
 import (
-	"net/http"
 	"sort"
 	"time"
 )
@@ -25,7 +24,7 @@ func (a *App) observeProxySelections(now time.Time) {
 			Now string `json:"now"`
 		} `json:"proxies"`
 	}
-	if err = getFlClashControllerJSON(&http.Client{Timeout: 2 * time.Second}, controller, "/proxies", &response); err != nil {
+	if err = getFlClashControllerJSON(newFlClashHTTPClient(2*time.Second), controller, "/proxies", &response); err != nil {
 		return
 	}
 	selections := map[string]string{}

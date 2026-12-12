@@ -5,7 +5,6 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -178,7 +177,12 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 	}
 	canvas := ui.Box(c).FillWidth().Padding(14, 12, 16, 12)
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
+		a.topo.CanvasOriginX = r.X
+		a.topo.CanvasOriginY = r.Y
 		a.drawTopologyEdges(p, r, graph)
+	})
+	canvas.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		a.drawTopologyPulses(p, r, graph)
 	})
 	canvas.Children(func() {
 		ui.Row(c).FillWidth().Gap(colGap).AlignItems(ui.Start).Children(func() {
@@ -217,18 +221,25 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 	})
 }
 
+var (
+	topoColProxy  = ui.Hex("#34d399") // 青绿：代理
+	topoColDirect = ui.Hex("#60a5fa") // 天蓝：系统直连
+	topoColVPN    = ui.Hex("#c084fc") // 紫罗兰：VPN 隧道
+	topoColWhite  = ui.Hex("#ffffff")
+)
+
 // topoFlowColor provides skin-independent, high-contrast semantic colors for the
 // 4 flow types so Proxy, Direct, VPN, and Failover/Draft never visually collide.
 func topoFlowColor(kind string) ui.Color {
 	switch kind {
 	case "proxy":
-		return ui.Hex("#34d399") // 青绿：代理
+		return topoColProxy
 	case "vpn":
-		return ui.Hex("#c084fc") // 紫罗兰：VPN 隧道
+		return topoColVPN
 	case "failover", "draft":
 		return warning // 琥珀：自动切回/草稿
 	default:
-		return ui.Hex("#60a5fa") // 天蓝：系统直连
+		return topoColDirect
 	}
 }
 
@@ -266,14 +277,17 @@ func (a *App) recordTopoAnchor(nodeID string, r ui.Rect) {
 	if a.topo.Anchors == nil {
 		a.topo.Anchors = make(map[string]topoAnchor, 16)
 	}
+	// Store coordinates relative to the canvas origin so scrolling the canvas
+	// never mutates anchors or triggers cascading double-frame repaints.
 	next := topoAnchor{
-		LeftX:   r.X,
-		RightX:  r.X + r.W,
-		CenterY: r.Y + r.H/2,
+		LeftX:   r.X - a.topo.CanvasOriginX,
+		RightX:  r.X + r.W - a.topo.CanvasOriginX,
+		CenterY: r.Y + r.H/2 - a.topo.CanvasOriginY,
 	}
 	prev, exists := a.topo.Anchors[nodeID]
 	if !exists || math.Abs(float64(prev.LeftX-next.LeftX)) > 1 || math.Abs(float64(prev.RightX-next.RightX)) > 1 || math.Abs(float64(prev.CenterY-next.CenterY)) > 1 {
 		a.topo.Anchors[nodeID] = next
+		a.topo.AnchorsVersion++
 		if a.win != nil {
 			a.win.Invalidate()
 		}
@@ -803,16 +817,46 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
 	})
 }
 
-// drawTopologyEdges renders smooth cubic Bézier curves connecting cards across
-// the 3 columns, fanning multiple ports cleanly around each card's vertical center
-// so converging flows never pinch into a single pixel knot.
-func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGraph) {
+// ensureEdgeCurves caches pre-sampled cubic Bézier polyline geometry in
+// canvas-local coordinates whenever anchors or edge structure changes, avoiding
+// per-frame maps, sorts, and allocations.
+func (a *App) ensureEdgeCurves(graph FlowGraph) []topoCachedEdge {
 	if len(a.topo.Anchors) == 0 || len(graph.Edges) == 0 {
-		return
+		a.topo.cachedEdgeCurves = a.topo.cachedEdgeCurves[:0]
+		return nil
 	}
-	// Resolve effective source X for nested rule-group anchors so port dots sit
-	// flush on the outer source card's right edge while preserving each sub-group's
-	// own vertical Y lane.
+	if a.topo.cachedEdgeVersion == a.topo.AnchorsVersion && a.topo.cachedEdgeVersion != 0 && a.topo.cachedEdgeCount == len(graph.Edges) && len(a.topo.cachedEdgeCurves) <= len(graph.Edges) {
+		// Fast path: keep geometry intact, refresh only live TrafficBPS & highlight flags.
+		j := 0
+		for _, edge := range graph.Edges {
+			from, ok1 := a.topo.Anchors[edge.FromID]
+			to, ok2 := a.topo.Anchors[edge.ToID]
+			if !ok1 || !ok2 {
+				continue
+			}
+			sx := from.RightX
+			if strings.HasPrefix(edge.FromID, topoGrpProgPref) {
+				if outer, ok := a.topo.Anchors[topoNodePrograms]; ok && outer.RightX > sx {
+					sx = outer.RightX
+				}
+			} else if strings.HasPrefix(edge.FromID, topoGrpRulePref) {
+				if outer, ok := a.topo.Anchors[topoNodeRules]; ok && outer.RightX > sx {
+					sx = outer.RightX
+				}
+			}
+			if to.LeftX <= sx+4 || j >= len(a.topo.cachedEdgeCurves) {
+				continue
+			}
+			a.topo.cachedEdgeCurves[j].trafficBPS = edge.TrafficBPS
+			a.topo.cachedEdgeCurves[j].highlighted = edge.Highlighted
+			a.topo.cachedEdgeCurves[j].dimmed = edge.Dimmed
+			j++
+		}
+		if j == len(a.topo.cachedEdgeCurves) {
+			return a.topo.cachedEdgeCurves
+		}
+	}
+
 	edgeStartX := func(fromID string, from topoAnchor) float32 {
 		if strings.HasPrefix(fromID, topoGrpProgPref) {
 			if outer, ok := a.topo.Anchors[topoNodePrograms]; ok && outer.RightX > from.RightX {
@@ -826,9 +870,8 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 		return from.RightX
 	}
 
-	// Group visible edges by source and destination to compute clean port Y offsets.
-	outByNode := make(map[string][]int)
-	inByNode := make(map[string][]int)
+	outByNode := make(map[string][]int, len(graph.Edges))
+	inByNode := make(map[string][]int, len(graph.Edges))
 	for i, edge := range graph.Edges {
 		from, ok1 := a.topo.Anchors[edge.FromID]
 		to, ok2 := a.topo.Anchors[edge.ToID]
@@ -864,8 +907,7 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 		fanOffsets(list, func(idx int) float32 { return a.topo.Anchors[graph.Edges[idx].FromID].CenterY }, inOffset)
 	}
 
-	nowSec := float64(time.Now().UnixNano()) / 1e9
-
+	curves := a.topo.cachedEdgeCurves[:0]
 	for i, edge := range graph.Edges {
 		from, ok1 := a.topo.Anchors[edge.FromID]
 		to, ok2 := a.topo.Anchors[edge.ToID]
@@ -877,52 +919,109 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 		if x2 <= x1+4 {
 			continue
 		}
-		if y1 < canvasRect.Y || y1 > canvasRect.Y+canvasRect.H || y2 < canvasRect.Y || y2 > canvasRect.Y+canvasRect.H {
-			continue
-		}
-
-		color := topoFlowColor(edge.Kind)
-
-		width := float32(1.9)
-		alpha := float32(0.68)
-		if edge.Highlighted {
-			width = 3.0
-			alpha = 0.98
-		} else if edge.Dimmed {
-			width = 1.2
-			alpha = 0.16
-		} else if edge.TrafficBPS > 0 {
-			width = 2.2
-			alpha = 0.80
-		}
-
 		dx := (x2 - x1) * 0.48
 		sx, sy := x1+2, y1
 		c1x, c1y := x1+dx, y1
 		c2x, c2y := x2-dx, y2
 		ex, ey := x2-4, y2
-		var path ui.Path
-		path.MoveTo(sx, sy).CubeTo(c1x, c1y, c2x, c2y, ex, ey)
-		if edge.Dashed {
-			path.Dash(0, 6, 4)
+		ce := topoCachedEdge{
+			sx: sx, sy: sy, c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, ex: ex, ey: ey,
+			kind: edge.Kind, dashed: edge.Dashed, highlighted: edge.Highlighted, dimmed: edge.Dimmed, trafficBPS: edge.TrafficBPS,
 		}
-		if edge.Highlighted {
-			p.StrokePath(&path, width+4, color.Alpha(0.22))
+		for s := range ce.pts {
+			t := float32(s) / float32(len(ce.pts)-1)
+			px, py := cubicBezierPoint(sx, sy, c1x, c1y, c2x, c2y, ex, ey, t)
+			ce.pts[s] = [2]float32{px, py}
 		}
-		p.StrokePath(&path, width, color.Alpha(alpha))
+		curves = append(curves, ce)
+	}
+	a.topo.cachedEdgeCurves = curves
+	a.topo.cachedEdgeVersion = a.topo.AnchorsVersion
+	a.topo.cachedEdgeCount = len(graph.Edges)
+	return curves
+}
 
-		// Port dot at source and crisp arrowhead at destination
+// drawTopologyEdges renders smooth cubic Bézier curves via MyGo's GPU
+// StrokePolyline fast-path (opaque pre-blended colors & 2-point segments),
+// completely avoiding CPU MaskAtlas rasterization.
+func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGraph) {
+	curves := a.ensureEdgeCurves(graph)
+	if len(curves) == 0 {
+		return
+	}
+	ox, oy := canvasRect.X, canvasRect.Y
+	backdrop := deep.Mix(ambientMid, 0.72).Alpha(1)
+	var worldPts [17][2]float32
+
+	for i := range curves {
+		ce := &curves[i]
+		y1, y2 := oy+ce.sy, oy+ce.ey
+		if y1 < canvasRect.Y-20 || y1 > canvasRect.Y+canvasRect.H+20 || y2 < canvasRect.Y-20 || y2 > canvasRect.Y+canvasRect.H+20 {
+			continue
+		}
+		color := topoFlowColor(ce.kind)
+		width := float32(1.9)
+		alpha := float32(0.68)
+		if ce.highlighted {
+			width = 3.0
+			alpha = 0.98
+		} else if ce.dimmed {
+			width = 1.2
+			alpha = 0.16
+		} else if ce.trafficBPS > 0 {
+			width = 2.2
+			alpha = 0.80
+		}
+		// Pre-blend against the canvas backdrop so A == 255 and StrokePolyline
+		// executes purely on the GPU with zero CPU mask allocations.
+		opaqueLine := backdrop.Mix(color, alpha).Alpha(1)
+		for s := range ce.pts {
+			worldPts[s] = [2]float32{ox + ce.pts[s][0], oy + ce.pts[s][1]}
+		}
+		if ce.highlighted {
+			glowCol := backdrop.Mix(color, 0.28).Alpha(1)
+			p.StrokePolyline(worldPts[:], width+4, glowCol)
+		}
+		if ce.dashed {
+			for s := 0; s+1 < len(worldPts); s += 2 {
+				p.StrokePolyline(worldPts[s:s+2], width, opaqueLine)
+			}
+		} else {
+			p.StrokePolyline(worldPts[:], width, opaqueLine)
+		}
+
+		// Port dot at source and crisp 2-segment GPU arrowhead at destination.
 		portColor := color.Alpha(min(1, alpha+0.28))
+		x1 := ox + ce.sx - 2
+		x2 := ox + ce.ex + 4
 		p.Fill(ui.Rect{X: x1 - 1, Y: y1 - 2.5, W: 5, H: 5}, portColor, 2.5)
-		var head ui.Path
-		head.MoveTo(x2-9, y2-3.5).LineTo(x2-2, y2).LineTo(x2-9, y2+3.5)
-		p.StrokePath(&head, max(1.5, width*0.8), portColor)
+		arrowW := max(1.5, width*0.8)
+		p.StrokePolyline([][2]float32{{x2 - 9, y2 - 3.5}, {x2 - 2, y2}}, arrowW, portColor)
+		p.StrokePolyline([][2]float32{{x2 - 9, y2 + 3.5}, {x2 - 2, y2}}, arrowW, portColor)
+	}
+}
 
-		// Animated glowing pulse dot(s) traveling along the curve strictly when
-		// real network traffic is flowing through this link.
-		if edge.TrafficBPS > 0 && !edge.Dimmed {
-			drawFlowTrafficPulses(p, sx, sy, c1x, c1y, c2x, c2y, ex, ey, color, edge.TrafficBPS, nowSec, i)
+// drawTopologyPulses runs inside DrawOver and uses MyGo's native partial repaint
+// (`p.AnimationFrameRate(30)` + `p.Now()`), animating glowing dots at 30fps
+// without rebuilding App.view or re-rasterizing curves.
+func (a *App) drawTopologyPulses(p *ui.Painter, canvasRect ui.Rect, graph FlowGraph) {
+	curves := a.topo.cachedEdgeCurves
+	if len(curves) == 0 {
+		return
+	}
+	ox, oy := canvasRect.X, canvasRect.Y
+	nowSec := float64(p.Now().UnixNano()) / 1e9
+	anyPulse := false
+	for i := range curves {
+		ce := &curves[i]
+		if ce.trafficBPS <= 0 || ce.dimmed {
+			continue
 		}
+		anyPulse = true
+		drawFlowTrafficPulses(p, ox+ce.sx, oy+ce.sy, ox+ce.c1x, oy+ce.c1y, ox+ce.c2x, oy+ce.c2y, ox+ce.ex, oy+ce.ey, topoFlowColor(ce.kind), ce.trafficBPS, nowSec, i)
+	}
+	if anyPulse && a.win != nil && !a.windowHidden.Load() && a.activePage.Load() == pageTopology {
+		p.AnimationFrameRate(30)
 	}
 }
 
@@ -949,7 +1048,7 @@ func drawFlowTrafficPulses(p *ui.Painter, x0, y0, x1, y1, x2, y2, x3, y3 float32
 		periodSec = 1.55
 	}
 	basePhase := math.Mod(nowSec/periodSec+float64(edgeIdx)*0.19, 1.0)
-	coreColor := color.Mix(ui.Hex("#ffffff"), 0.72)
+	coreColor := color.Mix(topoColWhite, 0.72)
 	for d := 0; d < dotCount; d++ {
 		t := float32(math.Mod(basePhase+float64(d)/float64(dotCount), 1.0))
 		fade := float32(1.0)
@@ -959,7 +1058,7 @@ func drawFlowTrafficPulses(p *ui.Painter, x0, y0, x1, y1, x2, y2, x3, y3 float32
 			fade = (1 - t) / 0.08
 		}
 		px, py := cubicBezierPoint(x0, y0, x1, y1, x2, y2, x3, y3, t)
-		// Soft outer halo -> luminous mid ring -> bright core
+		// Soft outer halo -> luminous mid ring -> bright core (all GPU SDF fills)
 		p.Fill(ui.Rect{X: px - 7.5, Y: py - 7.5, W: 15, H: 15}, color.Alpha(0.24*fade), 7.5)
 		p.Fill(ui.Rect{X: px - 4.2, Y: py - 4.2, W: 8.4, H: 8.4}, color.Alpha(0.58*fade), 4.2)
 		p.Fill(ui.Rect{X: px - 2.1, Y: py - 2.1, W: 4.2, H: 4.2}, coreColor.Alpha(0.96*fade), 2.1)

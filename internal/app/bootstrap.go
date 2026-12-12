@@ -442,6 +442,10 @@ func Run() {
 			app.stopAutoApplyRetry()
 			app.stopBackground()
 			app.restoreTempFailoverMetric()
+			if app.tray != nil {
+				app.tray.Destroy()
+				app.tray = nil
+			}
 		})
 		if err := app.startTray(); err != nil {
 			app.status = "托盘初始化失败：" + err.Error()

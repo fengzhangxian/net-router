@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -305,5 +307,187 @@ func BenchmarkViewRenderOverviewAndSettings(b *testing.B) {
 		a.page = pageSettings
 		a.settingsTab = i % len(settingsTabTitles)
 		tester.Frame()
+	}
+}
+
+func benchmarkTopologyApp1200Routes(tb testing.TB) *App {
+	snap := fixture()
+	snap.Adapters = append(snap.Adapters,
+		network.Adapter{ID: "tun-proxy", Name: "FlClash", Kind: "Tunnel", Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}},
+		network.Adapter{ID: "vpn-1", Name: "OpenVPN #1", Kind: "Tunnel", Tunnel: true, Up: true, Addresses: []string{"10.8.0.11/24"}},
+		network.Adapter{ID: "vpn-2", Name: "OpenVPN #2", Kind: "Tunnel", Tunnel: true, Up: true, Addresses: []string{"10.7.0.5/24"}},
+		network.Adapter{ID: "vpn-3", Name: "NodeBabyLink", Kind: "Tunnel", Tunnel: true, Up: true, Addresses: []string{"10.222.222.1/24"}},
+	)
+	for i := 0; i < 1200; i++ {
+		iface := snap.Adapters[0].ID
+		if i%20 == 0 {
+			iface = "vpn-1"
+		} else if i%30 == 0 {
+			iface = "vpn-2"
+		}
+		snap.Routes = append(snap.Routes, network.Route{
+			InterfaceID: iface,
+			Prefix:      fmt.Sprintf("10.%d.%d.0/24", (i/250)+1, i%250),
+			NextHop:     "10.8.0.1",
+			Metric:      10,
+		})
+	}
+	a := newApp(Engine{Net: &fakeNetwork{State: snap}, Store: Store{Root: tb.TempDir()}})
+	a.snapshot = snap
+	a.wired, a.wifi = snap.Adapters[0].Name, snap.Adapters[1].Name
+	a.lastRefresh = "18:30:00"
+	a.scheme = &DesktopScheme{
+		Mode: "split", Enabled: true,
+		WiredID: snap.Adapters[0].ID, WiredName: snap.Adapters[0].Name,
+		WifiID: snap.Adapters[1].ID, WifiName: snap.Adapters[1].Name,
+		AutoAdaptNICs: true,
+	}
+	a.envProbe = ProxyEnvironmentProbe{ExecutablePath: `C:\FlClash.exe`, ControllerOK: true, ProbedAt: time.Now()}
+	for i := 0; i < 12; i++ {
+		a.programs = append(a.programs, ProgramRule{ID: fmt.Sprintf("p-%d", i), Process: fmt.Sprintf("app%d.exe", i), Mode: "direct", Enabled: true})
+	}
+	for i := 0; i < 35; i++ {
+		a.domainRules = append(a.domainRules, DomainRule{ID: fmt.Sprintf("d-%d", i), Kind: "domain", Target: fmt.Sprintf("svc%d.example.com", i), Mode: "direct", Enabled: true})
+	}
+	for i := 0; i < 7; i++ {
+		a.routeRules = append(a.routeRules, RouteRule{ID: fmt.Sprintf("r-%d", i), Kind: "ip", Match: fmt.Sprintf("10.80.0.%d/32", i+1), TargetID: "vpn-1", TargetName: "OpenVPN #1", Enabled: true})
+	}
+	return a
+}
+
+func BenchmarkBuildFlowGraphCached1200Routes(b *testing.B) {
+	a := benchmarkTopologyApp1200Routes(b)
+	// Warm structural graph cache once.
+	_ = a.BuildFlowGraph()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		g := a.BuildFlowGraph()
+		if len(g.Edges) == 0 {
+			b.Fatal("empty edges")
+		}
+	}
+}
+
+func BenchmarkTransformProfileWarm(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("mixed-port: 7890\nproxies:\n")
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&sb, "  - {name: node-%02d, type: ss, server: 198.51.100.%d, port: 443, cipher: aes-128-gcm, password: secret}\n", i, (i%250)+1)
+	}
+	sb.WriteString("proxy-groups:\n  - name: Proxy\n    type: select\n    proxies:\n")
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&sb, "      - node-%02d\n", i)
+	}
+	sb.WriteString("rules:\n")
+	for i := 0; i < 120; i++ {
+		fmt.Fprintf(&sb, "  - DOMAIN-SUFFIX,site%d.example.com,Proxy\n", i)
+	}
+	sb.WriteString("  - MATCH,Proxy\n")
+	raw := []byte(sb.String())
+	opts := ProfileOptions{Mode: "split", Wired: "Ethernet", Wifi: "WLAN", CompanyDNS: "192.168.30.1"}
+	if _, _, err := TransformProfile(raw, opts); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := TransformProfile(raw, opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompactFlClashRuntime(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("mixed-port: 7890\nproxies:\n")
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&sb, "  - {name: node-%02d, type: direct}\n", i)
+	}
+	sb.WriteString("\nrules:\n")
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&sb, "  - DOMAIN-SUFFIX,host%d.example.com,DIRECT\n", i)
+	}
+	raw := []byte(sb.String())
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := compactFlClashRuntime(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestZeroMemoryAndGoroutineLeakStress(t *testing.T) {
+	a := benchmarkTopologyApp1200Routes(t)
+	defer a.stopBackground()
+
+	// Settle runtime before capturing goroutine baseline.
+	runtime.GC()
+	baseG := runtime.NumGoroutine()
+
+	now := time.Now()
+	for i := 0; i < 300; i++ {
+		// Feed ephemeral adapters into traffic tracker and verify eviction bounds it.
+		totals := map[string]uint64{
+			a.snapshot.Adapters[0].ID: uint64(i * 4096),
+			fmt.Sprintf("{ephemeral-%d}", i): uint64(i * 1024),
+		}
+		a.traffic.Observe(now.Add(time.Duration(i)*time.Second), totals)
+		_ = a.BuildFlowGraph()
+
+		// Stress bounded failure caches with distinct URLs.
+		recordProviderFetch(fmt.Sprintf("https://provider.invalid/%d", i), context.DeadlineExceeded)
+		recordSubscriptionFetch(fmt.Sprintf("https://sub.invalid/%d", i), context.DeadlineExceeded)
+		logManagedDNSFastPathMiss(a.engine.Store.Root, fmt.Sprintf("d%d.example.com", i), fmt.Sprintf("reason-%d", i))
+	}
+
+	// Verify all caches stay strictly bounded (zero unbounded growth).
+	a.traffic.mu.Lock()
+	trafficKeys := len(a.traffic.prevTotals)
+	a.traffic.mu.Unlock()
+	if trafficKeys > 16 {
+		t.Fatalf("traffic tracker leaked ephemeral keys: %d", trafficKeys)
+	}
+	providerFailures.Lock()
+	provCount := len(providerFailures.until)
+	providerFailures.Unlock()
+	if provCount > 128 {
+		t.Fatalf("providerFailures exceeded cap: %d", provCount)
+	}
+	subscriptionFailures.Lock()
+	subCount := len(subscriptionFailures.until)
+	subscriptionFailures.Unlock()
+	if subCount > 128 {
+		t.Fatalf("subscriptionFailures exceeded cap: %d", subCount)
+	}
+	managedDNSFailureLogs.Lock()
+	logCount := len(managedDNSFailureLogs.last)
+	managedDNSFailureLogs.Unlock()
+	if logCount > 128 {
+		t.Fatalf("managedDNSFailureLogs exceeded cap: %d", logCount)
+	}
+
+	// Verify expired inspectedSubscriptionSlot (16MB buffer) is dropped even on root mismatch.
+	stageInspectedSubscription(inspectedSubscription{
+		dataRoot: "other-root",
+		identity: "other-id",
+		at:       now.Add(-inspectedSubscriptionTTL - time.Second),
+		merged:   make([]byte, 1024),
+	})
+	_ = takeInspectedSubscriptionAt("my-root", "my-id", now)
+	inspectedSubscriptionSlot.Lock()
+	stillPinned := inspectedSubscriptionSlot.pending != nil
+	inspectedSubscriptionSlot.Unlock()
+	if stillPinned {
+		t.Fatal("expired inspectedSubscriptionSlot remained pinned in memory on mismatch")
+	}
+
+	// Verify scheduleAppearanceSave timer cleans up cleanly on stopBackground.
+	a.scheduleAppearanceSave()
+	a.stopBackground()
+
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	afterG := runtime.NumGoroutine()
+	if afterG > baseG+2 {
+		t.Fatalf("goroutine leak detected: before=%d after=%d", baseG, afterG)
 	}
 }

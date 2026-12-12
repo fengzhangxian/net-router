@@ -436,7 +436,7 @@ func probeLocalProxyControllerFast(dataRoot string) bool {
 	if controller.secret != "" {
 		req.Header.Set("Authorization", "Bearer "+controller.secret)
 	}
-	client := &http.Client{Timeout: 350 * time.Millisecond}
+	client := newFlClashHTTPClient(350 * time.Millisecond)
 	resp, httpErr := client.Do(req)
 	if httpErr != nil {
 		return false

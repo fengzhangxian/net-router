@@ -67,6 +67,23 @@ func (s Store) List() ([]Backup, error) {
 	return backups, err
 }
 
+func putBackupInventoryCache(fullPath string, entry cachedBackupEntry) {
+	backupInventoryCacheMu.Lock()
+	if len(backupInventoryCache) >= 2048 {
+		// Evict half instead of wiping the whole map to avoid cold-cache thrashing.
+		removed := 0
+		for k := range backupInventoryCache {
+			delete(backupInventoryCache, k)
+			removed++
+			if removed >= 1024 {
+				break
+			}
+		}
+	}
+	backupInventoryCache[fullPath] = entry
+	backupInventoryCacheMu.Unlock()
+}
+
 // Inventory lists the healthy backups and reports how many entries had to be
 // skipped. Callers that infer a value across the whole history (for example the
 // original adapter metric) must not guess when entries are missing.
@@ -114,9 +131,7 @@ func (s Store) Inventory() ([]Backup, int, error) {
 		if err = json.Unmarshal(raw, &b); err != nil {
 			logging.AppendRuntimeLog(s.Root, "跳过损坏的备份："+name)
 			if infoErr == nil {
-				backupInventoryCacheMu.Lock()
-				backupInventoryCache[fullPath] = cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: false}
-				backupInventoryCacheMu.Unlock()
+				putBackupInventoryCache(fullPath, cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: false})
 			}
 			skipped++
 			continue
@@ -124,20 +139,13 @@ func (s Store) Inventory() ([]Backup, int, error) {
 		if b.Version != 1 || b.ID+".json" != name {
 			logging.AppendRuntimeLog(s.Root, "跳过标识不匹配的备份："+name)
 			if infoErr == nil {
-				backupInventoryCacheMu.Lock()
-				backupInventoryCache[fullPath] = cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: false}
-				backupInventoryCacheMu.Unlock()
+				putBackupInventoryCache(fullPath, cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: false})
 			}
 			skipped++
 			continue
 		}
 		if infoErr == nil {
-			backupInventoryCacheMu.Lock()
-			if len(backupInventoryCache) > 2048 {
-				backupInventoryCache = make(map[string]cachedBackupEntry)
-			}
-			backupInventoryCache[fullPath] = cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: true, backup: b}
-			backupInventoryCacheMu.Unlock()
+			putBackupInventoryCache(fullPath, cachedBackupEntry{size: info.Size(), modTime: info.ModTime().UnixNano(), valid: true, backup: b})
 		}
 		out = append(out, b)
 	}

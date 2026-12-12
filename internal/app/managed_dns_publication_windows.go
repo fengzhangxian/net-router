@@ -465,6 +465,16 @@ func logManagedDNSFastPathMiss(root, domain, reason string) {
 		managedDNSFailureLogs.Unlock()
 		return
 	}
+	if len(managedDNSFailureLogs.last) >= 128 {
+		for k, ts := range managedDNSFailureLogs.last {
+			if now.Sub(ts) >= time.Minute {
+				delete(managedDNSFailureLogs.last, k)
+			}
+		}
+		if len(managedDNSFailureLogs.last) >= 128 {
+			managedDNSFailureLogs.last = make(map[string]time.Time)
+		}
+	}
 	managedDNSFailureLogs.last[key] = now
 	managedDNSFailureLogs.Unlock()
 	logging.AppendRuntimeLog(root, fmt.Sprintf("managed DNS fast path miss domain=%s reason=%s", normalizeManagedDNSDomain(domain), reason))

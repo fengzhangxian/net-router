@@ -11,7 +11,6 @@ import (
 
 const (
 	trafficSampleInterval = time.Second
-	trafficAnimInterval   = 33 * time.Millisecond // ~30 fps only while live traffic is visible on Topology page
 	trafficActiveHold     = 2500 * time.Millisecond
 	trafficMinBPSPhysical = 256.0
 	trafficMinBPSTunnel   = 256.0
@@ -30,10 +29,40 @@ type interfaceTrafficTracker struct {
 	lastAt     time.Time
 	prevTotals map[string]uint64
 	samples    map[string]interfaceTrafficSample
+	tracked    map[string]struct{} // optional filter restricting tracking to topology-visible adapters
 }
 
 func normalizeTrafficAdapterKey(id string) string {
 	return strings.ToLower(strings.TrimSpace(id))
+}
+
+// SetTrackedAdapters limits live traffic sampling to the adapters currently
+// shown on the topology canvas (physical NICs, proxy TUN, and active VPNs) so
+// unrelated Loopback/WSL/Hyper-V miniports never trigger animations or leak keys.
+func (t *interfaceTrafficTracker) SetTrackedAdapters(ids []string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(ids) == 0 {
+		t.tracked = nil
+		return
+	}
+	next := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if k := normalizeTrafficAdapterKey(id); k != "" {
+			next[k] = struct{}{}
+		}
+	}
+	t.tracked = next
+	for k := range t.prevTotals {
+		if _, ok := next[k]; !ok {
+			delete(t.prevTotals, k)
+		}
+	}
+	for k := range t.samples {
+		if _, ok := next[k]; !ok {
+			delete(t.samples, k)
+		}
+	}
 }
 
 func (t *interfaceTrafficTracker) Observe(now time.Time, totals map[string]uint64) {
@@ -43,7 +72,16 @@ func (t *interfaceTrafficTracker) Observe(now time.Time, totals map[string]uint6
 		t.prevTotals = make(map[string]uint64, len(totals))
 		t.samples = make(map[string]interfaceTrafficSample, len(totals))
 		for k, v := range totals {
-			t.prevTotals[normalizeTrafficAdapterKey(k)] = v
+			key := normalizeTrafficAdapterKey(k)
+			if key == "" {
+				continue
+			}
+			if t.tracked != nil {
+				if _, ok := t.tracked[key]; !ok {
+					continue
+				}
+			}
+			t.prevTotals[key] = v
 		}
 		t.lastAt = now
 		return
@@ -52,8 +90,18 @@ func (t *interfaceTrafficTracker) Observe(now time.Time, totals map[string]uint6
 	if dt < 0.05 {
 		return
 	}
+	seen := make(map[string]struct{}, len(totals))
 	for rawKey, total := range totals {
 		key := normalizeTrafficAdapterKey(rawKey)
+		if key == "" {
+			continue
+		}
+		if t.tracked != nil {
+			if _, ok := t.tracked[key]; !ok {
+				continue
+			}
+		}
+		seen[key] = struct{}{}
 		prev, existed := t.prevTotals[key]
 		t.prevTotals[key] = total
 		if !existed || total < prev {
@@ -71,6 +119,13 @@ func (t *interfaceTrafficTracker) Observe(now time.Time, totals map[string]uint6
 			cur.lastActive = now
 		}
 		t.samples[key] = cur
+	}
+	// Evict disappeared adapters so prevTotals and samples stay strictly bounded.
+	for k := range t.prevTotals {
+		if _, ok := seen[k]; !ok {
+			delete(t.prevTotals, k)
+			delete(t.samples, k)
+		}
 	}
 	t.lastAt = now
 }
@@ -151,9 +206,10 @@ func formatByteRate(bps float64) string {
 	}
 }
 
-// startTrafficMonitor samples real interface throughput every second and drives
-// smooth ~30fps pulse animations ONLY while the window is visible on the
-// Topology page and at least one link has live traffic (0 wakeups when idle).
+// startTrafficMonitor samples real interface throughput at 1 Hz ONLY while the
+// window is visible on the Topology page. Smooth 30fps pulse dot motion is
+// driven natively by MyGo partial repaint (`p.AnimationFrameRate(30)` inside
+// DrawOver), so this monitor never forces 30fps full-view rebuilds.
 func (a *App) startTrafficMonitor() {
 	a.trafficWatchMu.Lock()
 	if a.trafficWatch {
@@ -167,17 +223,6 @@ func (a *App) startTrafficMonitor() {
 		sampleTicker := time.NewTicker(trafficSampleInterval)
 		defer sampleTicker.Stop()
 
-		var animTicker *time.Ticker
-		var animC <-chan time.Time
-		stopAnim := func() {
-			if animTicker != nil {
-				animTicker.Stop()
-				animTicker = nil
-				animC = nil
-			}
-		}
-		defer stopAnim()
-
 		stopCh := a.stopCh
 		wasActive := false
 		for {
@@ -187,7 +232,6 @@ func (a *App) startTrafficMonitor() {
 			case <-sampleTicker.C:
 				visibleOnTopo := a.win != nil && !a.windowHidden.Load() && a.activePage.Load() == pageTopology && !a.isQuitting()
 				if !visibleOnTopo {
-					stopAnim()
 					wasActive = false
 					continue
 				}
@@ -198,32 +242,10 @@ func (a *App) startTrafficMonitor() {
 				now := time.Now()
 				a.traffic.Observe(now, totals)
 				active := a.traffic.HasActiveFlow(now)
-				if active {
-					if animTicker == nil {
-						animTicker = time.NewTicker(trafficAnimInterval)
-						animC = animTicker.C
-					}
+				if active || wasActive {
 					a.win.Invalidate()
-				} else {
-					stopAnim()
-					if wasActive {
-						a.win.Invalidate()
-					}
 				}
 				wasActive = active
-			case <-animC:
-				if a.win == nil || a.windowHidden.Load() || a.activePage.Load() != pageTopology || a.isQuitting() {
-					stopAnim()
-					wasActive = false
-					continue
-				}
-				if !a.traffic.HasActiveFlow(time.Now()) {
-					stopAnim()
-					wasActive = false
-					a.win.Invalidate()
-					continue
-				}
-				a.win.Invalidate()
 			}
 		}
 	}()

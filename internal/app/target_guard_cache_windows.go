@@ -31,6 +31,15 @@ var targetGuardSnapshotCache struct {
 	generation uint64
 }
 
+// targetGuardSnapshotCachedEmpty reports whether a recent WFP snapshot already
+// confirmed zero filters are installed so disabled-guard switches do 0 WFP syscalls.
+func targetGuardSnapshotCachedEmpty() bool {
+	cache := &targetGuardSnapshotCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	return cache.valid && len(cache.filters) == 0 && time.Since(cache.fetched) < targetGuardSnapshotTTL
+}
+
 // managedDNSGuardSnapshot 只对真实 WFP 操作启用缓存：测试替身保持每次直读，
 // 避免缓存跨用例串味。
 func managedDNSGuardSnapshot(ctx context.Context, op targetGuardOperator) ([]targetGuardFilter, error) {

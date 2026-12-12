@@ -118,6 +118,7 @@ func launchDownloadedUpdate(downloadedPath string, isInstaller bool, updatesDir 
 		_ = os.Remove(helperPath)
 		return fmt.Errorf("启动更新辅助程序失败：%w", err)
 	}
+	_ = cmd.Process.Release()
 	return nil
 }
 

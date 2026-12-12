@@ -154,7 +154,7 @@ func activeFlClashRuntime(root string) string {
 	if err != nil {
 		return ""
 	}
-	return matchingFlClashRuntime(root, controller, &http.Client{Timeout: 2 * time.Second})
+	return matchingFlClashRuntime(root, controller, newFlClashHTTPClient(2*time.Second))
 }
 
 func matchingFlClashRuntime(root string, controller flClashController, client *http.Client) string {
@@ -333,7 +333,7 @@ func (c applyRollbackContext) restoreFlClashRuntime() error {
 	}
 	// Recovery must not be blocked by the breaker opened by the failed apply,
 	// or skipped because the restored hash matches the on-disk state.
-	if err = applyFlClashRuntimeRollback(&http.Client{Timeout: 20 * time.Second}, controller, raw,
+	if err = applyFlClashRuntimeRollback(newFlClashHTTPClient(20*time.Second), controller, raw,
 		filepath.Join(c.root, flClashAppliedRuntimeFileName), c.previousRuntime); err != nil {
 		return fmt.Errorf("回滚 FlClash 运行配置失败：%w", err)
 	}

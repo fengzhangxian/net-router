@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -152,6 +153,7 @@ func (a *App) startOneClickUpdate() {
 	allowLocal := strings.TrimSpace(a.updateAPIURL) != ""
 
 	go func() {
+		defer cancel()
 		downloadedPath, err := downloadUpdateAsset(ctx, nil, updatesDir, assetName, assetURL, checksumsURL, allowLocal, func(downloaded, total int64) {
 			a.postUI(func() {
 				a.updateState.Downloaded = downloaded
@@ -348,24 +350,43 @@ func (a *App) aboutUpdateCard(c *ui.Context) {
 		}
 
 		if st.Available && strings.TrimSpace(st.ReleaseNotes) != "" {
-			notes := strings.ReplaceAll(strings.TrimSpace(st.ReleaseNotes), "\r\n", "\n")
+			if st.ReleaseNotes != a.aboutReleaseNotesRaw {
+				a.aboutReleaseNotesRaw = st.ReleaseNotes
+				a.aboutReleaseNotesNorm = strings.ReplaceAll(strings.TrimSpace(st.ReleaseNotes), "\r\n", "\n")
+			}
 			a.aboutMarkdownOpts.Theme = releaseNotesMarkdownTheme()
-			a.aboutMarkdownOpts.OnLink = a.openExternalLink
+			if a.aboutMarkdownOpts.OnLink == nil {
+				a.aboutMarkdownOpts.OnLink = a.openExternalLink
+			}
 			a.aboutMarkdownOpts.WrapCode = true
 			ui.Column(c).FillWidth().Gap(8).Padding(12, 14).Radius(10).Background(raised).Border(1, line).Children(func() {
 				ui.Text(c, "版本 "+st.TagName+" 更新说明").FontSize(fontSmall).Bold().SingleLine()
 				ui.Scroll(c).TrackScroll(&a.aboutReleaseNotesScroll).FillWidth().MaxHeight(300).Label("版本更新说明").Children(func() {
-					markdown.View(c, notes, &a.aboutMarkdownOpts)
+					markdown.View(c, a.aboutReleaseNotesNorm, &a.aboutMarkdownOpts)
 				})
 			})
 		}
 	})
 }
 
+var (
+	runtimeExeOnce   sync.Once
+	runtimeExePath   string
+	runtimeInstalled bool
+)
+
+func cachedRuntimeExecutableInfo() (string, bool) {
+	runtimeExeOnce.Do(func() {
+		runtimeExePath, _ = os.Executable()
+		runtimeInstalled = isInstalledApp(runtimeExePath)
+	})
+	return runtimeExePath, runtimeInstalled
+}
+
 func (a *App) aboutRuntimeCard(c *ui.Context) {
-	exePath, _ := os.Executable()
+	exePath, installed := cachedRuntimeExecutableInfo()
 	installMode := "便携版"
-	if isInstalledApp(exePath) {
+	if installed {
 		installMode = "安装版"
 	}
 	cardIcon(c, iconInfo, "运行信息", "", func() {

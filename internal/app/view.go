@@ -1357,7 +1357,7 @@ func (a *App) diagnosticOverviewCard(c *ui.Context) {
 						ui.Text(c, "检测时间 "+a.diagnosticReport.GeneratedAt).FontSize(fontCaption).TextColor(muted).SingleLine()
 					}
 				} else {
-					env := EvaluateNetworkEnvironment(a.engine.Store.Root, a.snapshot, a.appSettings, a.envProbe)
+					env := EvaluateNetworkEnvironmentWithTunnel(a.snapshot, a.appSettings, a.cachedProxyTunnel(), a.envProbe)
 					diagStatPill(c, fallbackText(env.StrategyTitle, "自动识别"), teal)
 					if a.wired != "" {
 						col := danger

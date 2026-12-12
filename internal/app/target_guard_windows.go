@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -114,12 +115,28 @@ func CleanupTargetGuards(roots ...string) error {
 	if err != nil {
 		return err
 	}
+	return CleanupTargetGuardsWithSnapshot(snapshot, roots...)
+}
+
+// CleanupTargetGuardsWithSnapshot reuses an existing network snapshot and
+// skips WFP syscalls completely when cached state confirms zero filters exist.
+func CleanupTargetGuardsWithSnapshot(snapshot network.Snapshot, roots ...string) error {
+	if err := requireNetworkResourceWriter(); err != nil {
+		return err
+	}
+	if len(roots) == 0 {
+		return cleanupTargetGuards(windowsTargetGuardOperator{})
+	}
 	var retained []targetGuardFilter
+	var err error
 	for _, root := range roots {
 		retained, err = mergeManagedDNSGuards(root, snapshot, retained)
 		if err != nil {
 			return err
 		}
+	}
+	if len(retained) == 0 && targetGuardSnapshotCachedEmpty() {
+		return nil
 	}
 	return (windowsTargetGuardOperator{}).Replace(retained)
 }
@@ -539,9 +556,30 @@ func tgGUID(s string) windows.GUID {
 	return g
 }
 
+var (
+	tgProcsMu sync.RWMutex
+	tgProcs   = map[string]*windows.LazyProc{}
+)
+
+func tgProc(name string) *windows.LazyProc {
+	tgProcsMu.RLock()
+	p := tgProcs[name]
+	tgProcsMu.RUnlock()
+	if p != nil {
+		return p
+	}
+	tgProcsMu.Lock()
+	defer tgProcsMu.Unlock()
+	if p = tgProcs[name]; p == nil {
+		p = tgDLL.NewProc(name)
+		tgProcs[name] = p
+	}
+	return p
+}
+
 //go:uintptrescapes
 func tgCall(name string, args ...uintptr) error {
-	proc := tgDLL.NewProc(name)
+	proc := tgProc(name)
 	if err := proc.Find(); err != nil {
 		return err
 	}
@@ -554,7 +592,7 @@ func tgCall(name string, args ...uintptr) error {
 
 //go:uintptrescapes
 func tgCallVoid(name string, args ...uintptr) {
-	proc := tgDLL.NewProc(name)
+	proc := tgProc(name)
 	if proc.Find() != nil {
 		return
 	}

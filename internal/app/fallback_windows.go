@@ -457,6 +457,21 @@ func resolveEffectiveMode(dataRoot string, scheme DesktopScheme, snapshot networ
 
 func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, wiredDown, wifiDown bool) (string, string) {
 	resolved := resolveSchemeAdapters(scheme, snapshot)
+	tunnel := ProxyTunnelResolution{}
+	controllerOK := true
+	if resolved.Mode == "split" && settings.AutoFallback && proxyCoreActive(settings, resolved) {
+		tunnel = ResolveProxyTunnel(dataRoot, snapshot, settings)
+		if tunnel.State != ProxyTunnelOffline && tunnel.State != ProxyTunnelUnknown {
+			controllerOK = checkFlClashController(dataRoot) == nil
+		}
+	}
+	return resolveEffectiveModeInMemory(resolved, snapshot, settings, tunnel, controllerOK, wiredDown, wifiDown)
+}
+
+// resolveEffectiveModeInMemory computes the effective operating mode using
+// already-resolved in-memory state (zero disk I/O, zero HTTP calls) so UI
+// rendering never blocks on the FlClash controller or filesystem.
+func resolveEffectiveModeInMemory(resolved DesktopScheme, snapshot network.Snapshot, settings AppSettings, tunnel ProxyTunnelResolution, controllerOK, wiredDown, wifiDown bool) (string, string) {
 	wiredUsable := !wiredDown && adapterCarriesTraffic(snapshot, resolved.WiredID)
 	wifiUsable := !wifiDown && resolved.WifiID != "" && resolved.WifiID != resolved.WiredID && adapterCarriesTraffic(snapshot, resolved.WifiID)
 	// When only the wireless line can carry traffic, run directly on it
@@ -483,7 +498,6 @@ func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, sna
 	if !proxyCoreActive(settings, resolved) {
 		return resolved.Mode, wifiSplitFailoverReason
 	}
-	tunnel := ResolveProxyTunnel(dataRoot, snapshot, settings)
 	switch tunnel.State {
 	case ProxyTunnelOffline:
 		return "wired", "代理隧道不可用"
@@ -496,7 +510,7 @@ func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, sna
 		}
 		return resolved.Mode, "未识别到代理隧道，保持当前模式"
 	}
-	if err := checkFlClashController(dataRoot); err != nil {
+	if !controllerOK {
 		return "wired", "代理内核控制服务不可用"
 	}
 	return resolved.Mode, wifiSplitFailoverReason

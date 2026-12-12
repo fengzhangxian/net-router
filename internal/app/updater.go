@@ -235,12 +235,19 @@ func formatReleaseDate(raw string) string {
 	return raw
 }
 
+var updaterHTTPTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	MaxIdleConns:          8,
+	MaxIdleConnsPerHost:   4,
+	IdleConnTimeout:       60 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}
+
 func newUpdaterHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-		},
+		Timeout:   timeout,
+		Transport: updaterHTTPTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("重定向次数过多")
@@ -272,17 +279,15 @@ func checkGitHubUpdate(ctx context.Context, client *http.Client, apiURL, current
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
+			retryTimer := time.NewTimer(600 * time.Millisecond)
 			select {
 			case <-ctx.Done():
+				retryTimer.Stop()
 				return UpdateCheckResult{}, errors.New("连接 GitHub 超时，请确认网络或代理畅通后重试")
-			case <-time.After(600 * time.Millisecond):
+			case <-retryTimer.C:
 			}
 			if !customClient {
-				retryClient := newUpdaterHTTPClient(12 * time.Second)
-				if tr, ok := retryClient.Transport.(*http.Transport); ok {
-					tr.DisableKeepAlives = true
-				}
-				client = retryClient
+				updaterHTTPTransport.CloseIdleConnections()
 			}
 		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)

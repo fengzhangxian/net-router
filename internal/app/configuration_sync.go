@@ -302,7 +302,7 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 	proxyOnline := !settings.ProxyCoreDisabled && ResolveProxyTunnel(dataRoot, snapshot, settings).Online()
 	if proxyOnline {
 		if controller, controllerErr := configuredFlClashController(dataRoot); controllerErr == nil {
-			client := &http.Client{Timeout: 4 * time.Second}
+			client := newFlClashHTTPClient(4 * time.Second)
 			domainLookup = func(_ context.Context, domain, _ string) ([]netip.Addr, error) {
 				return flClashQueryDomain(client, controller, domain)
 			}
@@ -498,7 +498,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		return result, tx.Rollback(cause)
 	}
 	var initialGuardUndo func() error
-	if snapshot.Elevated {
+	if snapshot.Elevated && (settings.TargetGuardEnabled || !targetGuardSnapshotCachedEmpty()) {
 		if capturedUndo, captureErr := captureTargetGuardUndo(snapshot, ctx.Rules, ctx.Resolved, dataRoot); captureErr == nil {
 			initialGuardUndo = capturedUndo
 		}
@@ -541,7 +541,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			if !settings.ManagedDNS.Enabled && !settings.TargetGuardEnabled {
 				_ = os.Remove(filepath.Join(dataRoot, managedDNSPublicationFileName))
 			}
-			if cleanupErr := CleanupTargetGuards(dataRoot); cleanupErr != nil {
+			if cleanupErr := CleanupTargetGuardsWithSnapshot(snapshot, dataRoot); cleanupErr != nil {
 				return cleanupErr
 			}
 			registerGuardUndoOnce(nil)

@@ -98,7 +98,7 @@ func backupTransactionFile(source, backup string) error {
 	if err != nil {
 		return err
 	}
-	return storage.WritePrivateFileAtomic(backup, raw)
+	return storage.WritePrivateFileFast(backup, raw)
 }
 
 func applyTransactionID() string {

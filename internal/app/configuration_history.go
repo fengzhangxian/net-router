@@ -190,10 +190,6 @@ func (h *ConfigurationHistory) SaveBeforeApplyLocked() (string, error) {
 		newEntry.Bytes = info.Size()
 	}
 	h.mu.Lock()
-	if len(h.cached) == 0 && len(keptNames) > 1 {
-		h.mu.Unlock()
-		return id, h.refreshLocked()
-	}
 	updated := make([]ConfigurationHistoryEntry, 0, min(len(h.cached)+1, h.retention))
 	if keptNames[id] {
 		updated = append(updated, newEntry)

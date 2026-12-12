@@ -119,10 +119,19 @@ var (
 	sidebarBottom ui.Color
 
 	activeSkinID          string
+	activeSkinHighC       bool
 	cachedThemeSkinID     string
 	cachedThemeFontID     string
 	cachedThemeHighC      bool
 	cachedTheme           *ui.Theme
+
+	ambientCacheSkin    string
+	ambientCacheVibrant bool
+	ambientCacheAlpha   float32
+	ambientCacheBase    ui.LinearGradient
+	ambientCacheGlow1   ui.RadialGradient
+	ambientCacheGlow2   ui.RadialGradient
+	ambientCacheValid   bool
 )
 
 func init() { applySkin(skins[0]) }
@@ -169,9 +178,15 @@ func skinByID(id string) skin {
 	return skins[0]
 }
 
-// applySkin 把皮肤颜色写入包级变量，供本帧的视图与绘制使用。
+// applySkin 把皮肤颜色写入包级变量，供本帧的视图与绘制使用（未变化时直接短路）。
 func applySkin(item skin) {
+	hc := highContrastRendering.Load()
+	if activeSkinID == item.ID && activeSkinHighC == hc {
+		return
+	}
 	activeSkinID = item.ID
+	activeSkinHighC = hc
+	ambientCacheValid = false
 	ink, muted = item.Ink, item.Muted
 	teal, cyan, blue = item.Accent, item.Accent2, item.Blue
 	warning, danger, deep = item.Warning, item.Danger, item.Deep
@@ -355,21 +370,26 @@ func readableChromeAlpha(alpha float32) float32 {
 	return alpha
 }
 
-// scheduleAppearanceSave 在拖动结束后保存一次外观设置，避免每一步都写文件。
+// scheduleAppearanceSave 在拖动结束后保存一次外观设置，避免每一步都写文件，
+// 并由 settingsWriteMu + stopBackground 统一管理定时器生命周期，防止退出泄漏。
 func (a *App) scheduleAppearanceSave() {
-	if !a.appearanceSaving.CompareAndSwap(false, true) {
-		return
+	a.settingsWriteMu.Lock()
+	if a.appearanceSaveTimer != nil {
+		a.appearanceSaveTimer.Stop()
+		a.appearanceSaveTimer = nil
 	}
-	time.AfterFunc(350*time.Millisecond, func() {
+	a.appearanceSaveTimer = time.AfterFunc(350*time.Millisecond, func() {
+		a.settingsWriteMu.Lock()
+		a.appearanceSaveTimer = nil
+		a.settingsWriteMu.Unlock()
 		if a.isQuitting() || a.win == nil {
-			a.appearanceSaving.Store(false)
 			return
 		}
 		a.postUI(func() {
-			a.appearanceSaving.Store(false)
 			a.persistAppearance()
 		})
 	})
+	a.settingsWriteMu.Unlock()
 }
 
 // highContrastBackground reports the opt-in readability mode.
@@ -664,29 +684,35 @@ func (a *App) modeCard(c *ui.Context) {
 // ambientGradient uses the selected skin in both material and fallback modes.
 func ambientGradient(vibrant bool, alpha float32) ui.LinearGradient {
 	alpha = max(0, min(alpha, 1))
-	colors := []ui.Color{ambientTop, ambientMid, ambientBottom}
-	stops := make([]ui.GradientStop, len(colors))
-	for i, at := range []float32{0, 0.55, 1} {
+	stops := make([]ui.GradientStop, 3)
+	colors := [3]ui.Color{ambientTop, ambientMid, ambientBottom}
+	ats := [3]float32{0, 0.55, 1}
+	for i := 0; i < 3; i++ {
 		color := colors[i].Alpha(alpha)
 		if !vibrant {
-			// Without system material there is an opaque themed base, not a
-			// simulated transparent window or a different fixed-color palette.
 			color = deep.Mix(colors[i], alpha).Alpha(1)
 		}
-		stops[i] = ui.GradientStop{Color: color, At: at}
+		stops[i] = ui.GradientStop{Color: color, At: ats[i]}
 	}
 	return ui.LinearGradient{Angle: 165, Stops: stops}
 }
 
-// drawAmbient 绘制工作区背景：深色渐变与皮肤光晕。
+// drawAmbient 绘制工作区背景：深色渐变与皮肤光晕（按皮肤与透明度缓存，零每帧分配）。
 func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
-	base := ambientGradient(vibrant, alpha)
-	p.FillGradient(r, base, 0)
+	alpha = max(0, min(alpha, 1))
+	if !ambientCacheValid || ambientCacheSkin != activeSkinID || ambientCacheVibrant != vibrant || ambientCacheAlpha != alpha {
+		ambientCacheBase = ambientGradient(vibrant, alpha)
+		ambientCacheGlow1 = ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.085), At: 0}, {Color: ui.Transparent, At: 0.72}}}
+		ambientCacheGlow2 = ui.RadialGradient{Stops: []ui.GradientStop{{Color: blue.Alpha(0.07), At: 0}, {Color: ui.Transparent, At: 0.72}}}
+		ambientCacheSkin = activeSkinID
+		ambientCacheVibrant = vibrant
+		ambientCacheAlpha = alpha
+		ambientCacheValid = true
+	}
+	p.FillGradient(r, ambientCacheBase, 0)
 
-	p.FillRadialGradient(ui.Rect{X: r.X + r.W*0.42, Y: r.Y - r.H*0.38, W: r.W * 0.95, H: r.H * 0.95},
-		ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.085), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
-	p.FillRadialGradient(ui.Rect{X: r.X - r.W*0.28, Y: r.Y + r.H*0.52, W: r.W * 0.8, H: r.H * 0.8},
-		ui.RadialGradient{Stops: []ui.GradientStop{{Color: blue.Alpha(0.07), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
+	p.FillRadialGradient(ui.Rect{X: r.X + r.W*0.42, Y: r.Y - r.H*0.38, W: r.W * 0.95, H: r.H * 0.95}, ambientCacheGlow1, 0)
+	p.FillRadialGradient(ui.Rect{X: r.X - r.W*0.28, Y: r.Y + r.H*0.52, W: r.W * 0.8, H: r.H * 0.8}, ambientCacheGlow2, 0)
 }
 
 // primaryButton 是主操作按钮：在主题强调色的基础上加外发光和内高光。

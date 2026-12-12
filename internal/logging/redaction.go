@@ -55,6 +55,9 @@ func RememberSecret(value string) {
 		return len(rememberedSecretRegistry.values[i]) > len(rememberedSecretRegistry.values[j])
 	})
 	if len(rememberedSecretRegistry.values) > maxRememberedSecrets {
+		for i := maxRememberedSecrets; i < len(rememberedSecretRegistry.values); i++ {
+			rememberedSecretRegistry.values[i] = ""
+		}
 		rememberedSecretRegistry.values = rememberedSecretRegistry.values[:maxRememberedSecrets]
 	}
 }

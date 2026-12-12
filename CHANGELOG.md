@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.13.0
+
+- **性能优化专题（拓扑动画渲染、网络策略切换百倍级加速）**：
+  - **拓扑动画改为 MyGo 原生局部重绘 + 纯 GPU 管线**：彻底取消 30Hz 全窗口 `Invalidate()` 重建，改用 `DrawOver` + `p.AnimationFrameRate(30)` 局部重绘仅刷新发光脉动光点；连线曲线预采样并缓存几何坐标，采用预混合不透明色的 GPU `StrokePolyline` + 2 点线段箭头，彻底消除 CPU `MaskAtlas` 蒙版光栅化；卡片锚点改为画布相对坐标，滚动零重算。
+  - **`BuildFlowGraph` 零盘/零网络 IO + 结构缓存**：移除拓扑构建热路径中同步调用的 `checkFlClashController`（4s HTTP）与未缓存 `os.Stat`，改用纯内存状态推断与结构化缓存，仅在 1Hz 流量刷新时原地更新速率浮点；流量采样器仅跟踪画布可见的物理/代理/VPN 网卡，忽略无关虚拟网卡。
+  - **网络策略切换与 YAML 管线极速化**：新增有界 `TransformProfile` 转换缓存（切换 `智能分流 ↔ 主线路直连` 直接命中缓存）；以零反射树遍历替代全量 `map[string]any` 重复键校验；用 `O(1)` 哈希表替代规则线性查重；`compactFlClashRuntime` 改为单趟线性去空行（去掉多 MB YAML 反序列化+重编码）；先校验本地 Hash 再决定是否发起多 MB 控制器 GET，并并行执行连接清理与 DNS 缓存刷新。
+  - **消除冗余系统调用与磁盘 Fsync 风暴**：未开启目标断线保护且 WFP 缓存为空时 0 次 WFP 系统调用并复用网络快照；`Snapshot()` 直接复用 `GetIfTable2Ex` 返回的 GUID 避免 N 次 `LUID.GUID()` 系统调用，`SetMetric` 直接复用已有 LUID；配置历史避免首次切换同步解压 50 份历史 ZIP；回滚文件备份改用快速原子写避免 13 路并发 `FlushFileBuffers` 卡顿。
+- **全局内存、协程、句柄与锁竞争泄漏清零**：
+  - 修复更新器每次检查/下载泄漏无限保活 `http.Transport` 及其连接协程，统一复用带 60s 空闲超时的连接池；所有回环 FlClash 控制器调用统一走专用连接池，不再落入 `http.DefaultTransport`。
+  - 修复 `dnsapi.dll`、`iphlpapi.dll` ICMP 接口按次调用 `NewLazySystemDLL` 导致的 Windows DLL 引用计数泄漏，以及 `fwpuclnt.dll` 每次调用重复 `NewProc` 开销。
+  - 修复启动 FlClash 与更新辅助进程残留常驻等待协程/进程句柄问题（改为 `Process.Release()`）。
+  - 完善优雅退出链路：`stopBackground` / `OnBeforeQuit` 完整停止受管 DNS 服务、取消在途更新下载与外观防抖定时器、清理暂存订阅缓冲并关闭所有空闲 HTTP 连接池。
+  - 拆分受管 DNS 生命周期锁与读锁，避免 UI 线程校验时被阻塞；`syncConfigurationLocked` 改为 panic 安全的 `defer Unlock()`；为所有全局缓存（流量追踪、直连排除 DNS、订阅/provider 退避、备份索引、受管 DNS 失败日志、暂存订阅、撤销栈与脱敏秘钥表）加上严格上限、过期清理与切片元素归零。
+
 ## 0.12.4
 
 - **重构「网络诊断」页面为对称现代排版**：

@@ -357,15 +357,23 @@ func stopManagedDNSRuntime(root string) error {
 	return closeErr
 }
 
+// managedDNSLifecycleMu serializes listener start/retire/close transitions
+// outside managedDNSRuntimes.Mutex so UI-thread reads (activeManagedDNSPolicy)
+// never block behind 5-second publication drains or server.Close().
+var managedDNSLifecycleMu sync.Mutex
+
 func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRule, companyDNS string) (*managedDNSRuntime, error) {
 	normalized, err := normalizeManagedDNSSettings(settings.ManagedDNS)
 	if err != nil {
 		return nil, err
 	}
 	settings.ManagedDNS = normalized
+	managedDNSLifecycleMu.Lock()
+	defer managedDNSLifecycleMu.Unlock()
+
 	managedDNSRuntimes.Lock()
-	defer managedDNSRuntimes.Unlock()
 	current := managedDNSRuntimes.items[root]
+	managedDNSRuntimes.Unlock()
 	if !normalized.Enabled {
 		if current != nil {
 			if err = current.retire(); err != nil {
@@ -374,7 +382,11 @@ func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRul
 			if err = current.server.Close(); err != nil {
 				return nil, err
 			}
-			delete(managedDNSRuntimes.items, root)
+			managedDNSRuntimes.Lock()
+			if managedDNSRuntimes.items[root] == current {
+				delete(managedDNSRuntimes.items, root)
+			}
+			managedDNSRuntimes.Unlock()
 		}
 		return nil, nil
 	}
@@ -406,7 +418,11 @@ func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRul
 		}
 		if sameAddress {
 			if restoreErr := current.start(); restoreErr != nil {
-				delete(managedDNSRuntimes.items, root)
+				managedDNSRuntimes.Lock()
+				if managedDNSRuntimes.items[root] == current {
+					delete(managedDNSRuntimes.items, root)
+				}
+				managedDNSRuntimes.Unlock()
 				return nil, fmt.Errorf("%w; restore managed DNS: %v", err, restoreErr)
 			}
 		}
@@ -415,7 +431,9 @@ func ensureManagedDNSRuntime(root string, settings AppSettings, rules []RouteRul
 	if current != nil && !sameAddress {
 		_ = current.server.Close()
 	}
+	managedDNSRuntimes.Lock()
 	managedDNSRuntimes.items[root] = candidate
+	managedDNSRuntimes.Unlock()
 	return candidate, nil
 }
 

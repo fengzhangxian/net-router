@@ -299,7 +299,7 @@ func startFlClashExecutable(path string) (uint32, error) {
 		return 0, fmt.Errorf("启动 FlClash 失败：%w", err)
 	}
 	pid := uint32(command.Process.Pid)
-	go func() { _ = command.Wait() }()
+	_ = command.Process.Release()
 	return pid, nil
 }
 

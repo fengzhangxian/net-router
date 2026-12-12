@@ -834,8 +834,19 @@ func lookupDirectExclusionCached(host string, lookup func(context.Context, strin
 	defer cancel()
 	addrs, err := lookup(ctx, host)
 	if err == nil && len(addrs) > 0 {
+		now := time.Now()
 		directExclusionCacheMu.Lock()
-		directExclusionCache[host] = directExclusionDNSEntry{addrs: append([]netip.Addr(nil), addrs...), fetchedAt: time.Now()}
+		if len(directExclusionCache) >= 256 {
+			for k, entry := range directExclusionCache {
+				if now.Sub(entry.fetchedAt) >= 5*time.Minute {
+					delete(directExclusionCache, k)
+				}
+			}
+			if len(directExclusionCache) >= 256 {
+				directExclusionCache = make(map[string]directExclusionDNSEntry)
+			}
+		}
+		directExclusionCache[host] = directExclusionDNSEntry{addrs: append([]netip.Addr(nil), addrs...), fetchedAt: now}
 		directExclusionCacheMu.Unlock()
 	}
 	return addrs, err

@@ -25,10 +25,12 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 	// syscalls instead of O(N) per-adapter LUID.Interface() / LUID.IPInterface()
 	// calls, and index unicast addresses by LUID to avoid O(N*M) scanning.
 	hardwareByLUID := make(map[winipcfg.LUID]bool, len(list))
+	guidByLUID := make(map[winipcfg.LUID]windows.GUID, len(list))
 	if ifRows, ifErr := winipcfg.GetIfTable2Ex(winipcfg.MibIfEntryNormalWithoutStatistics); ifErr == nil {
 		for i := range ifRows {
 			r := &ifRows[i]
 			hardwareByLUID[r.InterfaceLUID] = r.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0
+			guidByLUID[r.InterfaceLUID] = r.InterfaceGUID
 		}
 	}
 	ipIfByLUID := make(map[winipcfg.LUID]winipcfg.MibIPInterfaceRow, len(list))
@@ -46,11 +48,17 @@ func (WindowsNetwork) Snapshot() (Snapshot, error) {
 	s.Adapters = make([]Adapter, 0, len(list))
 	byLUID := make(map[winipcfg.LUID]Adapter, len(list))
 	for _, native := range list {
-		id, err := native.LUID.GUID()
-		if err != nil {
-			return s, err
+		var idStr string
+		if g, ok := guidByLUID[native.LUID]; ok {
+			idStr = g.String()
+		} else {
+			id, err := native.LUID.GUID()
+			if err != nil {
+				return s, err
+			}
+			idStr = id.String()
 		}
-		a := Adapter{ID: id.String(), Name: native.FriendlyName(), Description: native.Description(), Index: native.IfIndex, LUID: uint64(native.LUID), Up: native.OperStatus == winipcfg.IfOperStatusUp, Metric: native.Ipv4Metric, MTU: native.MTU, Kind: "Virtual"}
+		a := Adapter{ID: idStr, Name: native.FriendlyName(), Description: native.Description(), Index: native.IfIndex, LUID: uint64(native.LUID), Up: native.OperStatus == winipcfg.IfOperStatusUp, Metric: native.Ipv4Metric, MTU: native.MTU, Kind: "Virtual"}
 		a.IfType = uint32(native.IfType)
 		hardware, hasHardware := hardwareByLUID[native.LUID]
 		if !hasHardware {
@@ -194,9 +202,15 @@ func ResolveLUID(id string) (winipcfg.LUID, error) {
 }
 
 func (WindowsNetwork) SetMetric(a Adapter, metric uint32, automatic bool) error {
-	luid, err := ResolveLUID(a.ID)
-	if err != nil {
-		return err
+	var luid winipcfg.LUID
+	var err error
+	if a.LUID != 0 {
+		luid = winipcfg.LUID(a.LUID)
+	} else {
+		luid, err = ResolveLUID(a.ID)
+		if err != nil {
+			return err
+		}
 	}
 	row, err := luid.IPInterface(windows.AF_INET)
 	if err != nil {

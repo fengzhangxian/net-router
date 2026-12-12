@@ -285,7 +285,7 @@ func probeFlClashController(dataRoot string) error {
 		return err
 	}
 	var config flClashControllerConfig
-	client := &http.Client{Timeout: 4 * time.Second}
+	client := newFlClashHTTPClient(4 * time.Second)
 	return getFlClashControllerJSON(client, controller, "/configs", &config)
 }
 
@@ -295,7 +295,7 @@ func loadFlClashConnections(dataRoot string) ([]flClashConnection, error) {
 		return nil, err
 	}
 	var response flClashConnections
-	client := &http.Client{Timeout: 4 * time.Second}
+	client := newFlClashHTTPClient(4 * time.Second)
 	if err = getFlClashControllerJSON(client, controller, "/connections", &response); err != nil {
 		return nil, err
 	}
@@ -494,23 +494,36 @@ func normalizeLoopbackController(value string) (string, error) {
 }
 
 func compactFlClashRuntime(raw []byte) ([]byte, error) {
-	// DNS policy mappings are ordered: decoding into a Go map sorts keys on
-	// encode and can let broad policies override the generated domain policies.
-	// Preserve the YAML node order, tags and aliases in the controller payload.
-	var config yaml.Node
-	if err := yaml.Unmarshal(raw, &config); err != nil {
-		return nil, fmt.Errorf("FlClash 运行配置格式错误：%w", err)
+	// Strip CRLF and empty lines in one linear O(N) pass, preserving exact YAML
+	// node ordering, tags, and aliases without unmarshaling/re-encoding the
+	// entire multi-MB YAML tree on every mode switch.
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("FlClash 运行配置格式错误：配置为空")
 	}
 	var compact bytes.Buffer
-	encoder := yaml.NewEncoder(&compact)
-	encoder.SetIndent(2)
-	if err := encoder.Encode(&config); err != nil {
-		return nil, fmt.Errorf("压缩 FlClash 运行配置失败：%w", err)
+	compact.Grow(len(trimmed) + 1)
+	start := 0
+	for start < len(trimmed) {
+		end := bytes.IndexByte(trimmed[start:], '\n')
+		var line []byte
+		if end < 0 {
+			line = trimmed[start:]
+			start = len(trimmed)
+		} else {
+			line = trimmed[start : start+end]
+			start += end + 1
+		}
+		line = bytes.TrimRight(line, "\r")
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		compact.Write(line)
+		compact.WriteByte('\n')
 	}
-	if err := encoder.Close(); err != nil {
-		return nil, fmt.Errorf("压缩 FlClash 运行配置失败：%w", err)
-	}
-	body, err := json.Marshal(map[string]string{"payload": compact.String()})
+	body, err := json.Marshal(struct {
+		Payload string `json:"payload"`
+	}{Payload: compact.String()})
 	if err != nil {
 		return nil, fmt.Errorf("构造 FlClash 控制器请求失败：%w", err)
 	}
@@ -544,7 +557,6 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 			expected.managedDNSRoot = filepath.Dir(statePath)
 		}
 	}
-	matched, matchErr := controllerRuntimeMatches(client, controller, expected)
 	appliedHash := ""
 	currentRuntime := ""
 	if statePath != "" && runtimeKey != "" {
@@ -555,12 +567,17 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 		appliedHash = state.Runtimes[runtimeKey].SHA256
 		currentRuntime = state.CurrentRuntime
 	}
-	canSkip := matchErr == nil && matched && !forceReload
+	// Check local hash/runtime match BEFORE issuing 3 multi-MB HTTP GETs
+	// (/rules, /configs, /proxies). Switching runtimes (e.g. split <-> wired)
+	// guarantees currentRuntime != runtimeKey, so skip the wasted pre-probe.
+	maySkip := !forceReload
 	if statePath != "" && runtimeKey != "" {
-		// Switching between runtimes (for example split <-> wifi) must never
-		// skip PUT just because the target runtime was applied in an earlier
-		// session: interface-name and DNS policies differ across runtimes.
-		canSkip = canSkip && currentRuntime == runtimeKey && appliedHash != "" && appliedHash == runtimeHash
+		maySkip = maySkip && currentRuntime == runtimeKey && appliedHash != "" && appliedHash == runtimeHash
+	}
+	canSkip := false
+	if maySkip {
+		matched, matchErr := controllerRuntimeMatches(client, controller, expected)
+		canSkip = matchErr == nil && matched
 	}
 	verifyDNS := func(includeSystem bool) error {
 		check := checkFlClashDomainDNS(client, controller, expected, fakeRanges, includeSystem)
@@ -639,17 +656,30 @@ func applyFlClashRuntimeWithStateDNSMode(client *http.Client, controller flClash
 				return errors.New(describeFlClashRuntimeMismatch(client, controller, expected))
 			}
 		}
-		// Close existing connections so long-lived direct/proxy sockets bound
-		// to the previous interface reconnect immediately over the new egress.
-		if closeErr := closeFlClashConnections(client, controller); closeErr != nil && statePath != "" {
+		// Close existing connections and flush FlClash DNS caches concurrently
+		// so long-lived sockets reconnect immediately with fresh DNS state.
+		var closeErr, flushErr error
+		if len(expected.DomainRules) > 0 {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				closeErr = closeFlClashConnections(client, controller)
+			}()
+			go func() {
+				defer wg.Done()
+				flushErr = flushFlClashDNSCache(client, controller)
+			}()
+			wg.Wait()
+		} else {
+			closeErr = closeFlClashConnections(client, controller)
+		}
+		if closeErr != nil && statePath != "" {
 			logging.AppendRuntimeLog(filepath.Dir(statePath), "清理 FlClash 旧连接警告："+closeErr.Error())
 		}
 		if len(expected.DomainRules) > 0 {
-			// A reload replaces the profile but not the core cache. Clear the
-			// fake-IP store before judging the controller result; otherwise a
-			// stale domain->fake lease keeps answering after a successful PUT.
-			if err = flushFlClashDNSCache(client, controller); err != nil {
-				return err
+			if flushErr != nil {
+				return flushErr
 			}
 			// Transactions defer the OS probe until routes exist. Standalone
 			// reloads (including rollback) must verify it before saving a hash.
@@ -1617,7 +1647,7 @@ func flClashDomainDNSStale(dataRoot, runtimeName string, rules []RouteRule) bool
 		}
 	}
 	ranges, _ := effectiveFakeIPRanges(flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName, settings.FakeIPRanges))
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := newFlClashHTTPClient(5 * time.Second)
 	domains = uniqueStrings(domains)
 	type dnsProbe struct {
 		domain string

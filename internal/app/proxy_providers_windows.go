@@ -85,8 +85,19 @@ func providerFetchAllowed(link string) bool {
 func recordProviderFetch(link string, err error) {
 	providerFailures.Lock()
 	defer providerFailures.Unlock()
+	now := time.Now()
 	if err != nil {
-		providerFailures.until[link] = time.Now().Add(providerFetchBackoff)
+		if len(providerFailures.until) >= 128 {
+			for k, exp := range providerFailures.until {
+				if now.After(exp) {
+					delete(providerFailures.until, k)
+				}
+			}
+			if len(providerFailures.until) >= 128 {
+				providerFailures.until = make(map[string]time.Time)
+			}
+		}
+		providerFailures.until[link] = now.Add(providerFetchBackoff)
 		return
 	}
 	delete(providerFailures.until, link)

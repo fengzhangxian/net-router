@@ -2,6 +2,8 @@ package app
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
@@ -11,7 +13,130 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 )
+
+const maxProfileTransformCacheEntries = 16
+
+type profileTransformCacheEntry struct {
+	data    []byte
+	summary ProfileSummary
+}
+
+var profileTransformCache struct {
+	mu      sync.Mutex
+	order   [][32]byte
+	entries map[[32]byte]profileTransformCacheEntry
+}
+
+func profileTransformCacheKey(raw []byte, options ProfileOptions) ([32]byte, bool) {
+	optsJSON, err := json.Marshal(options)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	h := sha256.New()
+	h.Write(raw)
+	h.Write([]byte{0})
+	h.Write(optsJSON)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
+func lookupProfileTransformCache(key [32]byte) ([]byte, ProfileSummary, bool) {
+	profileTransformCache.mu.Lock()
+	defer profileTransformCache.mu.Unlock()
+	if profileTransformCache.entries == nil {
+		return nil, ProfileSummary{}, false
+	}
+	entry, ok := profileTransformCache.entries[key]
+	if !ok {
+		return nil, ProfileSummary{}, false
+	}
+	out := append([]byte(nil), entry.data...)
+	sum := entry.summary
+	if len(entry.summary.Warnings) > 0 {
+		sum.Warnings = append([]string(nil), entry.summary.Warnings...)
+	}
+	return out, sum, true
+}
+
+func storeProfileTransformCache(key [32]byte, data []byte, summary ProfileSummary) {
+	profileTransformCache.mu.Lock()
+	defer profileTransformCache.mu.Unlock()
+	if profileTransformCache.entries == nil {
+		profileTransformCache.entries = make(map[[32]byte]profileTransformCacheEntry, maxProfileTransformCacheEntries)
+	}
+	if _, exists := profileTransformCache.entries[key]; !exists {
+		if len(profileTransformCache.order) >= maxProfileTransformCacheEntries {
+			evict := profileTransformCache.order[0]
+			copy(profileTransformCache.order, profileTransformCache.order[1:])
+			profileTransformCache.order = profileTransformCache.order[:len(profileTransformCache.order)-1]
+			delete(profileTransformCache.entries, evict)
+		}
+		profileTransformCache.order = append(profileTransformCache.order, key)
+	}
+	sum := summary
+	if len(summary.Warnings) > 0 {
+		sum.Warnings = append([]string(nil), summary.Warnings...)
+	}
+	profileTransformCache.entries[key] = profileTransformCacheEntry{
+		data:    append([]byte(nil), data...),
+		summary: sum,
+	}
+}
+
+// yamlNodeHasDuplicateKeys validates mapping key uniqueness directly on the
+// parsed yaml.Node tree without allocating a full map[string]any mirror.
+func yamlNodeHasDuplicateKeys(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			if yamlNodeHasDuplicateKeys(child) {
+				return true
+			}
+		}
+	case yaml.MappingNode:
+		n := len(node.Content)
+		if n > 2 {
+			if n <= 16 {
+				for i := 0; i < n; i += 2 {
+					ki := node.Content[i]
+					if ki.Kind != yaml.ScalarNode {
+						continue
+					}
+					for j := i + 2; j < n; j += 2 {
+						kj := node.Content[j]
+						if kj.Kind == yaml.ScalarNode && ki.Value == kj.Value {
+							return true
+						}
+					}
+				}
+			} else {
+				seen := make(map[string]struct{}, n/2)
+				for i := 0; i < n; i += 2 {
+					ki := node.Content[i]
+					if ki.Kind != yaml.ScalarNode {
+						continue
+					}
+					if _, dup := seen[ki.Value]; dup {
+						return true
+					}
+					seen[ki.Value] = struct{}{}
+				}
+			}
+		}
+		for i := 0; i < n; i++ {
+			if yamlNodeHasDuplicateKeys(node.Content[i]) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 const defaultExclusions = ""
 
@@ -515,6 +640,12 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	if len(raw) > 16*1024*1024 {
 		return nil, summary, errors.New("配置文件超过 16 MB")
 	}
+	cacheKey, cacheable := profileTransformCacheKey(raw, options)
+	if cacheable {
+		if cachedData, cachedSummary, hit := lookupProfileTransformCache(cacheKey); hit {
+			return cachedData, cachedSummary, nil
+		}
+	}
 	var doc yaml.Node
 	decoder := yaml.NewDecoder(bytes.NewReader(raw))
 	if err := decoder.Decode(&doc); err != nil {
@@ -524,9 +655,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		return nil, summary, errors.New("配置根节点须为映射结构")
 	}
 	root := doc.Content[0]
-	// Decode once more to reject duplicate keys, while edits retain the original node tree.
-	var check map[string]any
-	if err := root.Decode(&check); err != nil {
+	if yamlNodeHasDuplicateKeys(root) {
 		return nil, summary, errors.New("YAML 含重复键或不支持的结构")
 	}
 	if strings.TrimSpace(options.ProfileOverrides) != "" {
@@ -691,10 +820,18 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		}
 	}
 	guards := []string{}
-	addedGuards := map[string]bool{}
+	addedGuards := make(map[string]bool, len(options.DirectProcesses)+len(options.Programs)+len(options.DomainRules)+len(options.RouteRules)+32)
+	existingSet := make(map[string]struct{}, len(existing))
+	for _, r := range existing {
+		existingSet[r] = struct{}{}
+	}
+	hasExisting := func(g string) bool {
+		_, ok := existingSet[g]
+		return ok
+	}
 	for _, process := range options.DirectProcesses {
 		guard := "PROCESS-NAME," + process + ",DIRECT"
-		if !containsString(existing, guard) && !addedGuards[guard] {
+		if !hasExisting(guard) && !addedGuards[guard] {
 			guards = append(guards, guard)
 			addedGuards[guard] = true
 		}
@@ -717,7 +854,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 			continue
 		}
 		for _, guard := range guardsFor {
-			if !containsString(existing, guard) && !addedGuards[guard] {
+			if !hasExisting(guard) && !addedGuards[guard] {
 				guards = append(guards, guard)
 				addedGuards[guard] = true
 			}
@@ -744,7 +881,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 		default:
 			return nil, summary, fmt.Errorf("域名分流目标类型无效：%s", rule.Kind)
 		}
-		if !containsString(existing, guard) && !addedGuards[guard] {
+		if !hasExisting(guard) && !addedGuards[guard] {
 			guards = append(guards, guard)
 			addedGuards[guard] = true
 		}
@@ -761,21 +898,14 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	directDomainSuffixes = uniqueSortedDomains(directDomainSuffixes)
 	for _, domain := range directDomainSuffixes {
 		guard := "DOMAIN-SUFFIX," + domain + ",DIRECT"
-		if !containsString(existing, guard) && !addedGuards[guard] {
+		if !hasExisting(guard) && !addedGuards[guard] {
 			guards = append(guards, guard)
 			addedGuards[guard] = true
 		}
 	}
 	for _, prefix := range strings.Fields(exclusions) {
 		guard := "IP-CIDR," + prefix + ",DIRECT,no-resolve"
-		found := false
-		for _, r := range existing {
-			if r == guard {
-				found = true
-				break
-			}
-		}
-		if !found && !addedGuards[guard] {
+		if !hasExisting(guard) && !addedGuards[guard] {
 			guards = append(guards, guard)
 			addedGuards[guard] = true
 		}
@@ -797,7 +927,7 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 				domainPolicies[domain] = strings.TrimSpace(rule.DNS)
 			}
 		}
-		if !containsString(existing, guard) && !addedGuards[guard] {
+		if !hasExisting(guard) && !addedGuards[guard] {
 			guards = append(guards, guard)
 			addedGuards[guard] = true
 		}
@@ -939,7 +1069,11 @@ func TransformProfile(raw []byte, options ProfileOptions) ([]byte, ProfileSummar
 	if err = enc.Close(); err != nil {
 		return nil, summary, err
 	}
-	return out.Bytes(), summary, nil
+	outBytes := out.Bytes()
+	if cacheable {
+		storeProfileTransformCache(cacheKey, outBytes, summary)
+	}
+	return outBytes, summary, nil
 }
 
 func ExportProfile(source, destination string, options ProfileOptions) (ProfileSummary, error) {

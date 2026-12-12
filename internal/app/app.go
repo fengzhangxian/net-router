@@ -8,7 +8,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
-	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -149,7 +148,7 @@ type App struct {
 	uiOpacity                   float64
 	uiTheme                     string
 	uiFont                      string
-	appearanceSaving            atomic.Bool
+	appearanceSaveTimer         *time.Timer
 	wiredDisplayName            string
 	wifiDisplayName             string
 	adapterLabelRevision        uint64
@@ -275,6 +274,8 @@ type App struct {
 	updateAPIURL            string
 	startupUpdateChecked    bool
 	aboutReleaseNotesScroll ui.ScrollState
+	aboutReleaseNotesRaw    string
+	aboutReleaseNotesNorm   string
 	aboutMarkdownOpts       markdown.Options
 }
 
@@ -1421,7 +1422,12 @@ func (a *App) stopBackground() {
 		a.adapterLabelTimer.Stop()
 		a.adapterLabelTimer = nil
 	}
+	if a.appearanceSaveTimer != nil {
+		a.appearanceSaveTimer.Stop()
+		a.appearanceSaveTimer = nil
+	}
 	a.settingsWriteMu.Unlock()
+	a.cancelUpdateDownload()
 	a.stopOnce.Do(func() {
 		if a.stopCh != nil {
 			close(a.stopCh)
@@ -1430,6 +1436,11 @@ func (a *App) stopBackground() {
 	if a.networkRunner != nil {
 		a.networkRunner.Close()
 	}
+	_ = stopManagedDNSRuntime(a.engine.Store.Root)
+	clearInspectedSubscription()
+	flClashHTTPTransport.CloseIdleConnections()
+	managedDoHTransport.CloseIdleConnections()
+	updaterHTTPTransport.CloseIdleConnections()
 }
 
 func (a *App) retryAutoApply() error {
@@ -1712,7 +1723,7 @@ func (a *App) testControllerConnection() {
 		}
 		if err == nil {
 			var config flClashControllerConfig
-			client := &http.Client{Timeout: 4 * time.Second}
+			client := newFlClashHTTPClient(4 * time.Second)
 			err = getFlClashControllerJSON(client, controller, "/configs", &config)
 		}
 		a.postUI(func() {
@@ -3324,9 +3335,11 @@ func (a *App) runConfigurationSync(scheme DesktopScheme, snapshot network.Snapsh
 }
 
 func (a *App) syncConfigurationLocked(scheme DesktopScheme, snapshot network.Snapshot, forceFetch bool, persistedMode string, forceFlClashReload bool) (ConfigurationSyncResult, error) {
-	a.startupMu.Lock()
-	result, err := SyncConfigurationWithOptions(a.engine.Store.Root, scheme, snapshot, forceFetch, persistedMode, forceFlClashReload)
-	a.startupMu.Unlock()
+	result, err := func() (ConfigurationSyncResult, error) {
+		a.startupMu.Lock()
+		defer a.startupMu.Unlock()
+		return SyncConfigurationWithOptions(a.engine.Store.Root, scheme, snapshot, forceFetch, persistedMode, forceFlClashReload)
+	}()
 	a.postUI(func() {
 		a.refreshIPv6GuardStatus()
 		a.syncStartupMenu()
