@@ -401,3 +401,52 @@ func TestInterfaceTrafficTrackerAndEdgeFlowAttribution(t *testing.T) {
 		t.Fatal("traffic flow should return to idle after hold window expires")
 	}
 }
+
+func TestAutoRoutedVPNHasDefaultInflowEdgeAndLiveTrafficTransition(t *testing.T) {
+	a := newAcceptanceApp(t)
+	a.snapshot.Adapters = append(a.snapshot.Adapters, network.Adapter{
+		ID: "vpn-mesh", Name: "MeshVPN", Kind: "Tunnel", Tunnel: true, Up: true,
+		Addresses: []string{"10.222.222.1/24"},
+	})
+	a.snapshot.Routes = append(a.snapshot.Routes, network.Route{
+		InterfaceID: "vpn-mesh", InterfaceName: "MeshVPN", Prefix: "10.222.222.0/24", NextHop: "10.222.222.1", Metric: 5,
+	})
+
+	// Idle state: auto-routed VPN with 0 manual rules gets a dashed inflow edge from Default Traffic.
+	gIdle := a.BuildFlowGraph()
+	var idleInflow *FlowEdge
+	for i := range gIdle.Edges {
+		e := &gIdle.Edges[i]
+		if e.FromID == topoNodeDefault && e.ToID == topoNodeVPNPref+"vpn-mesh" {
+			idleInflow = e
+			break
+		}
+	}
+	if idleInflow == nil || !idleInflow.Dashed || idleInflow.TrafficBPS != 0 {
+		t.Fatalf("expected dashed idle inflow edge for auto-routed VPN, got %+v", idleInflow)
+	}
+
+	// Live traffic state (cached fast-path refreshFlowGraphTraffic): turns solid with live TrafficBPS.
+	now := time.Now()
+	wiredID := a.snapshot.Adapters[0].ID
+	a.traffic.Observe(now.Add(-2*time.Second), map[string]uint64{wiredID: 100_000, "vpn-mesh": 50_000})
+	a.traffic.Observe(now.Add(-1*time.Second), map[string]uint64{wiredID: 100_000 + 20*1024, "vpn-mesh": 50_000 + 12*1024})
+
+	gLive := a.BuildFlowGraph()
+	var liveInflow, liveOutflow *FlowEdge
+	for i := range gLive.Edges {
+		e := &gLive.Edges[i]
+		if e.FromID == topoNodeDefault && e.ToID == topoNodeVPNPref+"vpn-mesh" {
+			liveInflow = e
+		}
+		if e.FromID == topoNodeVPNPref+"vpn-mesh" && e.ToID == topoNodeNICPref+wiredID {
+			liveOutflow = e
+		}
+	}
+	if liveInflow == nil || liveInflow.Dashed || liveInflow.TrafficBPS <= 0 {
+		t.Fatalf("expected solid live inflow edge for active auto-routed VPN, got %+v", liveInflow)
+	}
+	if liveOutflow == nil || liveOutflow.TrafficBPS <= 0 {
+		t.Fatalf("expected live outflow edge for active auto-routed VPN, got %+v", liveOutflow)
+	}
+}

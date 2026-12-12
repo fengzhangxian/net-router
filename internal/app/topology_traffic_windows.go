@@ -16,11 +16,19 @@ func sampleWindowsInterfaceTraffic() (map[string]uint64, error) {
 	totals := make(map[string]uint64, len(rows))
 	for i := range rows {
 		r := &rows[i]
+		// Skip NDIS Lightweight Filter (LWF) rows so a zero-octet filter entry
+		// never overwrites the real adapter's InOctets + OutOctets counter.
+		if r.InterfaceAndOperStatusFlags&winipcfg.IAOSFFilterInterface != 0 {
+			continue
+		}
 		key := normalizeTrafficAdapterKey(r.InterfaceGUID.String())
 		if key == "" {
 			continue
 		}
-		totals[key] = r.InOctets + r.OutOctets
+		sum := r.InOctets + r.OutOctets
+		if prev, ok := totals[key]; !ok || sum > prev {
+			totals[key] = sum
+		}
 	}
 	return totals, nil
 }

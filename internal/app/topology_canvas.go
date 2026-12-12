@@ -744,7 +744,7 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 			ui.Row(c).Shrink(0).Padding(2, 6).Radius(5).Background(vpnColor.Alpha(0.16)).Children(func() {
 				ui.Text(c, "VPN").FontSize(fontCaption).TextColor(vpnColor).SingleLine()
 			})
-			if rate := formatByteRate(vpn.TrafficBPS); vpn.TrafficBPS >= 1024 && rate != "" {
+			if rate := formatByteRate(vpn.TrafficBPS); vpn.TrafficBPS >= trafficMinBPSTunnel && rate != "" {
 				ui.Text(c, rate).FontSize(fontCaption).Bold().TextColor(vpnColor).SingleLine().Shrink(0)
 			}
 		})
@@ -913,6 +913,7 @@ func (a *App) ensureEdgeCurves(graph FlowGraph) []topoCachedEdge {
 				continue
 			}
 			a.topo.cachedEdgeCurves[j].trafficBPS = edge.TrafficBPS
+			a.topo.cachedEdgeCurves[j].dashed = edge.Dashed
 			a.topo.cachedEdgeCurves[j].highlighted = edge.Highlighted
 			a.topo.cachedEdgeCurves[j].dimmed = edge.Dimmed
 			j++
