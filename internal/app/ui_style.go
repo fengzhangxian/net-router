@@ -110,7 +110,6 @@ var (
 
 	glassHover ui.Color
 	glassTint  ui.Color
-	gridTint   ui.Color
 
 	ambientTop    ui.Color
 	ambientMid    ui.Color
@@ -187,7 +186,6 @@ func applySkin(item skin) {
 	}
 	glassHover = item.Accent2.Alpha(0.07)
 	glassTint = item.Accent.Alpha(0.13)
-	gridTint = item.Accent2.Alpha(0.035)
 	ambientTop, ambientMid, ambientBottom = item.AmbientTop, item.AmbientMid, item.AmbientBottom
 	sidebarTop, sidebarBottom = item.SidebarTop, item.SidebarBottom
 }
@@ -645,7 +643,7 @@ func ambientGradient(vibrant bool, alpha float32) ui.LinearGradient {
 	return ui.LinearGradient{Angle: 165, Stops: stops}
 }
 
-// drawAmbient 绘制工作区背景：深色渐变、皮肤光晕和细网格。
+// drawAmbient 绘制工作区背景：深色渐变与皮肤光晕。
 func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
 	base := ambientGradient(vibrant, alpha)
 	p.FillGradient(r, base, 0)
@@ -654,13 +652,6 @@ func drawAmbient(p *ui.Painter, r ui.Rect, vibrant bool, alpha float32) {
 		ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.085), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
 	p.FillRadialGradient(ui.Rect{X: r.X - r.W*0.28, Y: r.Y + r.H*0.52, W: r.W * 0.8, H: r.H * 0.8},
 		ui.RadialGradient{Stops: []ui.GradientStop{{Color: blue.Alpha(0.07), At: 0}, {Color: ui.Transparent, At: 0.72}}}, 0)
-
-	for x := r.X + 24; x < r.X+r.W; x += 48 {
-		p.Line(x, r.Y, x, r.Y+r.H, 1, gridTint)
-	}
-	for y := r.Y + 24; y < r.Y+r.H; y += 48 {
-		p.Line(r.X, y, r.X+r.W, y, 1, gridTint)
-	}
 }
 
 // primaryButton 是主操作按钮：在主题强调色的基础上加外发光和内高光。
