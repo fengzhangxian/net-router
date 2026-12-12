@@ -33,7 +33,8 @@ func TestModeSpecificProfilesDoNotShareWirelessDNS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(split.ProfileOverrides, "#WLAN") || strings.Contains(wired.ProfileOverrides, "#WLAN") {
+	wifiBind := "#" + proxyBindInterfaceName("wifi", "WLAN")
+	if !strings.Contains(split.ProfileOverrides, wifiBind) || strings.Contains(wired.ProfileOverrides, wifiBind) {
 		t.Fatalf("split=%s wired=%s", split.ProfileOverrides, wired.ProfileOverrides)
 	}
 	snapshot.Adapters[1].Up = false

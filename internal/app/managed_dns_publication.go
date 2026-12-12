@@ -539,11 +539,11 @@ func managedDNSRouteRecorded(routes []ManagedNetworkRoute, want ManagedNetworkRo
 }
 
 func managedDNSGuardRecorded(guards []targetGuardFilter, prefix string, luid uint64) bool {
-	if runtime.GOOS != "windows" {
-		return true
-	}
 	if luid == 0 {
 		return false
+	}
+	if runtime.GOOS != "windows" && len(guards) == 0 {
+		return true
 	}
 	for _, g := range guards {
 		if g.Prefix.String() == prefix && g.AllowedLUID == luid {

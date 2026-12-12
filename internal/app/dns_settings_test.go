@@ -49,7 +49,8 @@ func TestDNSAutoUsesAdaptersAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(raw, "192.168.30.1#DIRECT") || !strings.Contains(raw, "192.168.43.1#WLAN") {
+	wifiBind := "#" + proxyBindInterfaceName("wifi", "WLAN")
+	if !strings.Contains(raw, "192.168.30.1#DIRECT") || !strings.Contains(raw, "192.168.43.1"+wifiBind) {
 		t.Fatal(raw)
 	}
 	scheme.Mode = "wired"
@@ -60,7 +61,7 @@ func TestDNSAutoUsesAdaptersAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(raw, "#WLAN") || strings.Contains(raw, "192.168.43.1") {
+	if strings.Contains(raw, wifiBind) || strings.Contains(raw, "192.168.43.1") {
 		t.Fatal(raw)
 	}
 	var doc map[string]any
@@ -88,9 +89,10 @@ func TestDNSWifiModeUsesWifiAdapter(t *testing.T) {
 		t.Fatal(err)
 	}
 	dns := doc["dns"].(map[string]any)
+	wifiBind := "#" + proxyBindInterfaceName("wifi", "WLAN")
 	for _, key := range []string{"direct-nameserver", "proxy-server-nameserver"} {
 		servers := stringSlice(dns[key])
-		if len(servers) != 1 || servers[0] != "192.168.43.1#WLAN" {
+		if len(servers) != 1 || servers[0] != "192.168.43.1"+wifiBind {
 			t.Fatalf("wifi mode %s = %v", key, servers)
 		}
 	}
@@ -264,7 +266,8 @@ func TestDNSOverridesBindEndpointServersToLine(t *testing.T) {
 		t.Fatalf("direct-nameserver = %v", direct)
 	}
 	node := stringSlice(dns["proxy-server-nameserver"])
-	if len(node) != 1 || node[0] != "tcp://1.1.1.1:53#WLAN" {
+	wantNode := "tcp://1.1.1.1:53#" + proxyBindInterfaceName("wifi", "WLAN")
+	if len(node) != 1 || node[0] != wantNode {
 		t.Fatalf("proxy-server-nameserver = %v", node)
 	}
 }
