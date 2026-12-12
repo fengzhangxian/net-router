@@ -170,7 +170,7 @@ type topoGraphCacheKey struct {
 
 type topoCachedEdge struct {
 	sx, sy, c1x, c1y, c2x, c2y, ex, ey float32
-	pts                                [17][2]float32
+	pts                                [25][2]float32
 	kind                               string
 	dashed                             bool
 	highlighted                        bool
@@ -837,7 +837,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	// 3b. Active VPN tunnels that automatically capture OS subnet routes without
 	// explicit manual rules receive an auto-subnet inflow edge from Default
 	// Traffic so traffic entering the VPN tunnel is always visually connected on
-	// both sides (dashed when idle, solid + glowing pulses when live).
+	// both sides with a smooth solid VPN curve (lighting up with pulses when live).
 	for _, vpn := range g.VPNs {
 		if vpnHasRuleGroup[vpn.NodeID] || (vpn.RouteCount == 0 && vpn.TrafficBPS <= 0) {
 			continue
@@ -847,7 +847,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			ToID:       vpn.NodeID,
 			Kind:       "vpn",
 			Label:      "自动专网路由",
-			Dashed:     vpn.TrafficBPS <= 0,
+			Dashed:     false,
 			TrafficBPS: vpn.TrafficBPS,
 		})
 	}
@@ -997,7 +997,6 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 			e.TrafficBPS = lookupNodeBPS(e.FromID)
 		case e.FromID == topoNodeDefault && strings.HasPrefix(e.ToID, topoNodeVPNPref):
 			e.TrafficBPS = lookupNodeBPS(e.ToID)
-			e.Dashed = e.TrafficBPS <= 0
 		default:
 			e.TrafficBPS = lookupNodeBPS(e.ToID)
 		}

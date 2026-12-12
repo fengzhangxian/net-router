@@ -1017,7 +1017,7 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 	}
 	ox, oy := canvasRect.X, canvasRect.Y
 	backdrop := deep.Mix(ambientMid, 0.72).Alpha(1)
-	var worldPts [17][2]float32
+	var worldPts [25][2]float32
 
 	for i := range curves {
 		ce := &curves[i]
@@ -1049,9 +1049,7 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 			p.StrokePolyline(worldPts[:], width+4, glowCol)
 		}
 		if ce.dashed {
-			for s := 0; s+1 < len(worldPts); s += 2 {
-				p.StrokePolyline(worldPts[s:s+2], width, opaqueLine)
-			}
+			strokeUniformDashedPolyline(p, worldPts[:], width, opaqueLine, 7, 5)
 		} else {
 			p.StrokePolyline(worldPts[:], width, opaqueLine)
 		}
@@ -1088,6 +1086,48 @@ func (a *App) drawTopologyPulses(p *ui.Painter, canvasRect ui.Rect, graph FlowGr
 	}
 	if anyPulse && a.win != nil && !a.windowHidden.Load() && a.activePage.Load() == pageTopology {
 		p.AnimationFrameRate(30)
+	}
+}
+
+// strokeUniformDashedPolyline walks a polyline by constant pixel arc length so
+// dashed curves (drafts & failover) render with crisp, even dashes even along
+// steep cubic Bézier segments where parametric t-spacing is highly non-uniform.
+func strokeUniformDashedPolyline(p *ui.Painter, pts [][2]float32, width float32, color ui.Color, dashLen, gapLen float32) {
+	if len(pts) < 2 || dashLen <= 0 {
+		return
+	}
+	drawing := true
+	rem := dashLen
+	var seg [2][2]float32
+	for i := 0; i+1 < len(pts); i++ {
+		ax, ay := pts[i][0], pts[i][1]
+		bx, by := pts[i+1][0], pts[i+1][1]
+		dx, dy := bx-ax, by-ay
+		segLen := float32(math.Hypot(float64(dx), float64(dy)))
+		if segLen < 1e-3 {
+			continue
+		}
+		consumed := float32(0)
+		for consumed < segLen {
+			step := min(rem, segLen-consumed)
+			t0 := consumed / segLen
+			t1 := (consumed + step) / segLen
+			if drawing {
+				seg[0] = [2]float32{ax + dx*t0, ay + dy*t0}
+				seg[1] = [2]float32{ax + dx*t1, ay + dy*t1}
+				p.StrokePolyline(seg[:], width, color)
+			}
+			consumed += step
+			rem -= step
+			if rem <= 1e-3 {
+				drawing = !drawing
+				if drawing {
+					rem = dashLen
+				} else {
+					rem = gapLen
+				}
+			}
+		}
 	}
 }
 

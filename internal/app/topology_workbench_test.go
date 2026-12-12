@@ -412,7 +412,7 @@ func TestAutoRoutedVPNHasDefaultInflowEdgeAndLiveTrafficTransition(t *testing.T)
 		InterfaceID: "vpn-mesh", InterfaceName: "MeshVPN", Prefix: "10.222.222.0/24", NextHop: "10.222.222.1", Metric: 5,
 	})
 
-	// Idle state: auto-routed VPN with 0 manual rules gets a dashed inflow edge from Default Traffic.
+	// Idle state: auto-routed VPN with 0 manual rules gets a smooth solid inflow edge from Default Traffic.
 	gIdle := a.BuildFlowGraph()
 	var idleInflow *FlowEdge
 	for i := range gIdle.Edges {
@@ -422,8 +422,8 @@ func TestAutoRoutedVPNHasDefaultInflowEdgeAndLiveTrafficTransition(t *testing.T)
 			break
 		}
 	}
-	if idleInflow == nil || !idleInflow.Dashed || idleInflow.TrafficBPS != 0 {
-		t.Fatalf("expected dashed idle inflow edge for auto-routed VPN, got %+v", idleInflow)
+	if idleInflow == nil || idleInflow.Dashed || idleInflow.TrafficBPS != 0 {
+		t.Fatalf("expected solid idle inflow edge for auto-routed VPN, got %+v", idleInflow)
 	}
 
 	// Live traffic state (cached fast-path refreshFlowGraphTraffic): turns solid with live TrafficBPS.
