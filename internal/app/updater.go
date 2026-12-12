@@ -260,22 +260,50 @@ func newUpdaterHTTPClient(timeout time.Duration) *http.Client {
 }
 
 func checkGitHubUpdate(ctx context.Context, client *http.Client, apiURL, currentVersion string, preferInstaller bool) (UpdateCheckResult, error) {
+	customClient := client != nil
 	if client == nil {
-		client = newUpdaterHTTPClient(15 * time.Second)
+		client = newUpdaterHTTPClient(12 * time.Second)
 	}
 	if strings.TrimSpace(apiURL) == "" {
 		apiURL = GitHubLatestAPIURL
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return UpdateCheckResult{}, fmt.Errorf("构造更新请求失败：%w", err)
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Net-Router/"+currentVersion)
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
-	resp, err := client.Do(req)
+	var resp *http.Response
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return UpdateCheckResult{}, errors.New("连接 GitHub 超时，请确认网络或代理畅通后重试")
+			case <-time.After(600 * time.Millisecond):
+			}
+			if !customClient {
+				retryClient := newUpdaterHTTPClient(12 * time.Second)
+				if tr, ok := retryClient.Transport.(*http.Transport); ok {
+					tr.DisableKeepAlives = true
+				}
+				client = retryClient
+			}
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+		if reqErr != nil {
+			return UpdateCheckResult{}, fmt.Errorf("构造更新请求失败：%w", reqErr)
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "Net-Router/"+currentVersion)
+		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+		resp, err = client.Do(req)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded") {
+			return UpdateCheckResult{}, errors.New("连接 GitHub 超时，请确认网络或代理畅通后重试")
+		}
 		return UpdateCheckResult{}, fmt.Errorf("连接 GitHub 检查更新失败：%w", err)
 	}
 	defer resp.Body.Close()

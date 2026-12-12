@@ -29,7 +29,7 @@ func (a *App) checkForUpdates(silent bool) {
 	preferInstaller := isInstalledApp(exePath)
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		res, err := checkGitHubUpdate(ctx, nil, apiURL, Version, preferInstaller)
 		a.postUI(func() {
@@ -214,8 +214,10 @@ func (a *App) aboutUpdateCard(c *ui.Context) {
 				if st.Downloading {
 					ui.Button(c, "取消下载").Radius(9).OnClick(a.cancelUpdateDownload)
 				} else {
-					checkBtn := ui.Button(c, "检查更新").Radius(9)
-					if !st.Available {
+					var checkBtn ui.Element
+					if st.Available {
+						checkBtn = ui.Button(c, "检查更新").Radius(9)
+					} else {
 						checkBtn = primaryButton(c, "检查更新")
 					}
 					checkBtn.Disabled(st.Checking || st.Applying).OnClick(func() { a.checkForUpdates(false) })

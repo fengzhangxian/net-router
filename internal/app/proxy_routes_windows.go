@@ -325,6 +325,16 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 		}
 		seenConflicts[key] = true
 		conflictKeys = append(conflictKeys, key)
+		// A more-specific route on an active VPN tunnel (for example a /32 or /16
+		// OpenVPN route inside a broad /8 or /9 corporate range) is expected VPN
+		// split-tunneling rather than an actionable user error. Keep it in the
+		// runtime log instead of showing an orange warning banner on Overview.
+		if conflict.Reason == "更具体的外部路由优先" {
+			if extAdapter, extErr := snapshot.Adapter(conflict.External.InterfaceID); extErr == nil && network.IsTunnel(extAdapter) {
+				existingConflicts = append(existingConflicts, conflict)
+				continue
+			}
+		}
 		existing := knownConflicts[key] ||
 			(!previous.ConflictHistoryInitialized && len(previous.Conflicts) == 0 && previouslyOwned[conflict.Desired.Scope+"|"+conflict.Desired.Prefix])
 		if existing {

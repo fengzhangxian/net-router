@@ -405,7 +405,7 @@ func resolveProxyEndpoints(servers []string, dns string) []string {
 	semaphore := make(chan struct{}, 8)
 	seen := make(map[string]bool)
 	for _, server := range servers {
-		if address, err := netip.ParseAddr(server); err == nil && address.Is4() && !address.IsUnspecified() && !address.IsLoopback() {
+		if address, err := netip.ParseAddr(server); err == nil && address.Is4() && !address.IsUnspecified() && !address.IsLoopback() && !managedTunnelFakeIPBlock.Contains(address) {
 			mu.Lock()
 			seen[address.String()+"/32"] = true
 			mu.Unlock()
@@ -429,7 +429,7 @@ func resolveProxyEndpoints(servers []string, dns string) []string {
 			defer mu.Unlock()
 			for _, address := range addresses {
 				address = address.Unmap()
-				if address.Is4() && !address.IsUnspecified() && !address.IsLoopback() {
+				if address.Is4() && !address.IsUnspecified() && !address.IsLoopback() && !managedTunnelFakeIPBlock.Contains(address) {
 					seen[address.String()+"/32"] = true
 				}
 			}

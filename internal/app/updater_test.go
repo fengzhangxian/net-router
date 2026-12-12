@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func TestCompareSemVer(t *testing.T) {
@@ -141,5 +143,45 @@ func TestCheckGitHubUpdateAndDownloadWithSHA256Verification(t *testing.T) {
 	_, err = downloadUpdateAsset(context.Background(), server.Client(), filepath.Join(t.TempDir(), "updates-bad"), res.AssetName, res.AssetURL, res.ChecksumsURL, true, nil)
 	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatalf("expected SHA-256 verification failure, got err=%v", err)
+	}
+}
+
+func TestAboutPageRendersSingleCheckUpdateButton(t *testing.T) {
+	for _, available := range []bool{false, true} {
+		a := acceptanceLayoutApp(t)
+		a.page = pageAbout
+		a.updateState = UpdateUIState{
+			Checked:       true,
+			Available:     available,
+			LatestVersion: "0.12.0",
+			TagName:       "v0.12.0",
+			AssetName:     "net-router-setup-0.12.0-amd64.exe",
+			AssetSize:     5 * 1024 * 1024,
+		}
+		tester := ui.NewTester(a.view, 1180, 800)
+		nodes := readLayoutNodes(t, tester)
+		checkBtns := 0
+		updateBtns := 0
+		for _, n := range nodes {
+			if !n.visible() {
+				continue
+			}
+			if n.Text == "检查更新" {
+				checkBtns++
+			}
+			if strings.HasPrefix(n.Text, "一键更新") {
+				updateBtns++
+			}
+		}
+		if checkBtns != 1 {
+			t.Fatalf("available=%t: expected exactly 1 检查更新 button, got %d", available, checkBtns)
+		}
+		wantUpdate := 0
+		if available {
+			wantUpdate = 1
+		}
+		if updateBtns != wantUpdate {
+			t.Fatalf("available=%t: expected %d 一键更新 button, got %d", available, wantUpdate, updateBtns)
+		}
 	}
 }
