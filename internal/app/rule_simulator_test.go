@@ -1,15 +1,17 @@
 package app
 
 import (
+	"path/filepath"
 	"testing"
 )
 
-func simulatorFixture(t *testing.T) (string, DesktopScheme) {
+func simulatorFixture(t *testing.T) (string, DesktopScheme, string) {
 	t.Helper()
 	root := t.TempDir()
+	demoPath := filepath.Join(root, "Apps", "demo.exe")
 	policy := NetworkPolicy{
 		Programs: []ProgramRule{
-			{ID: "p1", Process: "demo.exe", Path: `C:\Apps\demo.exe`, Mode: "proxy", ProxyGroup: "PROXY", Enabled: true},
+			{ID: "p1", Process: "demo.exe", Path: demoPath, Mode: "proxy", ProxyGroup: "PROXY", Enabled: true},
 		},
 		DomainRules: []DomainRule{
 			{ID: "d1", Target: "corp.example", Kind: "domain", Mode: "direct", Enabled: true},
@@ -19,12 +21,12 @@ func simulatorFixture(t *testing.T) (string, DesktopScheme) {
 	if err := (RoutingPolicyStore{Root: root}).Save(policy); err != nil {
 		t.Fatal(err)
 	}
-	return root, DesktopScheme{WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN", Mode: "split"}
+	return root, DesktopScheme{WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN", Mode: "split"}, demoPath
 }
 
 func TestSimulateProcessPathRule(t *testing.T) {
-	root, scheme := simulatorFixture(t)
-	result := SimulateRouting(root, scheme, fixture(), `C:\Apps\demo.exe`, "程序")
+	root, scheme, demoPath := simulatorFixture(t)
+	result := SimulateRouting(root, scheme, fixture(), demoPath, "程序")
 	if result.Matched == "" || result.Line != "FlClash 代理" || result.ProxyGroup != "PROXY" {
 		t.Fatalf("result = %+v", result)
 	}
@@ -35,7 +37,7 @@ func TestSimulateProcessPathRule(t *testing.T) {
 }
 
 func TestSimulateProcessNameDoesNotMatchPathRule(t *testing.T) {
-	root, scheme := simulatorFixture(t)
+	root, scheme, _ := simulatorFixture(t)
 	result := SimulateRouting(root, scheme, fixture(), "demo.exe", "程序")
 	// No configured default group: report the generic subscription fallback
 	// instead of inventing a group name the subscription may not contain.
@@ -48,7 +50,7 @@ func TestSimulateProcessNameDoesNotMatchPathRule(t *testing.T) {
 }
 
 func TestSimulateDomainAndIPRules(t *testing.T) {
-	root, scheme := simulatorFixture(t)
+	root, scheme, _ := simulatorFixture(t)
 	domain := SimulateRouting(root, scheme, fixture(), "api.corp.example", "域名")
 	if domain.Line != "直连" || domain.Matched == "" || domain.Adapter != "Ethernet" {
 		t.Fatalf("domain result = %+v", domain)

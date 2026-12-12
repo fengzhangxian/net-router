@@ -1883,7 +1883,8 @@ func connectionProcessLabel(connection flClashConnection) string {
 		process = strings.TrimSpace(connection.Metadata.ProcessPath)
 	}
 	if process != "" {
-		process = filepath.Base(process)
+		normalized := strings.ReplaceAll(process, `\`, string(filepath.Separator))
+		process = filepath.Base(normalized)
 		if process != "." {
 			return process
 		}

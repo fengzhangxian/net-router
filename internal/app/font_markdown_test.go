@@ -35,7 +35,7 @@ func TestBuiltinMonospaceFontRegisteredAndSwitchable(t *testing.T) {
 	if !strings.Contains(monoFont, builtinMonoFontFamily) {
 		t.Fatalf("mono theme font = %q, want %q", monoFont, builtinMonoFontFamily)
 	}
-	if !strings.Contains(monoFont, "Microsoft YaHei UI") {
+	if !strings.Contains(monoFont, "Microsoft YaHei UI") && !strings.Contains(monoFont, "PingFang SC") {
 		t.Fatalf("mono theme font missing CJK fallback: %q", monoFont)
 	}
 	if !strings.Contains(activeMonoFontStack(), builtinMonoFontFamily) {
