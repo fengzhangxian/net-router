@@ -18,7 +18,8 @@ func Run() {
 	snapshotPath := flag.String("snapshot", "", "只读导出 IPv4 网络状态 JSON")
 	dataDir := flag.String("data-dir", "", "备份目录")
 	trayOnly := flag.Bool("tray", false, "启动到系统托盘")
-	autoApply := flag.Bool("auto-apply", false, "启动后自动应用已保存方案")
+	autoApply := flag.Bool("auto-apply", false, "启动后自动应用已保存方案（兼容旧开机任务参数）")
+	forceApply := flag.Bool("force-apply", false, "内部使用：提权后立即应用刚保存的网络方案")
 	applyScheme := flag.Bool("apply-scheme", false, "以管理员权限应用已保存方案")
 	saveScheme := flag.Bool("save-scheme", false, "保存网络方案")
 	wiredName := flag.String("wired", "", "主有线网卡名称")
@@ -457,7 +458,7 @@ func Run() {
 		if schemeErr != nil {
 			logging.AppendRuntimeLog(*dataDir, "启动读取网络方案失败："+schemeErr.Error())
 		}
-		if shouldReconcileOnLaunch(*autoApply, scheme) {
+		if shouldReconcileOnLaunch(*forceApply || (*autoApply && !*trayOnly), savedSettings, scheme) {
 			go app.waitAndApplyScheme()
 		}
 	})
@@ -480,10 +481,15 @@ func shouldStartHidden(trayOnly, elevated bool, settings AppSettings) bool {
 	return settings.SilentStart
 }
 
-// shouldReconcileOnLaunch makes a normal GUI launch take over the saved
-// network scheme as well as the login task. A disabled scheme stays idle.
-func shouldReconcileOnLaunch(autoApply bool, scheme *DesktopScheme) bool {
-	return autoApply || scheme != nil && scheme.Enabled
+// shouldReconcileOnLaunch reports whether launch should immediately reconcile
+// the saved network scheme. Explicit --force-apply (after UAC relaunch) always
+// applies; otherwise it follows AppSettings.AutoApplyOnStart independently of
+// the Windows logon task ("开机自启").
+func shouldReconcileOnLaunch(forceApply bool, settings AppSettings, scheme *DesktopScheme) bool {
+	if forceApply {
+		return true
+	}
+	return settings.AutoApplyOnStart && scheme != nil && scheme.Enabled
 }
 
 // startupApplyMode chooses the mode the elevated startup path applies. It

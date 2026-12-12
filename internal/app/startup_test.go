@@ -32,7 +32,7 @@ func TestStartupCommandPreservesSpacedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(args) != 5 || args[0] != s.Executable || args[1] != "--tray" || args[2] != "--auto-apply" || args[3] != "--data-dir" || args[4] != s.DataDir {
+	if len(args) != 4 || args[0] != s.Executable || args[1] != "--tray" || args[2] != "--data-dir" || args[3] != s.DataDir {
 		t.Fatalf("startup argument mismatch: %v", args)
 	}
 }
@@ -79,20 +79,20 @@ func TestStartupControlAndFailureReadback(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("登录 Windows 后自动应用 Net Router 方案"); err != nil {
+	if err := tester.Click("开机自启（登录 Windows 后自动启动）"); err != nil {
 		t.Fatal(err)
 	}
 	if !startup.enabled || startup.calls != 1 || !a.startupEnabled {
 		t.Fatal("startup enable switch not connected")
 	}
-	if err := tester.Click("登录 Windows 后自动应用 Net Router 方案"); err != nil {
+	if err := tester.Click("开机自启（登录 Windows 后自动启动）"); err != nil {
 		t.Fatal(err)
 	}
 	if startup.enabled || startup.calls != 2 || a.startupEnabled {
 		t.Fatal("startup disable switch not connected")
 	}
 	startup.fail = true
-	if err := tester.Click("登录 Windows 后自动应用 Net Router 方案"); err != nil {
+	if err := tester.Click("开机自启（登录 Windows 后自动启动）"); err != nil {
 		t.Fatal(err)
 	}
 	if a.startupEnabled || !strings.Contains(a.status, "失败") {

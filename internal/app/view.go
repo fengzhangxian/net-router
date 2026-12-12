@@ -18,6 +18,7 @@ import (
 
 func (a *App) view(c *ui.Context) {
 	applySkin(skinByID(a.uiTheme))
+	applyUIFont(a.uiFont)
 	c.SetTheme(appTheme())
 	a.bindShortcuts(c)
 	if c.Vibrancy() {
@@ -896,9 +897,12 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 
 func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconPower, "启动与线路", "", func() {
-		if ui.Checkbox(c, &a.startupEnabled, "登录 Windows 后自动应用 Net Router 方案").
+		if ui.Checkbox(c, &a.startupEnabled, "开机自启（登录 Windows 后自动启动）").
 			Disabled(a.busy || a.startup == nil).Changed() {
 			a.setStartup(a.startupEnabled)
+		}
+		if ui.Checkbox(c, &a.autoApplyOnStart, "启动时自动应用已保存的网络方案").Changed() {
+			a.setAutoApplyOnStart(a.autoApplyOnStart)
 		}
 		if ui.Checkbox(c, &a.silentStart, "静默启动（启动时隐藏到系统托盘）").Changed() {
 			a.setSilentStart(a.silentStart)

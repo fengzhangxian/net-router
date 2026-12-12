@@ -18,7 +18,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 9
+const appSettingsVersion = 10
 
 const defaultConfigurationHistoryLimit = 50
 
@@ -88,6 +88,8 @@ type AppSettings struct {
 	UIOverlayOpacity float64
 	// UITheme 是皮肤标识（见 skins），未知值回退默认皮肤。
 	UITheme string
+	// UIFont 是界面字体预设标识（见 uiFonts），未知值回退系统默认。
+	UIFont string
 	// HighContrastBackground 提高卡片、输入框和状态条背景的不透明度，
 	// 便于在亮色桌面或低毛玻璃透明度下阅读；不影响透明度滑块范围。
 	HighContrastBackground bool
@@ -96,6 +98,9 @@ type AppSettings struct {
 	// TargetGuardEnabled 决定是否为访问规则安装持久 WFP 断线保护过滤器。
 	// 该过滤器会跨进程存活，网卡重建后可能切断仍可用的隧道，因此默认关闭。
 	TargetGuardEnabled bool
+	// AutoApplyOnStart 为 true 时启动程序后自动应用已保存的网络方案；
+	// 与 Windows「开机自启」计划任务相互独立，可分别开关。
+	AutoApplyOnStart bool
 	// SilentStart 为 true 时启动程序后直接隐藏主窗口到系统托盘，不自动弹出窗口。
 	SilentStart bool
 	// 窗口最后的位置和大小（DIP）；全部为零表示首次启动，由显示器工作区决定。
@@ -124,7 +129,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 			BlockIPv6Egress:             true,
 			UIOverlayOpacity:            defaultOverlayOpacity,
 			UITheme:                     defaultSkinID,
+			UIFont:                      defaultFontID,
 			TableDensity:                defaultTableDensity,
+			AutoApplyOnStart:            true,
 		}, nil
 	}
 	if err != nil {
@@ -162,6 +169,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	}
 	if settings.Version < 9 {
 		settings.TableDensity = defaultTableDensity
+	}
+	if settings.Version < 10 {
+		settings.AutoApplyOnStart = true
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
@@ -273,6 +283,7 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	if skinByID(settings.UITheme).ID != settings.UITheme {
 		settings.UITheme = defaultSkinID
 	}
+	settings.UIFont = fontPresetByID(settings.UIFont).ID
 	switch settings.TableDensity {
 	case tableDensityCompact, tableDensityComfortable:
 	default:

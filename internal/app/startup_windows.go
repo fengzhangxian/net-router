@@ -29,7 +29,7 @@ type WindowsStartup struct {
 }
 
 func (s WindowsStartup) Command() string {
-	return windows.EscapeArg(s.Executable) + " --tray --auto-apply --data-dir " + windows.EscapeArg(s.DataDir)
+	return windows.EscapeArg(s.Executable) + " --tray --data-dir " + windows.EscapeArg(s.DataDir)
 }
 
 func (s WindowsStartup) Enabled() (bool, error) {
@@ -80,9 +80,12 @@ func startupTaskStateXML(raw []byte, startup WindowsStartup) (bool, bool, error)
 	if startup.Executable == "" && startup.DataDir == "" {
 		return enabled, false, nil
 	}
+	dataArg := windows.EscapeArg(startup.DataDir)
+	expectedArgs := "--tray --data-dir " + dataArg
+	legacyArgs := "--tray --auto-apply --data-dir " + dataArg
 	matches := task.Command != "" &&
 		strings.EqualFold(filepath.Clean(task.Command), filepath.Clean(startup.Executable)) &&
-		task.Args == "--tray --auto-apply --data-dir "+windows.EscapeArg(startup.DataDir) &&
+		(task.Args == expectedArgs || task.Args == legacyArgs) &&
 		strings.EqualFold(filepath.Clean(task.WorkDir), filepath.Clean(filepath.Dir(startup.Executable)))
 	return enabled, matches, nil
 }
@@ -221,7 +224,7 @@ func (s WindowsStartup) taskXMLContent() (string, error) {
 	content := `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Net Router 登录后启动并在管理员权限下应用已保存的网络方案</Description>
+    <Description>Net Router 登录后在管理员权限下自动启动</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -257,7 +260,7 @@ func (s WindowsStartup) taskXMLContent() (string, error) {
   <Actions Context="Author">
     <Exec>
       <Command>` + esc(s.Executable) + `</Command>
-      <Arguments>` + esc("--tray --auto-apply --data-dir "+windows.EscapeArg(s.DataDir)) + `</Arguments>
+      <Arguments>` + esc("--tray --data-dir "+windows.EscapeArg(s.DataDir)) + `</Arguments>
       <WorkingDirectory>` + esc(filepath.Dir(s.Executable)) + `</WorkingDirectory>
     </Exec>
   </Actions>

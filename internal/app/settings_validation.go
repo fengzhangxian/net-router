@@ -270,8 +270,10 @@ func (a *App) settingsDraft() AppSettings {
 	draft.TunStack = strings.ToLower(strings.TrimSpace(a.tunStack))
 	draft.UIOverlayOpacity = a.uiOpacity
 	draft.UITheme = a.uiTheme
+	draft.UIFont = fontPresetByID(a.uiFont).ID
 	draft.HighContrastBackground = a.highContrastBackground()
 	draft.TableDensity = a.effectiveTableDensity()
+	draft.AutoApplyOnStart = a.autoApplyOnStart
 	draft.SilentStart = a.silentStart
 	// When proxy core linkage is disabled, proxy-only inputs are hidden and
 	// excluded from validation; preserve saved baseline values so hidden
@@ -429,8 +431,10 @@ func (a *App) settingsDirtyGiven(issues []settingsIssue) bool {
 	// fields (speed URL, MTU host) are edited on the Diagnostics page rather
 	// than on Settings.
 	draft.UITheme, baseline.UITheme = "", ""
+	draft.UIFont, baseline.UIFont = "", ""
 	draft.UIOverlayOpacity, baseline.UIOverlayOpacity = 0, 0
 	draft.HighContrastBackground, baseline.HighContrastBackground = false, false
+	draft.AutoApplyOnStart, baseline.AutoApplyOnStart = false, false
 	draft.SilentStart, baseline.SilentStart = false, false
 	draft.DiagnosticsSpeedURL, baseline.DiagnosticsSpeedURL = "", ""
 	draft.DiagnosticsMTUHost, baseline.DiagnosticsMTUHost = "", ""

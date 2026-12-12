@@ -139,7 +139,7 @@ func TestScheduledTaskXMLContainsAutoApplyAndHighestPrivilege(t *testing.T) {
 		units[i] = binary.LittleEndian.Uint16(raw[2+i*2:])
 	}
 	text := string(utf16.Decode(units))
-	for _, expected := range []string{"<Command>" + startup.Executable + "</Command>", "<Arguments>--tray --auto-apply", "<RunLevel>HighestAvailable</RunLevel>", "<Delay>PT20S</Delay>"} {
+	for _, expected := range []string{"<Command>" + startup.Executable + "</Command>", "<Arguments>--tray --data-dir ", "<RunLevel>HighestAvailable</RunLevel>", "<Delay>PT20S</Delay>"} {
 		if !strings.Contains(text, expected) {
 			t.Fatalf("task XML missing %q", expected)
 		}

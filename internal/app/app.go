@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"net/http"
 	"net/netip"
@@ -32,6 +33,9 @@ type App struct {
 	startup                     Startup
 	startupItem                 *mygo.MenuItem
 	startupEnabled              bool
+	autoApplyOnStart            bool
+	autoApplyOnStartRevision    uint64
+	pendingAutoApplyOnStart     bool
 	silentStart                 bool
 	silentStartRevision         uint64
 	pendingSilentStart          bool
@@ -140,6 +144,7 @@ type App struct {
 	tableDensity                string
 	uiOpacity                   float64
 	uiTheme                     string
+	uiFont                      string
 	appearanceSaving            atomic.Bool
 	wiredDisplayName            string
 	wifiDisplayName             string
@@ -151,6 +156,7 @@ type App struct {
 	pendingWifiLabel            string
 	pendingAppearanceOpacity    float64
 	pendingAppearanceTheme      string
+	pendingAppearanceFont       string
 	pendingAppearanceHighC      bool
 	pendingAppearanceDensity    string
 	proxyTunnelCacheAt          time.Time
@@ -262,8 +268,10 @@ type App struct {
 	applyStatus          ApplyStatusState
 	updateState          UpdateUIState
 	updateCancel         context.CancelFunc
-	updateAPIURL         string
-	startupUpdateChecked bool
+	updateAPIURL            string
+	startupUpdateChecked    bool
+	aboutReleaseNotesScroll ui.ScrollState
+	aboutMarkdownOpts       markdown.Options
 }
 
 const (
@@ -288,7 +296,7 @@ func newApp(e Engine) *App {
 		engine: e, schemeStore: SchemeStore{Root: e.Store.Root}, ruleStore: RouteRuleStore{Root: e.Store.Root},
 		routingPolicyStore: RoutingPolicyStore{Root: e.Store.Root},
 		appSettingsStore:   AppSettingsStore{Root: e.Store.Root},
-		autoApply:          true, status: "", routeMetric: "10",
+		autoApply:          true, autoApplyOnStart: true, status: "", routeMetric: "10",
 		exclusions: defaultExclusions, profileInfo: "",
 		ruleAutoNetwork: true, configBackupInfo: latestConfigurationBackupInfo(e.Store.Root),
 		networkRunner:  newSerialRunner(e.Store.Root),
@@ -298,6 +306,7 @@ func newApp(e Engine) *App {
 		simulationKind: "自动",
 		uiOpacity:      defaultOverlayOpacity,
 		uiTheme:        defaultSkinID,
+		uiFont:         defaultFontID,
 	}
 	settings, err := a.appSettingsStore.Load()
 	if err == nil {
@@ -865,6 +874,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.refreshIPv6GuardStatus()
 	a.proxyCoreDisabled = settings.ProxyCoreDisabled
 	a.autoStartFlClash = settings.AutoStartFlClash
+	a.autoApplyOnStart = settings.AutoApplyOnStart
 	a.silentStart = settings.SilentStart
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
@@ -890,6 +900,8 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.configurationHistoryLimit = strconv.Itoa(settings.ConfigurationHistoryLimit)
 	a.uiOpacity = settings.UIOverlayOpacity
 	a.uiTheme = skinByID(settings.UITheme).ID
+	a.uiFont = fontPresetByID(settings.UIFont).ID
+	applyUIFont(a.uiFont)
 	setHighContrastRendering(settings.HighContrastBackground)
 	a.dnsSettings = defaultDNSSettings()
 	if settings.DNS != nil {
@@ -1012,6 +1024,49 @@ func replaceAdapterLabel(value, oldLabel, newLabel, actualName string) string {
 	return value
 }
 
+// setAutoApplyOnStart 立即保存“启动时自动应用网络方案”开关，与“开机自启”独立互不影响。
+func (a *App) setAutoApplyOnStart(enabled bool) {
+	a.autoApplyOnStart = enabled
+	a.autoApplyOnStartRevision++
+	revision := a.autoApplyOnStartRevision
+	a.settingsWriteMu.Lock()
+	a.pendingAutoApplyOnStart = enabled
+	a.settingsWriteMu.Unlock()
+	run := func() {
+		settings, err := a.appSettingsStore.Update(func(settings *AppSettings) error {
+			a.settingsWriteMu.Lock()
+			val := a.pendingAutoApplyOnStart
+			a.settingsWriteMu.Unlock()
+			settings.AutoApplyOnStart = val
+			return nil
+		})
+		a.postUI(func() {
+			if revision != a.autoApplyOnStartRevision {
+				return
+			}
+			if err != nil {
+				a.autoApplyOnStart = a.appSettings.AutoApplyOnStart
+				a.status = "自动应用设置保存失败：" + err.Error()
+				return
+			}
+			a.appSettings.AutoApplyOnStart = settings.AutoApplyOnStart
+			if a.settingsBaselineSet {
+				a.settingsBaseline.AutoApplyOnStart = settings.AutoApplyOnStart
+			}
+			if settings.AutoApplyOnStart {
+				a.status = "已开启启动时自动应用网络方案"
+			} else {
+				a.status = "已关闭启动时自动应用网络方案"
+			}
+		})
+	}
+	if a.win == nil {
+		run()
+		return
+	}
+	go run()
+}
+
 // setSilentStart 立即保存静默启动开关，无需触发整套网络方案同步。
 func (a *App) setSilentStart(enabled bool) {
 	a.silentStart = enabled
@@ -1061,21 +1116,24 @@ func (a *App) persistAppearance() {
 	revision := a.appearanceRevision
 	opacity := a.uiOpacity
 	theme := a.uiTheme
+	font := fontPresetByID(a.uiFont).ID
 	highContrast := a.highContrastBackground()
 	density := a.effectiveTableDensity()
 	a.settingsWriteMu.Lock()
 	a.pendingAppearanceOpacity = opacity
 	a.pendingAppearanceTheme = theme
+	a.pendingAppearanceFont = font
 	a.pendingAppearanceHighC = highContrast
 	a.pendingAppearanceDensity = density
 	a.settingsWriteMu.Unlock()
 	run := func() {
 		settings, err := a.appSettingsStore.Update(func(settings *AppSettings) error {
 			a.settingsWriteMu.Lock()
-			op, th, hc, den := a.pendingAppearanceOpacity, a.pendingAppearanceTheme, a.pendingAppearanceHighC, a.pendingAppearanceDensity
+			op, th, ft, hc, den := a.pendingAppearanceOpacity, a.pendingAppearanceTheme, a.pendingAppearanceFont, a.pendingAppearanceHighC, a.pendingAppearanceDensity
 			a.settingsWriteMu.Unlock()
 			settings.UIOverlayOpacity = op
 			settings.UITheme = th
+			settings.UIFont = ft
 			settings.HighContrastBackground = hc
 			settings.TableDensity = den
 			return nil
@@ -1569,7 +1627,9 @@ func (a *App) saveAppSettings() {
 				incoming.WindowX, incoming.WindowY = current.WindowX, current.WindowY
 				incoming.WindowWidth, incoming.WindowHeight = current.WindowWidth, current.WindowHeight
 				incoming.UITheme, incoming.UIOverlayOpacity = current.UITheme, current.UIOverlayOpacity
+				incoming.UIFont = current.UIFont
 				incoming.HighContrastBackground, incoming.TableDensity = current.HighContrastBackground, current.TableDensity
+				incoming.AutoApplyOnStart = current.AutoApplyOnStart
 				incoming.SilentStart = current.SilentStart
 				incoming.DNS = current.DNS
 				*current = incoming
@@ -2157,7 +2217,7 @@ func (a *App) applyMode(mode string) {
 					a.status = "保存网络方案失败：" + saveErr.Error()
 					return
 				}
-				args := []string{"--tray", "--auto-apply", "--data-dir", dataRoot}
+				args := []string{"--tray", "--force-apply", "--data-dir", dataRoot}
 				if elevErr := requestElevationArgs(args...); elevErr != nil {
 					a.status = "方案已保存，但未启动管理员进程：" + elevErr.Error()
 					return
@@ -2168,7 +2228,6 @@ func (a *App) applyMode(mode string) {
 		}(scheme)
 		return
 	}
-	autoApply := a.autoApply
 	a.cancelAutoApplyRetry("用户手动应用")
 	a.operation(operationScheme, "应用"+scheme.Name, func() error {
 		err := a.networkRunner.DoPriority("应用网络方案", func() error {
@@ -2211,16 +2270,7 @@ func (a *App) applyMode(mode string) {
 		// A failed first sync must still leave recovery active. The watcher
 		// retries when the missing line, tunnel or DNS comes back.
 		a.startRouteWatch()
-		if err != nil {
-			return err
-		}
-		if autoApply && a.startup != nil {
-			if err := a.startup.SetEnabled(true); err != nil {
-				return fmt.Errorf("网络分流已应用，但自动启动设置失败：%w", err)
-			}
-			a.postUI(func() { a.startupEnabled = true })
-		}
-		return nil
+		return err
 	})
 }
 
@@ -2467,11 +2517,6 @@ func (a *App) waitAndApplyScheme() {
 					}
 					if len(result.Warnings) > 0 {
 						note += "；" + result.Warnings[0]
-					}
-					if a.startup != nil {
-						if startupErr := a.startup.SetEnabled(scheme.StartOnLogin); startupErr != nil {
-							note += "；开机启动设置失败：" + startupErr.Error()
-						}
 					}
 					a.setAutoStatus(note, true)
 					a.resetAutoApplyRetry()

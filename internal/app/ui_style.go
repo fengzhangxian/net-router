@@ -120,6 +120,7 @@ var (
 
 	activeSkinID          string
 	cachedThemeSkinID     string
+	cachedThemeFontID     string
 	cachedThemeHighC      bool
 	cachedTheme           *ui.Theme
 )
@@ -190,10 +191,10 @@ func applySkin(item skin) {
 	sidebarTop, sidebarBottom = item.SidebarTop, item.SidebarBottom
 }
 
-// appTheme 返回当前皮肤对应的 MyGo 主题（按皮肤与高对比度模式缓存，避免每帧分配）。
+// appTheme 返回当前皮肤与字体对应的 MyGo 主题（按皮肤、字体与高对比度模式缓存，避免每帧分配）。
 func appTheme() *ui.Theme {
 	hc := highContrastRendering.Load()
-	if cachedTheme != nil && cachedThemeSkinID == activeSkinID && cachedThemeHighC == hc {
+	if cachedTheme != nil && cachedThemeSkinID == activeSkinID && cachedThemeFontID == activeFontID && cachedThemeHighC == hc {
 		return cachedTheme
 	}
 	theme := *ui.DarkTheme()
@@ -218,10 +219,11 @@ func appTheme() *ui.Theme {
 	theme.Scrollbar = cyan.Alpha(0.35)
 	theme.ScrollbarWidth = 8
 	theme.Radius = 10
-	theme.Font = "Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI, sans-serif"
+	theme.Font = activeFontStack()
 	theme.FontSize = fontBody
 	cachedTheme = &theme
 	cachedThemeSkinID = activeSkinID
+	cachedThemeFontID = activeFontID
 	cachedThemeHighC = hc
 	return cachedTheme
 }
@@ -386,10 +388,11 @@ func (a *App) setHighContrastBackground(enabled bool) {
 	a.persistAppearance()
 }
 
-// appearanceCard 提供皮肤切换、透明度与高对比背景设置。
+// appearanceCard 提供皮肤切换、字体选择、透明度与高对比背景设置。
 func (a *App) appearanceCard(c *ui.Context) {
 	cardIcon(c, iconSliders, "外观", "", func() {
 		a.skinChips(c)
+		a.fontChips(c)
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "透明度").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
 			slider := ui.Slider(c, &a.uiOpacity, 0, 1).Grow(1).MinWidth(100)
@@ -400,6 +403,8 @@ func (a *App) appearanceCard(c *ui.Context) {
 			ui.Button(c, "恢复默认").Shrink(0).OnClick(func() {
 				a.uiOpacity = defaultOverlayOpacity
 				a.uiTheme = defaultSkinID
+				a.uiFont = defaultFontID
+				applyUIFont(defaultFontID)
 				a.tableDensity = defaultTableDensity
 				setHighContrastRendering(false)
 				a.appSettings.HighContrastBackground = false
@@ -410,6 +415,49 @@ func (a *App) appearanceCard(c *ui.Context) {
 		contrast := a.highContrastBackground()
 		if ui.Checkbox(c, &contrast, "高对比背景").Changed() {
 			a.setHighContrastBackground(contrast)
+		}
+	})
+}
+
+// fontChips 提供界面字体选择（含内置等宽字体），点击立即生效并保存。
+func (a *App) fontChips(c *ui.Context) {
+	current := fontPresetByID(a.uiFont).ID
+	ui.Row(c).FillWidth().Wrap().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "字体").FontSize(fontSmall).TextColor(muted).SingleLine().Shrink(0)
+		for _, item := range uiFonts {
+			item := item
+			active := current == item.ID
+			chip := ui.Row(c).Shrink(0).Padding(5, 11).Radius(9).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
+			hovered := chip.Hovered()
+			bg := ui.Transparent
+			switch {
+			case active:
+				bg = teal.Alpha(0.16)
+			case hovered:
+				bg = teal.Alpha(0.07)
+			}
+			chip.Background(bg)
+			if active {
+				chip.Border(1, teal.Alpha(0.45))
+			} else {
+				chip.Border(1, line)
+			}
+			chip.OnClick(func() {
+				if a.uiFont == item.ID {
+					return
+				}
+				a.uiFont = item.ID
+				applyUIFont(item.ID)
+				a.persistAppearance()
+			})
+			chip.Children(func() {
+				color := muted
+				if active {
+					color = teal
+				}
+				ui.Text(c, item.Name).FontSize(fontSmall).Font(item.Family).TextColor(color).SingleLine()
+			})
 		}
 	})
 }

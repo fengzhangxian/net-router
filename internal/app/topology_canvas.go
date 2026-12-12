@@ -13,8 +13,9 @@ import (
 // Top control/tracer strip + 3-column interactive flow topology + right inspector drawer.
 func (a *App) topologyWorkbenchPage(c *ui.Context) {
 	graph := a.BuildFlowGraph()
-	width, _ := c.Size()
+	width, height := c.Size()
 	compact := width < 1040
+	tall := height >= 760
 
 	ui.Column(c).Fill().Gap(12).Children(func() {
 		a.topologyToolbar(c, graph)
@@ -22,9 +23,15 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 			a.topologyNoticeStrip(c, graph)
 		}
 		ui.Row(c).FillWidth().Grow(1).MinHeight(0).Gap(12).AlignItems(ui.Stretch).Children(func() {
-			// Main scrollable 3-column topology canvas.
-			ui.Scroll(c).Grow(1).MinWidth(0).FillHeight().Label("网络拓扑画布").Children(func() {
-				a.topologyFlowCanvas(c, graph, compact)
+			// Full-height bordered topology canvas frame that aligns bottom-to-bottom
+			// with the right-hand inspector drawer and leaves zero dead void below.
+			ui.Column(c).Grow(1).MinWidth(0).FillHeight().Radius(14).
+				Background(panel.Alpha(0.38)).Border(1, line.Alpha(0.65)).Children(func() {
+				ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("网络拓扑画布").Children(func() {
+					a.topologyFlowCanvas(c, graph, compact, tall)
+				})
+				ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.55))
+				a.topologyCanvasFooter(c, graph, compact)
 			})
 			// Contextual slide-in inspector drawer when a node is selected.
 			if a.topo.DrawerOpen && a.topo.SelectedNodeID != "" {
@@ -155,30 +162,35 @@ func (a *App) topologyNoticeStrip(c *ui.Context, graph FlowGraph) {
 
 // topologyFlowCanvas draws the 3-column visual topology with smooth bezier flow
 // curves connecting Left (Sources) -> Middle (Handlers/Tunnels) -> Right (NICs).
-func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact bool) {
+func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall bool) {
 	colGap := float32(44)
 	colMinWidth := float32(180)
+	cardGap := float32(12)
 	if compact {
 		colGap = 18
 		colMinWidth = 140
+		cardGap = 10
 	}
-	canvas := ui.Box(c).FillWidth().Padding(10, 6, 16, 6).Radius(14).
-		Background(panel.Alpha(0.35)).Border(1, line.Alpha(0.6))
+	chipLimit := 6
+	if tall {
+		chipLimit = 12
+	}
+	canvas := ui.Box(c).FillWidth().Padding(14, 12, 16, 12)
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.drawTopologyEdges(p, r, graph)
 	})
 	canvas.Children(func() {
 		ui.Row(c).FillWidth().Gap(colGap).AlignItems(ui.Start).Children(func() {
 			// Column 1: Traffic Sources
-			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(cardGap).Children(func() {
 				topoColumnHeader(c, "流量来源", "拖拽卡片到右侧节点即可改分流")
 				a.topoDefaultSourceCard(c, graph)
-				a.topoProgramsSourceCard(c, graph)
-				a.topoRulesSourceCard(c, graph)
+				a.topoProgramsSourceCard(c, graph, chipLimit)
+				a.topoRulesSourceCard(c, graph, chipLimit)
 			})
 
 			// Column 2: Processing & Tunnels
-			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(cardGap).Children(func() {
 				topoColumnHeader(c, "分流与隧道", "拖拽代理内核可指定出站网卡")
 				a.topoProxyHandlerCard(c, graph)
 				a.topoDirectHandlerCard(c, graph)
@@ -188,7 +200,7 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact bool) {
 			})
 
 			// Column 3: Physical Exit NICs
-			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(cardGap).Children(func() {
 				topoColumnHeader(c, "物理出口网卡", "拖拽网卡可调整默认出口优先级")
 				if len(graph.NICs) == 0 {
 					ui.Column(c).FillWidth().Padding(16).Radius(12).Background(panel).Border(1, line).Children(func() {
@@ -201,6 +213,29 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact bool) {
 				}
 			})
 		})
+	})
+}
+
+func (a *App) topologyCanvasFooter(c *ui.Context, graph FlowGraph, compact bool) {
+	ui.Row(c).FillWidth().Shrink(0).Padding(8, 14).Gap(12).AlignItems(ui.Center).Children(func() {
+		topoLegendDot(c, teal, "代理")
+		topoLegendDot(c, blue, "直连")
+		if len(graph.VPNs) > 0 {
+			topoLegendDot(c, cyan, "VPN")
+		}
+		topoLegendDot(c, warning, "自动切回/草稿")
+		ui.Box(c).Grow(1)
+		if !compact {
+			summary := fmt.Sprintf("%d 条 IPv4 路由 · %d 程序 · %d 规则", len(a.snapshot.Routes), graph.TotalPrograms, graph.TotalRules)
+			ui.Text(c, summary).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+		}
+	})
+}
+
+func topoLegendDot(c *ui.Context, color ui.Color, label string) {
+	ui.Row(c).Shrink(0).Gap(5).AlignItems(ui.Center).Children(func() {
+		ui.Box(c).Size(12, 3).Radius(1.5).Background(color)
+		ui.Text(c, label).FontSize(fontCaption).TextColor(muted).SingleLine()
 	})
 }
 
@@ -295,7 +330,7 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 	})
 }
 
-func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph) {
+func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph, maxChips int) {
 	bw, bc := a.topoNodeBorder(topoNodePrograms, graph, false, cyan)
 	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).
 		Background(panel).Border(bw, bc).Cursor(ui.CursorPointer).
@@ -318,7 +353,7 @@ func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph) {
 			return
 		}
 		ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-			limit := min(len(graph.ProgramChips), 6)
+			limit := min(len(graph.ProgramChips), maxChips)
 			for _, chip := range graph.ProgramChips[:limit] {
 				a.topoDraggableChip(c, chip)
 			}
@@ -331,7 +366,7 @@ func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph) {
 	})
 }
 
-func (a *App) topoRulesSourceCard(c *ui.Context, graph FlowGraph) {
+func (a *App) topoRulesSourceCard(c *ui.Context, graph FlowGraph, maxChips int) {
 	bw, bc := a.topoNodeBorder(topoNodeRules, graph, false, blue)
 	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(12).
 		Background(panel).Border(bw, bc).Cursor(ui.CursorPointer).
@@ -354,7 +389,7 @@ func (a *App) topoRulesSourceCard(c *ui.Context, graph FlowGraph) {
 			return
 		}
 		ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-			limit := min(len(graph.DomainAndRuleChips), 6)
+			limit := min(len(graph.DomainAndRuleChips), maxChips)
 			for _, chip := range graph.DomainAndRuleChips[:limit] {
 				a.topoDraggableChip(c, chip)
 			}

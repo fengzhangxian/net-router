@@ -254,7 +254,7 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 			if startErr != nil {
 				a.status = "未启动管理员授权：" + startErr.Error()
 			} else {
-				a.status = "请在 UAC 中确认更新开机自动应用任务"
+				a.status = "请在 UAC 中确认更新开机自启任务"
 				a.quit()
 			}
 			a.syncStartupMenu()
@@ -307,9 +307,6 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 	}
 	a.postUI(func() {
 		a.startupEnabled = current
-		if readErr == nil {
-			a.autoApply = current
-		}
 		if a.startupItem != nil {
 			a.startupItem.SetChecked(current)
 		}
@@ -317,22 +314,21 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 			a.startupNote = startupNote
 			if updatedScheme != nil {
 				a.scheme = updatedScheme
-				a.autoApply = enabled
 			}
 		}
 		switch {
 		case err != nil:
-			a.status = "开机启动设置失败：" + err.Error()
+			a.status = "开机自启设置失败：" + err.Error()
 		case readErr != nil:
-			a.status = "开机启动状态读取失败：" + readErr.Error()
+			a.status = "开机自启状态读取失败：" + readErr.Error()
 		case current != enabled:
-			a.status = "开机启动读回不一致，请检查 Windows 启动应用设置"
+			a.status = "开机自启读回不一致，请检查 Windows 启动应用设置"
 		case !schemeSaved:
-			a.status = "开机任务已更新，但保存网络方案失败"
+			a.status = "开机自启任务已更新，但保存网络方案失败"
 		case enabled:
-			a.status = "已启用开机自动应用；后续生成配置不会关闭它"
+			a.status = "已开启开机自启"
 		default:
-			a.status = "已关闭开机启动"
+			a.status = "已关闭开机自启"
 		}
 		a.syncStartupMenu()
 		if a.win != nil {

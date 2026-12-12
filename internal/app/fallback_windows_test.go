@@ -198,18 +198,20 @@ func TestWifiReconnectDoesNotDependOnFallback(t *testing.T) {
 
 func TestLaunchReconcilesEnabledScheme(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		autoApply bool
-		scheme    *DesktopScheme
-		want      bool
+		name       string
+		forceApply bool
+		settings   AppSettings
+		scheme     *DesktopScheme
+		want       bool
 	}{
-		{"manual launch with enabled scheme", false, &DesktopScheme{Enabled: true}, true},
-		{"login task with enabled scheme", true, &DesktopScheme{Enabled: true}, true},
-		{"disabled scheme", false, &DesktopScheme{}, false},
-		{"no saved scheme", false, nil, false},
+		{"manual launch with auto-apply enabled", false, AppSettings{AutoApplyOnStart: true}, &DesktopScheme{Enabled: true}, true},
+		{"manual launch with auto-apply disabled", false, AppSettings{AutoApplyOnStart: false}, &DesktopScheme{Enabled: true}, false},
+		{"force apply overrides disabled auto-apply", true, AppSettings{AutoApplyOnStart: false}, &DesktopScheme{Enabled: true}, true},
+		{"disabled scheme stays idle", false, AppSettings{AutoApplyOnStart: true}, &DesktopScheme{}, false},
+		{"no saved scheme stays idle", false, AppSettings{AutoApplyOnStart: true}, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := shouldReconcileOnLaunch(tc.autoApply, tc.scheme); got != tc.want {
+			if got := shouldReconcileOnLaunch(tc.forceApply, tc.settings, tc.scheme); got != tc.want {
 				t.Fatalf("shouldReconcileOnLaunch=%t, want %t", got, tc.want)
 			}
 		})

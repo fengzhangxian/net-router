@@ -9,7 +9,62 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 )
+
+var (
+	cachedMDThemeSkinID string
+	cachedMDThemeFontID string
+	cachedMDThemeHighC  bool
+	cachedMDTheme       *markdown.Theme
+)
+
+func releaseNotesMarkdownTheme() *markdown.Theme {
+	hc := highContrastRendering.Load()
+	if cachedMDTheme != nil && cachedMDThemeSkinID == activeSkinID && cachedMDThemeFontID == activeFontID && cachedMDThemeHighC == hc {
+		return cachedMDTheme
+	}
+	th := &markdown.Theme{
+		FontSize:            fontSmall,
+		Font:                activeFontStack(),
+		CodeFont:            activeMonoFontStack(),
+		LineHeight:          1.55,
+		CodeLineHeight:      1.45,
+		Text:                ink.Alpha(0.92),
+		Muted:               muted,
+		Link:                cyan,
+		Strong:              ink,
+		StrongWeight:        650,
+		Code:                teal,
+		CodeBackground:      teal.Alpha(0.12),
+		CodeSize:            0.90,
+		BlockSpacing:        0.55,
+		ItemSpacing:         0.25,
+		ListIndent:          1.45,
+		QuoteBar:            teal.Alpha(0.55),
+		QuoteText:           muted,
+		Rule:                line,
+		CodeBlockBackground: deep.Alpha(0.72),
+		CodeBlockBorder:     line,
+		CodeBlockRadius:     8,
+		CodeBlockPadding:    0.75,
+		TableBorder:         line,
+		TableHeader:         panel,
+		Headings: [6]markdown.HeadingStyle{
+			{Size: 1.32, Weight: 700, Color: ink, Top: 0.75, Bottom: 0.35},
+			{Size: 1.20, Weight: 700, Color: ink, Top: 0.65, Bottom: 0.30},
+			{Size: 1.08, Weight: 650, Color: teal, Top: 0.55, Bottom: 0.25},
+			{Size: 1.00, Weight: 600, Color: ink, Top: 0.45, Bottom: 0.20},
+			{Size: 0.96, Weight: 600, Color: muted, Top: 0.40, Bottom: 0.20},
+			{Size: 0.92, Weight: 600, Color: muted, Top: 0.35, Bottom: 0.15},
+		},
+	}
+	cachedMDTheme = th
+	cachedMDThemeSkinID = activeSkinID
+	cachedMDThemeFontID = activeFontID
+	cachedMDThemeHighC = hc
+	return cachedMDTheme
+}
 
 func (a *App) checkForUpdates(silent bool) {
 	if a.updateState.Checking || a.updateState.Downloading || a.updateState.Applying {
@@ -293,20 +348,15 @@ func (a *App) aboutUpdateCard(c *ui.Context) {
 		}
 
 		if st.Available && strings.TrimSpace(st.ReleaseNotes) != "" {
-			lines := strings.Split(strings.ReplaceAll(st.ReleaseNotes, "\r\n", "\n"), "\n")
-			if len(lines) > 12 {
-				lines = append(lines[:12], "…（完整说明请点击「查看详情」）")
-			}
-			ui.Column(c).FillWidth().Gap(4).Padding(10, 12).Radius(8).Background(raised).Border(1, line).Children(func() {
-				ui.Text(c, "版本 "+st.TagName+" 更新说明").FontSize(fontSmall).Bold()
-				for i, ln := range lines {
-					ln = strings.TrimSpace(ln)
-					if ln == "" {
-						continue
-					}
-					c.Key(fmt.Sprintf("rel-note-%d", i))
-					ui.Text(c, ln).FontSize(fontSmall).TextColor(muted)
-				}
+			notes := strings.ReplaceAll(strings.TrimSpace(st.ReleaseNotes), "\r\n", "\n")
+			a.aboutMarkdownOpts.Theme = releaseNotesMarkdownTheme()
+			a.aboutMarkdownOpts.OnLink = a.openExternalLink
+			a.aboutMarkdownOpts.WrapCode = true
+			ui.Column(c).FillWidth().Gap(8).Padding(12, 14).Radius(10).Background(raised).Border(1, line).Children(func() {
+				ui.Text(c, "版本 "+st.TagName+" 更新说明").FontSize(fontSmall).Bold().SingleLine()
+				ui.Scroll(c).TrackScroll(&a.aboutReleaseNotesScroll).FillWidth().MaxHeight(300).Label("版本更新说明").Children(func() {
+					markdown.View(c, notes, &a.aboutMarkdownOpts)
+				})
 			})
 		}
 	})
