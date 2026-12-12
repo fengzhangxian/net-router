@@ -164,7 +164,7 @@ func (a *App) topologyNoticeStrip(c *ui.Context, graph FlowGraph) {
 // topologyFlowCanvas draws the 3-column visual topology with smooth bezier flow
 // curves connecting Left (Sources) -> Middle (Handlers/Tunnels) -> Right (NICs).
 func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall bool) {
-	colGap := float32(44)
+	colGap := float32(56)
 	colMinWidth := float32(180)
 	cardGap := float32(12)
 	if compact {

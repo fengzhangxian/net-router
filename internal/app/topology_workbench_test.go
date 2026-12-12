@@ -236,12 +236,20 @@ func TestBuildFlowGraphGroupsRulesByDestinationWithoutFakeVPNEdges(t *testing.T)
 	a.snapshot.Routes = append(a.snapshot.Routes,
 		network.Route{InterfaceID: "vpn-ovpn", InterfaceName: "OpenVPN Data Channel Offload", Prefix: "10.80.0.0/16", NextHop: "10.8.0.1", Metric: 5},
 		network.Route{InterfaceID: "vpn-idle", InterfaceName: "NodeBabyLink", Prefix: "10.222.222.0/24", NextHop: "10.222.222.1", Metric: 5},
+		network.Route{InterfaceID: "vpn-idle", InterfaceName: "NodeBabyLink", Prefix: "10.222.222.255/32", NextHop: "10.222.222.1", Metric: 5},
 	)
 	a.routeRules = append(a.routeRules, RouteRule{
 		ID: "rr-ovpn-1", Match: "10.80.0.18", TargetID: "vpn-ovpn", TargetName: "OpenVPN Data Channel Offload", Enabled: true,
 	})
 
 	g := a.BuildFlowGraph()
+	for _, vpn := range g.VPNs {
+		for _, cidr := range vpn.SampleCIDRs {
+			if strings.HasSuffix(cidr, ".255/32") {
+				t.Fatalf("broadcast /32 route leaked into VPN sample CIDRs: %+v", vpn.SampleCIDRs)
+			}
+		}
+	}
 	groupTotal := 0
 	foundDirectGrp, foundOVPNGrp := false, false
 	for _, grp := range g.RuleGroups {

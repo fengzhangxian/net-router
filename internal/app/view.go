@@ -1270,26 +1270,30 @@ func diagnosticColumns(c *ui.Context, left, right func()) {
 }
 
 func (a *App) routeQueryCard(c *ui.Context) {
-	card(c, "查询实际线路", "", func() {
+	cardIcon(c, iconSearch, "查询实际线路", "", func() {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-			target := formInput(c, &a.queryTarget, "目标", "域名或 IPv4", 0)
-			iconButton(c, iconSearch, "查询线路").Disabled(a.busy).OnClick(a.queryRoute)
+			target := formInput(c, &a.queryTarget, "目标", "输入域名或 IPv4（如 github.com、10.80.0.18）", 0)
+			ui.Button(c, "查询").Height(34).Radius(9).Shrink(0).Disabled(a.busy).OnClick(a.queryRoute)
 			if target.Submitted() && !a.busy {
 				a.queryRoute()
 			}
 		})
 		if a.querySummary != "" {
-			ui.Text(c, a.querySummary).TextColor(teal).SingleLine().Tooltip(a.querySummary)
+			ui.Text(c, a.querySummary).FontSize(fontSmall).TextColor(teal).SingleLine().Tooltip(a.querySummary)
 		}
 		for index, decision := range a.queryResults {
 			c.Key(fmt.Sprintf("query-%d", index))
-			ui.Column(c).FillWidth().Gap(6).Padding(10).Radius(8).Background(raised).Children(func() {
+			ui.Column(c).FillWidth().Gap(6).Padding(10, 12).Radius(9).Background(raised).Border(1, line).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "规则 / 目标").FontSize(fontCaption).TextColor(muted).Shrink(0)
-					ui.Text(c, decision.Target).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(decision.Target)
-					ui.Text(c, a.displayAdapterName(decision.Adapter)).Bold().TextColor(teal).SingleLine().Shrink(0).Tooltip(decision.Line)
+					ui.Text(c, decision.Target).FontSize(fontSmall).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(decision.Target)
+					ui.Row(c).Shrink(0).Padding(2, 8).Radius(6).Background(teal.Alpha(0.14)).Children(func() {
+						ui.Text(c, a.displayAdapterName(decision.Adapter)).FontSize(fontCaption).Bold().TextColor(teal).SingleLine().Tooltip(decision.Line)
+					})
 				})
-				ui.Text(c, strings.Join(decision.Addresses, " · ")).FontSize(fontCaption).SingleLine().Tooltip(strings.Join(decision.Addresses, "\n"))
+				if len(decision.Addresses) > 0 {
+					ui.Text(c, strings.Join(decision.Addresses, " · ")).FontSize(fontCaption).TextColor(ink).SingleLine().Tooltip(strings.Join(decision.Addresses, "\n"))
+				}
 				ui.Text(c, "当前出口 / 命中说明 · "+fallbackText(decision.MatchedRule, "未自动匹配")).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(decision.MatchedRule)
 				ui.Text(c, decision.Gateway+" · "+decision.Prefix+" · 跃点 "+strconv.Itoa(int(decision.Metric))).FontSize(fontCaption).TextColor(muted).SingleLine()
 				if decision.Reason != "" {
@@ -1314,82 +1318,192 @@ func diagnosticStatusLabel(status string) (string, ui.Color) {
 }
 
 func (a *App) networkDiagnostics(c *ui.Context) {
-	diagnosticColumns(c, func() {
-		card(c, "一键网络诊断", "", func() {
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				primaryButton(c, "运行诊断").Disabled(a.diagnosticRunning).OnClick(a.runNetworkDiagnostics)
+	ui.Column(c).FillWidth().Gap(14).Children(func() {
+		a.diagnosticOverviewCard(c)
+		diagnosticColumns(c, func() {
+			a.routeQueryCard(c)
+			a.ruleSimulatorCard(c)
+		}, func() {
+			a.speedProbeCard(c)
+			a.pathMTUCard(c)
+		})
+	})
+}
+
+func (a *App) diagnosticOverviewCard(c *ui.Context) {
+	cardIcon(c, iconPulse, "一键网络诊断", "", func() {
+		okCount, warnCount, errCount := 0, 0, 0
+		for _, item := range a.diagnosticReport.Items {
+			switch item.Status {
+			case "ok":
+				okCount++
+			case "warn":
+				warnCount++
+			case "error":
+				errCount++
+			}
+		}
+		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Grow(1).MinWidth(200).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+				if len(a.diagnosticReport.Items) > 0 {
+					diagStatPill(c, fmt.Sprintf("正常 %d", okCount), teal)
+					if warnCount > 0 {
+						diagStatPill(c, fmt.Sprintf("警告 %d", warnCount), warning)
+					}
+					if errCount > 0 {
+						diagStatPill(c, fmt.Sprintf("异常 %d", errCount), danger)
+					}
+					if a.diagnosticReport.GeneratedAt != "" {
+						ui.Text(c, "检测时间 "+a.diagnosticReport.GeneratedAt).FontSize(fontCaption).TextColor(muted).SingleLine()
+					}
+				} else {
+					env := EvaluateNetworkEnvironment(a.engine.Store.Root, a.snapshot, a.appSettings, a.envProbe)
+					diagStatPill(c, fallbackText(env.StrategyTitle, "自动识别"), teal)
+					if a.wired != "" {
+						col := danger
+						txt := a.displayWiredName() + " 断开"
+						if a.adapterUp(a.wired) {
+							col = blue
+							txt = a.displayWiredName() + " 在线"
+						}
+						diagStatPill(c, txt, col)
+					}
+					if a.wifi != "" && a.wifi != a.wired {
+						col := danger
+						txt := a.displayWifiName() + " 断开"
+						if a.adapterUp(a.wifi) {
+							col = teal
+							txt = a.displayWifiName() + " 在线"
+						}
+						diagStatPill(c, txt, col)
+					}
+				}
+			})
+			ui.Row(c).Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 				if a.diagnosticReport.GeneratedAt != "" {
-					ui.Text(c, a.diagnosticReport.GeneratedAt).FontSize(fontCaption).TextColor(muted)
 					iconButton(c, iconCollapse, "关闭诊断结果").Disabled(a.diagnosticRunning).OnClick(func() { a.diagnosticReport = DiagnosticReport{} })
 				}
+				btnLabel := "运行诊断"
+				if a.diagnosticRunning {
+					btnLabel = "诊断中…"
+				}
+				primaryButton(c, btnLabel).Disabled(a.diagnosticRunning).OnClick(a.runNetworkDiagnostics)
 			})
-			for _, item := range a.diagnosticReport.Items {
-				label, color := diagnosticStatusLabel(item.Status)
-				ui.Row(c).FillWidth().Gap(10).Padding(6, 0).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, item.Name).Width(140).Bold().SingleLine()
-					ui.Text(c, label).Width(46).FontSize(fontCaption).TextColor(color).SingleLine()
-					ui.Text(c, item.Detail).FontSize(fontSmall).TextColor(muted).Grow(1).MinWidth(0)
+		})
+		if len(a.diagnosticReport.Items) > 0 {
+			ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.65))
+			w, _ := c.Size()
+			wide := w >= 1040
+			if wide {
+				half := (len(a.diagnosticReport.Items) + 1) / 2
+				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Start).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
+						for _, item := range a.diagnosticReport.Items[:half] {
+							diagnosticResultRow(c, item)
+						}
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
+						for _, item := range a.diagnosticReport.Items[half:] {
+							diagnosticResultRow(c, item)
+						}
+					})
+				})
+			} else {
+				ui.Column(c).FillWidth().Gap(6).Children(func() {
+					for _, item := range a.diagnosticReport.Items {
+						diagnosticResultRow(c, item)
+					}
 				})
 			}
+		}
+	})
+}
+
+func diagStatPill(c *ui.Context, text string, color ui.Color) {
+	ui.Row(c).Shrink(0).Gap(6).Padding(4, 10).Radius(8).
+		Background(color.Alpha(0.11)).Border(1, color.Alpha(0.32)).AlignItems(ui.Center).Children(func() {
+		statusLed(c, color, 6)
+		ui.Text(c, text).FontSize(fontCaption).TextColor(color).SingleLine()
+	})
+}
+
+func diagnosticResultRow(c *ui.Context, item DiagnosticItem) {
+	label, color := diagnosticStatusLabel(item.Status)
+	ui.Row(c).FillWidth().Shrink(0).Gap(10).Padding(8, 12).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, item.Name).Width(120).FontSize(fontSmall).Bold().SingleLine().Shrink(0)
+		ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(color.Alpha(0.14)).Children(func() {
+			ui.Text(c, label).FontSize(fontCaption).Bold().TextColor(color).SingleLine()
 		})
-		card(c, "规则模拟器", "", func() {
-			ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-				target := formInput(c, &a.simulationInput, "目标", "域名 / IP / 程序路径", 0)
-				ui.Select(c, &a.simulationKind, []string{"自动", "域名", "IP", "程序"}).Label("类型").Width(110)
-				ui.Button(c, "模拟").Disabled(a.simulationRunning).OnClick(a.runSimulation)
-				if target.Submitted() && !a.simulationRunning {
-					a.runSimulation()
-				}
-			})
-			if a.simulationResult.Input != "" {
+		ui.Text(c, item.Detail).FontSize(fontSmall).TextColor(muted).Grow(1).MinWidth(0).Tooltip(item.Detail)
+	})
+}
+
+func (a *App) ruleSimulatorCard(c *ui.Context) {
+	cardIcon(c, iconRoute, "规则模拟器", "", func() {
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
+			target := formInput(c, &a.simulationInput, "目标", "域名 / IP / 程序路径", 0)
+			ui.Select(c, &a.simulationKind, []string{"自动", "域名", "IP", "程序"}).Label("类型").Width(96)
+			ui.Button(c, "模拟").Height(34).Radius(9).Shrink(0).Disabled(a.simulationRunning).OnClick(a.runSimulation)
+			if target.Submitted() && !a.simulationRunning {
+				a.runSimulation()
+			}
+		})
+		if a.simulationResult.Input != "" {
+			ui.Column(c).FillWidth().Gap(6).Padding(10, 12).Radius(9).Background(raised).Border(1, line).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, simulationSummary(a.simulationResult)).TextColor(teal).Grow(1).MinWidth(0)
+					ui.Text(c, simulationSummary(a.simulationResult)).FontSize(fontSmall).Bold().TextColor(teal).Grow(1).MinWidth(0)
 					iconButton(c, iconCollapse, "关闭模拟结果").Disabled(a.simulationRunning).OnClick(func() { a.simulationResult = SimulationResult{} })
 				})
-				ui.Text(c, "出口："+fallbackText(a.simulationResult.Adapter, "默认线路")).FontSize(fontSmall).TextColor(muted)
+				ui.Text(c, "出口："+fallbackText(a.simulationResult.Adapter, "默认线路")).FontSize(fontCaption).TextColor(muted)
 				if a.simulationResult.Note != "" {
 					ui.Text(c, a.simulationResult.Note).FontSize(fontCaption).TextColor(warning)
 				}
 				for _, step := range a.simulationResult.Steps {
 					ui.Text(c, "· "+step).FontSize(fontCaption).TextColor(muted)
 				}
-			}
-		})
-		card(c, "路径测速", "", func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-				url := formInput(c, &a.speedURL, "测速地址", "留空使用默认", 0)
-				ui.Button(c, "开始测速").Disabled(a.diagnosticRunning).OnClick(a.runSpeedProbe)
-				if url.Submitted() && !a.diagnosticRunning {
-					a.runSpeedProbe()
-				}
 			})
-			if a.speedProbe.URL != "" {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					if a.speedProbe.Error != "" {
-						ui.Text(c, "失败："+a.speedProbe.Error).TextColor(danger).Grow(1).MinWidth(0)
-					} else {
-						ui.Text(c, fmt.Sprintf("%.2f MB/s · %d 字节 · %s", a.speedProbe.BytesPerS/1024/1024, a.speedProbe.Bytes, a.speedProbe.Elapsed)).TextColor(teal).Grow(1).MinWidth(0)
-					}
-					iconButton(c, iconCollapse, "关闭测速结果").Disabled(a.diagnosticRunning).OnClick(func() { a.speedProbe = SpeedProbe{} })
-				})
+		}
+	})
+}
+
+func (a *App) speedProbeCard(c *ui.Context) {
+	cardIcon(c, iconBolt, "路径测速", "", func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+			url := formInput(c, &a.speedURL, "测速地址", "留空使用默认节点测速", 0)
+			ui.Button(c, "开始测速").Height(34).Radius(9).Shrink(0).Disabled(a.diagnosticRunning).OnClick(a.runSpeedProbe)
+			if url.Submitted() && !a.diagnosticRunning {
+				a.runSpeedProbe()
 			}
 		})
-		card(c, "路径 MTU 探测", "", func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-				host := formInput(c, &a.mtuHost, "目标主机", "留空使用默认", 0)
-				ui.Button(c, "开始探测").Disabled(a.diagnosticRunning).OnClick(a.runPathMTU)
-				if host.Submitted() && !a.diagnosticRunning {
-					a.runPathMTU()
+		if a.speedProbe.URL != "" {
+			ui.Row(c).FillWidth().Gap(8).Padding(9, 12).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
+				if a.speedProbe.Error != "" {
+					ui.Text(c, "失败："+a.speedProbe.Error).FontSize(fontSmall).TextColor(danger).Grow(1).MinWidth(0)
+				} else {
+					ui.Text(c, fmt.Sprintf("%.2f MB/s · %s · %s", a.speedProbe.BytesPerS/1024/1024, formatByteSize(a.speedProbe.Bytes), a.speedProbe.Elapsed)).FontSize(fontSmall).Bold().TextColor(teal).Grow(1).MinWidth(0)
 				}
+				iconButton(c, iconCollapse, "关闭测速结果").Disabled(a.diagnosticRunning).OnClick(func() { a.speedProbe = SpeedProbe{} })
 			})
-			if a.mtuResult != "" {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, a.mtuResult).FontSize(fontSmall).TextColor(muted).Grow(1).MinWidth(0)
-					iconButton(c, iconCollapse, "关闭探测结果").Disabled(a.diagnosticRunning).OnClick(func() { a.mtuResult = "" })
-				})
+		}
+	})
+}
+
+func (a *App) pathMTUCard(c *ui.Context) {
+	cardIcon(c, iconShield, "路径 MTU 探测", "", func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+			host := formInput(c, &a.mtuHost, "目标主机", "留空使用默认探测目标", 0)
+			ui.Button(c, "开始探测").Height(34).Radius(9).Shrink(0).Disabled(a.diagnosticRunning).OnClick(a.runPathMTU)
+			if host.Submitted() && !a.diagnosticRunning {
+				a.runPathMTU()
 			}
 		})
-	}, func() { a.routeQueryCard(c) })
+		if a.mtuResult != "" {
+			ui.Row(c).FillWidth().Gap(8).Padding(9, 12).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, a.mtuResult).FontSize(fontSmall).TextColor(ink).Grow(1).MinWidth(0)
+				iconButton(c, iconCollapse, "关闭探测结果").Disabled(a.diagnosticRunning).OnClick(func() { a.mtuResult = "" })
+			})
+		}
+	})
 }
 
 func (a *App) settingsAdvancedNetworkCard(c *ui.Context, issues []settingsIssue) {

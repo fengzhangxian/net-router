@@ -14,7 +14,7 @@ const (
 	trafficAnimInterval   = 33 * time.Millisecond // ~30 fps only while live traffic is visible on Topology page
 	trafficActiveHold     = 2500 * time.Millisecond
 	trafficMinBPSPhysical = 256.0
-	trafficMinBPSTunnel   = 64.0
+	trafficMinBPSTunnel   = 256.0
 )
 
 type interfaceTrafficSample struct {

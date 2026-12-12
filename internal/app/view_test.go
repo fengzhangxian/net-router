@@ -207,19 +207,26 @@ func TestDiagnosticsQueryColumns(t *testing.T) {
 		a := newAcceptanceApp(t)
 		a.queryResults = []RouteDecision{{Target: "example.com", Adapter: "Ethernet", MatchedRule: "example.com", Reason: "最长前缀匹配"}}
 		tester := ui.NewTester(a.networkDiagnostics, width, 1800)
-		left, ok := tester.Find("一键网络诊断")
+		hero, ok := tester.Find("一键网络诊断")
 		if !ok {
-			t.Fatal("missing diagnostics")
+			t.Fatal("missing diagnostics hero card")
 		}
-		right, ok := tester.Find("查询实际线路")
+		left, ok := tester.Find("查询实际线路")
 		if !ok {
-			t.Fatal("missing query")
+			t.Fatal("missing query card")
+		}
+		right, ok := tester.Find("路径测速")
+		if !ok {
+			t.Fatal("missing speed probe card")
+		}
+		if left.Y <= hero.Y {
+			t.Fatalf("width %d: tools grid must appear below hero card: hero=%v left=%v", width, hero, left)
 		}
 		if width >= 1180 && (right.X <= left.X || right.Y != left.Y) {
-			t.Fatalf("width %d: query must be in right column: %v / %v", width, left, right)
+			t.Fatalf("width %d: speed probe must sit symmetrically in right column: %v / %v", width, left, right)
 		}
 		if width < 1180 && (right.X != left.X || right.Y <= left.Y) {
-			t.Fatalf("width %d: query must stack below tools: %v / %v", width, left, right)
+			t.Fatalf("width %d: right column must stack below left on narrow screens: %v / %v", width, left, right)
 		}
 		rule, ok := tester.Find("规则 / 目标")
 		if !ok {
