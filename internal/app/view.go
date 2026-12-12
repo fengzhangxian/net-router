@@ -232,13 +232,7 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 		if a.hasSecondaryWifi() {
 			connectionPillWithHealth(c, "无线", a.adapterUp(a.wifi), wifiDown)
 		}
-		if a.snapshot.Elevated {
-			ui.Row(c).Shrink(0).Gap(6).Padding(5, 10).Radius(10).AlignItems(ui.Center).
-				Background(teal.Alpha(0.10)).Border(1, teal.Alpha(0.28)).Children(func() {
-				statusLed(c, teal, 5)
-				ui.Text(c, "管理员").FontSize(fontCaption).TextColor(teal)
-			})
-		} else {
+		if !a.snapshot.Elevated {
 			iconButton(c, iconShield, "启用管理员功能").OnClick(func() {
 				if err := requestElevation(a.engine.Store.Root); err != nil {
 					a.status = err.Error()
