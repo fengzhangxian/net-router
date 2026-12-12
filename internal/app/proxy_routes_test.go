@@ -17,9 +17,9 @@ func TestDesiredProxyRoutesUseWifiGateway(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters[1].Index = 16
 	routes, err := desiredProxyRoutes(snapshot, "WLAN", []string{
-		"192.69.93.80/32",
-		"8.142.242.64/32",
-		"192.69.93.80/32",
+		"203.0.113.80/32",
+		"198.51.100.64/32",
+		"203.0.113.80/32",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -35,11 +35,11 @@ func TestDesiredProxyRoutesUseWifiGateway(t *testing.T) {
 }
 
 func TestRoutePrefixAndMask(t *testing.T) {
-	address, mask, err := routePrefixAndMask("47.117.0.0/16")
+	address, mask, err := routePrefixAndMask("198.51.100.0/24")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if address != "47.117.0.0" || mask != "255.255.0.0" {
+	if address != "198.51.100.0" || mask != "255.255.255.0" {
 		t.Fatalf("address=%s mask=%s", address, mask)
 	}
 }
@@ -48,9 +48,9 @@ func TestCompanyPublicRoutesIncludeAllRanges(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters[0].Index = 5
 	rules := []RouteRule{
-		{ID: "company-a", Match: "8.128.0.0/10", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
-		{ID: "company-b", Match: "47.0.0.0/9", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
-		{ID: "company-c", Match: "139.192.0.0/11", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+		{ID: "company-a", Match: "192.0.2.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+		{ID: "company-b", Match: "198.51.100.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+		{ID: "company-c", Match: "203.0.113.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
 	}
 	resolved, warnings := ResolveRouteRules(snapshot, rules, nil)
 	if len(warnings) != 0 {
@@ -67,7 +67,7 @@ func TestCompanyPublicRoutesIncludeAllRanges(t *testing.T) {
 
 func TestRouteInSnapshotFindsManagedRoute(t *testing.T) {
 	snapshot := fixture()
-	route := ManagedNetworkRoute{Prefix: "192.69.93.80/32", NextHop: "192.168.0.1", InterfaceIndex: 15}
+	route := ManagedNetworkRoute{Prefix: "203.0.113.80/32", NextHop: "192.168.0.1", InterfaceIndex: 15}
 	snapshot.Routes = append(snapshot.Routes, network.Route{Prefix: route.Prefix, NextHop: route.NextHop})
 	if !routeInSnapshot(snapshot, route) {
 		t.Fatal("managed route not recognized")

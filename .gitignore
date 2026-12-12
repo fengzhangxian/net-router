@@ -2,6 +2,7 @@
 # toolchains and third-party checkouts must never enter the repository.
 /*
 !/.gitignore
+!/LICENSE
 !/README.md
 !/CHANGELOG.md
 !/go.mod

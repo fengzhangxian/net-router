@@ -326,7 +326,7 @@ func topologyLegend(c *ui.Context, count, page, pages int) {
 
 var navIcons = []*ui.SVG{
 	iconOverview, iconLines, iconApp, iconGlobe, iconShield,
-	iconPulse, iconMonitor, iconServer, iconGear,
+	iconPulse, iconMonitor, iconServer, iconGear, iconInfo,
 }
 
 // defaultOverlayOpacity 是内容区覆盖层的默认不透明度：略低于 1，
@@ -474,10 +474,10 @@ func (a *App) skinChips(c *ui.Context) {
 	})
 }
 
-var navKeys = []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9}
+var navKeys = []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9, ui.Key0}
 
 // pageTitles 是左侧导航与页面标题的唯一来源。
-var pageTitles = []string{"概览", "双线路", "程序分流", "域名分流", "访问规则", "路由分析", "网络诊断", "DNS 设置", "设置"}
+var pageTitles = []string{"概览", "双线路", "程序分流", "域名分流", "访问规则", "路由分析", "网络诊断", "DNS 设置", "设置", "关于"}
 
 // navCaptions 给侧栏分组加小标题，只在组的首项前显示。
 var navCaptions = map[int]string{
@@ -537,7 +537,7 @@ func (a *App) bindShortcuts(c *ui.Context) {
 // navItem 绘制一个导航项：图标 + 文字，选中时青绿渐变、左侧光条与外发光。
 func (a *App) navItem(c *ui.Context, index int, title string) {
 	active := a.page == index
-	item := ui.Row(c).FillWidth().Height(40).Shrink(0).Padding(0, 12).Gap(10).
+	item := ui.Row(c).FillWidth().Height(38).Shrink(0).Padding(0, 12).Gap(10).
 		Radius(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 	hovered := item.Hovered()
 
@@ -552,11 +552,12 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 	if active {
 		item.Border(1, teal.Alpha(0.28)).Shadow(0, 0, 20, 0, teal.Alpha(0.10))
 	}
-	item.Tooltip(fmt.Sprintf("Ctrl+%d", index+1))
+	shortcutDigit := (index + 1) % 10
+	item.Label(title).Tooltip(fmt.Sprintf("%s · Ctrl+%d", title, shortcutDigit))
 	item.OnClick(func() { a.switchPage(index) })
 	item.Children(func() {
 		if active {
-			ui.Box(c).Absolute().Left(0).Top(10).Width(3).Height(20).Radius(2).
+			ui.Box(c).Absolute().Left(0).Top(9).Width(3).Height(20).Radius(2).
 				LinearGradient(ui.LinearGradient{Angle: 90, From: teal, To: cyan})
 		}
 		color := muted
@@ -576,7 +577,10 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 			text.Bold()
 		}
 		ui.Column(c).Grow(1)
-		if active {
+		if index == pageAbout && a.updateState.Available && !active {
+			ui.Box(c).Size(6, 6).Radius(3).Background(warning).
+				Shadow(0, 0, 8, 0, warning.Alpha(0.8))
+		} else if active {
 			ui.Box(c).Size(5, 5).Radius(3).Background(teal).
 				Shadow(0, 0, 8, 0, teal.Alpha(0.8))
 		}

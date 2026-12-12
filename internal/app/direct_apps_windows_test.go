@@ -64,8 +64,8 @@ func TestDomainRulesSortMostSpecificFirst(t *testing.T) {
 	if err := store.Save(NetworkPolicy{DomainRules: []DomainRule{
 		{Target: "example.com", Kind: "domain", Mode: "proxy", ProxyGroup: "PROXY", Enabled: true},
 		{Target: "z.example.com", Kind: "domain", Mode: "direct", Enabled: true},
-		{Target: "47.0.0.0/8", Kind: "ip", Mode: "proxy", ProxyGroup: "PROXY", Enabled: true},
-		{Target: "47.117.0.0/16", Kind: "ip", Mode: "direct", Enabled: true},
+		{Target: "203.0.113.0/24", Kind: "ip", Mode: "proxy", ProxyGroup: "PROXY", Enabled: true},
+		{Target: "203.0.113.128/25", Kind: "ip", Mode: "direct", Enabled: true},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -76,8 +76,8 @@ func TestDomainRulesSortMostSpecificFirst(t *testing.T) {
 	if len(rules.DomainRules) != 4 ||
 		rules.DomainRules[0].Target != "z.example.com" ||
 		rules.DomainRules[1].Target != "example.com" ||
-		rules.DomainRules[2].Target != "47.117.0.0/16" ||
-		rules.DomainRules[3].Target != "47.0.0.0/8" {
+		rules.DomainRules[2].Target != "203.0.113.128/25" ||
+		rules.DomainRules[3].Target != "203.0.113.0/24" {
 		t.Fatalf("rule order = %+v", rules.DomainRules)
 	}
 }

@@ -59,7 +59,7 @@ func TestMergeTunnelExclusionsIncludesGatewayRoutedVPNSubnets(t *testing.T) {
 		network.Route{InterfaceID: "ovpn1", Prefix: "10.80.0.0/16", NextHop: "10.8.0.1"},
 		network.Route{InterfaceID: "ovpn1", Prefix: "10.31.0.0/16", NextHop: "10.8.0.1"},
 		network.Route{InterfaceID: "ovpn2", Prefix: "172.30.0.0/16", NextHop: "10.7.0.1"},
-		network.Route{InterfaceID: "ovpn2", Prefix: "47.117.73.188/32", NextHop: "10.7.0.1"},
+		network.Route{InterfaceID: "ovpn2", Prefix: "203.0.113.188/32", NextHop: "10.7.0.1"},
 		network.Route{InterfaceID: "ovpn2", Prefix: "0.0.0.0/1", NextHop: "10.7.0.1"},
 		network.Route{InterfaceID: "ovpn2", Prefix: "255.255.255.255/32", NextHop: "10.7.0.1"},
 		network.Route{InterfaceID: "flclash", Prefix: "10.80.0.0/16", NextHop: "198.18.0.2"},
@@ -67,7 +67,7 @@ func TestMergeTunnelExclusionsIncludesGatewayRoutedVPNSubnets(t *testing.T) {
 	)
 
 	got := mergeTunnelExclusions("192.168.30.0/24", snapshot)
-	for _, want := range []string{"192.168.30.0/24", "10.80.0.0/16", "10.31.0.0/16", "172.30.0.0/16", "47.117.73.188/32"} {
+	for _, want := range []string{"192.168.30.0/24", "10.80.0.0/16", "10.31.0.0/16", "172.30.0.0/16", "203.0.113.188/32"} {
 		if !strings.Contains("\n"+got+"\n", "\n"+want+"\n") {
 			t.Fatalf("missing VPN gateway route %s in %q", want, got)
 		}

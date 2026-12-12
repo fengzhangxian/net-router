@@ -362,21 +362,21 @@ func TestWifiModeStripsWiredPublicRuleExclusionsButKeepsVPNAndPrivate(t *testing
 		Wired:      "Ethernet",
 		Wifi:       "WLAN",
 		CompanyDNS: "192.168.30.1",
-		Exclusions: "47.0.0.0/9\n8.128.0.0/10\n10.80.0.0/16\n192.168.30.0/24\n100.66.1.0/24",
+		Exclusions: "198.51.100.0/24\n192.0.2.0/24\n10.80.0.0/16\n192.168.30.0/24\n100.66.1.0/24",
 		RouteRules: []RouteRule{
-			{ID: "wired-pub", Match: "47.0.0.0/9", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
-			{ID: "wired-pub-2", Match: "8.128.0.0/10", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+			{ID: "wired-pub", Match: "198.51.100.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+			{ID: "wired-pub-2", Match: "192.0.2.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
 			{ID: "wired-priv", Match: "192.168.0.0/16", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
 			{ID: "vpn-rule", Match: "10.80.0.0/16", Kind: "ip", TargetID: "vpn", TargetName: "OpenVPN", Enabled: true},
-			{ID: "vpn-pub", Match: "54.177.251.44/32", Kind: "ip", TargetID: "vpn", TargetName: "OpenVPN", Enabled: true},
+			{ID: "vpn-pub", Match: "203.0.113.44/32", Kind: "ip", TargetID: "vpn", TargetName: "OpenVPN", Enabled: true},
 		},
-		RulePrefixes: []string{"47.0.0.0/9", "8.128.0.0/10", "10.80.0.0/16", "54.177.251.44/32"},
+		RulePrefixes: []string{"198.51.100.0/24", "192.0.2.0/24", "10.80.0.0/16", "203.0.113.44/32"},
 	}
 	got, err := profileOptionsForMode(AppSettings{}, scheme, snapshot, base, "wifi")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(got.Exclusions, "47.0.0.0/9") || strings.Contains(got.Exclusions, "8.128.0.0/10") {
+	if strings.Contains(got.Exclusions, "198.51.100.0/24") || strings.Contains(got.Exclusions, "192.0.2.0/24") {
 		t.Fatalf("wired public exclusions leaked into wifi mode: %q", got.Exclusions)
 	}
 	for _, keep := range []string{"10.80.0.0/16", "192.168.30.0/24", "100.66.1.0/24"} {
@@ -384,10 +384,10 @@ func TestWifiModeStripsWiredPublicRuleExclusionsButKeepsVPNAndPrivate(t *testing
 			t.Fatalf("private/VPN exclusion %s was dropped in wifi mode: %q", keep, got.Exclusions)
 		}
 	}
-	if containsString(got.RulePrefixes, "47.0.0.0/9") || containsString(got.RulePrefixes, "8.128.0.0/10") {
+	if containsString(got.RulePrefixes, "198.51.100.0/24") || containsString(got.RulePrefixes, "192.0.2.0/24") {
 		t.Fatalf("wired public rule prefixes leaked into wifi mode: %v", got.RulePrefixes)
 	}
-	if !containsString(got.RulePrefixes, "54.177.251.44/32") || !containsString(got.RulePrefixes, "10.80.0.0/16") {
+	if !containsString(got.RulePrefixes, "203.0.113.44/32") || !containsString(got.RulePrefixes, "10.80.0.0/16") {
 		t.Fatalf("VPN rule prefixes were dropped in wifi mode: %v", got.RulePrefixes)
 	}
 	if len(got.RouteRules) != 2 || got.RouteRules[0].ID != "vpn-rule" || got.RouteRules[1].ID != "vpn-pub" {

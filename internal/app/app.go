@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"github.com/egoist/mygo"
@@ -252,7 +253,11 @@ type App struct {
 	// means use synchronizeSavedSchemeLocked.
 	ruleEditSync func(forceFetch, forceReload bool) (ConfigurationSyncResult, error)
 	// applyStatus covers every apply/save operation, not only rule drafts.
-	applyStatus ApplyStatusState
+	applyStatus          ApplyStatusState
+	updateState          UpdateUIState
+	updateCancel         context.CancelFunc
+	updateAPIURL         string
+	startupUpdateChecked bool
 }
 
 const (
@@ -265,6 +270,7 @@ const (
 	pageNetworkDiagnostics
 	pageDNS
 	pageSettings
+	pageAbout
 )
 
 type TopologyRow struct {
@@ -514,6 +520,10 @@ func (a *App) refresh() {
 				a.status = "网络状态已刷新；" + a.startupNote
 			} else {
 				a.status = "已刷新"
+			}
+			if a.win != nil && !a.startupUpdateChecked {
+				a.startupUpdateChecked = true
+				a.checkForUpdates(true)
 			}
 		})
 	}()

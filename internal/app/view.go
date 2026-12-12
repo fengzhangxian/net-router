@@ -180,6 +180,8 @@ func (a *App) pageBody(c *ui.Context, settingsIssues []settingsIssue) {
 		a.dnsPage(c)
 	case pageSettings:
 		a.settingsBodyWithIssues(c, settingsIssues)
+	case pageAbout:
+		a.aboutPage(c)
 	}
 }
 
@@ -1192,10 +1194,14 @@ func (a *App) settingsBackupAndHistoryCard(c *ui.Context, issues []settingsIssue
 }
 
 func (a *App) settingsAboutCard(c *ui.Context) {
-	cardIcon(c, iconInfo, "关于", "", func() {
+	cardIcon(c, iconInfo, "关于与更新", "", func() {
 		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "版本 "+Version+" · MyGo").FontSize(fontSmall).SingleLine().Shrink(0)
+			ui.Text(c, "版本 v"+Version+" · MyGo · "+OpenSourceLicense).FontSize(fontSmall).SingleLine().Shrink(0)
 			ui.Text(c, a.engine.Store.Root).FontSize(fontSmall).TextColor(muted).Grow(1).MinWidth(0).SingleLine().Tooltip(a.engine.Store.Root).Selectable()
+			ui.Button(c, "检查更新").Radius(9).OnClick(func() {
+				a.switchPage(pageAbout)
+				a.checkForUpdates(false)
+			})
 		})
 	})
 }

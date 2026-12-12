@@ -71,10 +71,10 @@ func TestResolveRouteRulesSupportsIPAndDomain(t *testing.T) {
 func TestDecideRoutePrefersLongestRuleAndShowsAdapter(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Routes = append(snapshot.Routes,
-		network.Route{InterfaceID: "wired", InterfaceName: "Ethernet", Prefix: "47.117.73.188/32", NextHop: "192.168.30.1", Metric: 1},
+		network.Route{InterfaceID: "wired", InterfaceName: "Ethernet", Prefix: "203.0.113.188/32", NextHop: "192.168.30.1", Metric: 1},
 	)
-	rules := []RouteRule{{Match: "47.0.0.0/8", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true}}
-	decisions, err := DecideRoute(snapshot, "47.117.73.188", rules, nil, nil)
+	rules := []RouteRule{{Match: "203.0.113.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true}}
+	decisions, err := DecideRoute(snapshot, "203.0.113.188", rules, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestDecideRoutePrefersLongestRuleAndShowsAdapter(t *testing.T) {
 		t.Fatalf("decisions=%+v", decisions)
 	}
 	decision := decisions[0]
-	if decision.Adapter != "Ethernet" || decision.Line == "" || decision.Prefix != "47.117.73.188/32" {
+	if decision.Adapter != "Ethernet" || decision.Line == "" || decision.Prefix != "203.0.113.188/32" {
 		t.Fatalf("decision=%+v", decision)
 	}
 	if !strings.Contains(decision.Reason, "访问规则") {
@@ -187,14 +187,14 @@ func TestDecideRouteUsesDomainProxyPolicy(t *testing.T) {
 func TestDecideRouteUsesMostSpecificDomainIPPolicy(t *testing.T) {
 	snapshot := fixture()
 	policy := RouteQueryPolicy{DomainRules: []DomainRule{
-		{Target: "47.0.0.0/8", Kind: "ip", Mode: "proxy", ProxyGroup: "默认代理", Enabled: true},
-		{Target: "47.117.0.0/16", Kind: "ip", Mode: "direct", Enabled: true},
+		{Target: "203.0.113.0/24", Kind: "ip", Mode: "proxy", ProxyGroup: "默认代理", Enabled: true},
+		{Target: "203.0.113.128/25", Kind: "ip", Mode: "direct", Enabled: true},
 	}}
-	decisions, err := DecideRouteWithPolicy(snapshot, "47.117.73.188", nil, policy, nil, nil)
+	decisions, err := DecideRouteWithPolicy(snapshot, "203.0.113.188", nil, policy, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decisions) != 1 || decisions[0].MatchedRule != "47.117.0.0/16" {
+	if len(decisions) != 1 || decisions[0].MatchedRule != "203.0.113.128/25" {
 		t.Fatalf("decisions=%+v", decisions)
 	}
 }
@@ -202,10 +202,10 @@ func TestDecideRouteUsesMostSpecificDomainIPPolicy(t *testing.T) {
 func TestTopologyConnectionEgressUsesActualDirectRoute(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Routes = append(snapshot.Routes,
-		network.Route{InterfaceID: "wired", InterfaceName: "Ethernet", Prefix: "47.117.0.0/16", NextHop: "192.168.30.1", Metric: 1},
+		network.Route{InterfaceID: "wired", InterfaceName: "Ethernet", Prefix: "203.0.113.0/24", NextHop: "192.168.30.1", Metric: 1},
 	)
 	connection := flClashConnection{Chains: []string{"DIRECT"}}
-	connection.Metadata.Destination = "47.117.73.188"
+	connection.Metadata.Destination = "203.0.113.188"
 	got := topologyConnectionEgress(connection, snapshot, "split", "公司线路", "个人热点")
 	if got != "公司线路" {
 		t.Fatalf("direct egress=%q", got)
