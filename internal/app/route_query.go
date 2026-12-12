@@ -276,12 +276,12 @@ func bestRouteForAddress(snapshot network.Snapshot, address netip.Addr) (network
 func lineName(adapter network.Adapter) string {
 	switch adapter.Kind {
 	case "Wi-Fi":
-		return "备用无线 / 代理"
+		return "无线线路"
 	case "Ethernet":
-		return "主有线"
+		return "有线线路"
 	default:
 		if network.IsTunnel(adapter) {
-			return "VPN / 代理虚拟线路"
+			return "VPN / 隧道线路"
 		}
 		return adapter.Kind
 	}

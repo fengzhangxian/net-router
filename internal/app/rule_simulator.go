@@ -40,9 +40,9 @@ func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Sna
 			simulateProcess(&result, dataRoot, input)
 		}
 	case "ip":
-		simulateIP(&result, dataRoot, scheme, snapshot, input)
+		simulateIP(&result, dataRoot, scheme, snapshot, settings, input)
 	default:
-		simulateDomain(&result, dataRoot, scheme, snapshot, input)
+		simulateDomain(&result, dataRoot, scheme, snapshot, settings, input)
 	}
 	// The simulation must describe the line that actually carries traffic,
 	// including the temporary wireless mode and pure-routing mode.
@@ -174,34 +174,36 @@ func simulateProcess(result *SimulationResult, dataRoot, input string) {
 	}
 }
 
-func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, input string) {
+func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, input string) {
 	domain := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimPrefix(input, "*."), "."), "."))
-	policy, _ := (RoutingPolicyStore{Root: dataRoot}).Load()
-	for _, rule := range policy.DomainRules {
-		if !rule.Enabled || rule.Kind != "domain" {
-			continue
-		}
-		target := strings.ToLower(strings.Trim(strings.TrimPrefix(rule.Target, "."), "."))
-		result.Steps = append(result.Steps, "检查域名规则："+rule.Target)
-		if domain != target && !strings.HasSuffix(domain, "."+target) {
-			continue
-		}
-		result.Matched = "DOMAIN-SUFFIX," + rule.Target
-		result.Line = "直连"
-		if rule.Mode == "proxy" {
-			result.Line = "FlClash 代理"
-			result.ProxyGroup = rule.ProxyGroup
-			if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
-				result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+	if !settings.ProxyCoreDisabled {
+		policy, _ := (RoutingPolicyStore{Root: dataRoot}).Load()
+		for _, rule := range policy.DomainRules {
+			if !rule.Enabled || rule.Kind != "domain" {
+				continue
 			}
-		}
-		return
-	}
-	for _, rule := range policy.DirectDomains {
-		if matchesDomain(domain, rule) {
-			result.Matched = "DOMAIN-SUFFIX," + rule + ",DIRECT"
+			target := strings.ToLower(strings.Trim(strings.TrimPrefix(rule.Target, "."), "."))
+			result.Steps = append(result.Steps, "检查域名规则："+rule.Target)
+			if domain != target && !strings.HasSuffix(domain, "."+target) {
+				continue
+			}
+			result.Matched = "DOMAIN-SUFFIX," + rule.Target
 			result.Line = "直连"
+			if rule.Mode == "proxy" {
+				result.Line = "FlClash 代理"
+				result.ProxyGroup = rule.ProxyGroup
+				if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
+					result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+				}
+			}
 			return
+		}
+		for _, rule := range policy.DirectDomains {
+			if matchesDomain(domain, rule) {
+				result.Matched = "DOMAIN-SUFFIX," + rule + ",DIRECT"
+				result.Line = "直连"
+				return
+			}
 		}
 	}
 	rules, rulesErr := (RouteRuleStore{Root: dataRoot}).Load()
@@ -222,7 +224,7 @@ func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopSch
 	}
 }
 
-func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, input string) {
+func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, input string) {
 	address, err := netip.ParseAddr(input)
 	if err != nil {
 		if prefix, prefixErr := netip.ParsePrefix(input); prefixErr == nil {
@@ -232,25 +234,27 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 			return
 		}
 	}
-	policy, _ := (RoutingPolicyStore{Root: dataRoot}).Load()
-	for _, rule := range policy.DomainRules {
-		if !rule.Enabled || rule.Kind != "ip" {
-			continue
-		}
-		prefix, parseErr := netip.ParsePrefix(rule.Target)
-		if parseErr != nil || !prefix.Contains(address) {
-			continue
-		}
-		result.Matched = "IP-CIDR," + rule.Target
-		result.Line = "直连"
-		if rule.Mode == "proxy" {
-			result.Line = "FlClash 代理"
-			result.ProxyGroup = rule.ProxyGroup
-			if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
-				result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+	if !settings.ProxyCoreDisabled {
+		policy, _ := (RoutingPolicyStore{Root: dataRoot}).Load()
+		for _, rule := range policy.DomainRules {
+			if !rule.Enabled || rule.Kind != "ip" {
+				continue
 			}
+			prefix, parseErr := netip.ParsePrefix(rule.Target)
+			if parseErr != nil || !prefix.Contains(address) {
+				continue
+			}
+			result.Matched = "IP-CIDR," + rule.Target
+			result.Line = "直连"
+			if rule.Mode == "proxy" {
+				result.Line = "FlClash 代理"
+				result.ProxyGroup = rule.ProxyGroup
+				if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
+					result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+				}
+			}
+			return
 		}
-		return
 	}
 	rules, rulesErr := (RouteRuleStore{Root: dataRoot}).Load()
 	if rulesErr != nil {
@@ -304,11 +308,16 @@ func (a *App) runSimulation() {
 		return
 	}
 	scheme, err := a.schemeStore.Load()
-	if err != nil || scheme == nil {
-		a.status = "请先保存并应用网络方案"
-		return
+	var saved DesktopScheme
+	if err == nil && scheme != nil {
+		saved = *scheme
+	} else {
+		saved = a.baselineSchemeFromSnapshot(a.snapshot)
+		if saved.WiredID == "" && saved.WifiID == "" {
+			a.status = "未检测到可用物理网卡，请先连接网络后重试"
+			return
+		}
 	}
-	saved := *scheme
 	kind := a.simulationKind
 	a.simulationRunning = true
 	a.status = "正在模拟规则…"

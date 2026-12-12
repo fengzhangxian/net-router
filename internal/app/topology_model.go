@@ -115,6 +115,8 @@ type TopologyWorkbenchState struct {
 	TracePendingInput  string
 	TraceResult        *SimulationResult
 	DrawerFilter       string
+	DrawerRenameID     string
+	DrawerRenameText   string
 	QuickRuleInput     string
 	QuickRuleMode      string // "proxy", "direct", or adapter ID
 	Draft              TopologyDraft
@@ -138,18 +140,18 @@ type topoGraphCacheKey struct {
 	schemeMode       string
 	schemeWired      string
 	schemeWifi       string
+	schemeEgress     string
 	schemeEnabled    bool
 	schemeAutoAdapt  bool
 	wiredDisplay     string
 	wifiDisplay      string
+	adapterNamesRev  uint64
 	proxyDisabled    bool
 	autoFallback     bool
 	probeProbedAt    int64
 	probeCtrlOK      bool
 	probeExe         string
-	wiredDown        bool
-	wifiDown         bool
-	upstreamOnly     bool
+	gatewayStamp     uint64
 	programsLen      int
 	domainsLen       int
 	routeRulesLen    int
@@ -208,6 +210,7 @@ type FlowVPNNode struct {
 	ID          string
 	NodeID      string
 	Name        string
+	DisplayName string
 	IPv4        string
 	RouteCount  int
 	SampleCIDRs []string
@@ -265,8 +268,9 @@ type FlowGraph struct {
 	PersistedMode      string
 	FallbackReason     string
 	WifiAutoFailover   bool
-	ProxyEnabled       bool
-	ProxyOnline        bool
+	ProxyFeatureEnabled bool
+	ProxyEnabled        bool
+	ProxyOnline         bool
 	ProxyStatusLabel   string
 	ProxyTrafficBPS    float64
 	ProxyUplinkNICID   string
@@ -306,7 +310,6 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		baseScheme = *a.scheme
 	}
 
-	wiredDown, wifiDown, upstreamOnly := a.lineGateways.unavailableDetail(snapshot, baseScheme)
 	var draftProxyOff int8 = -1
 	if a.topo.Draft.ProxyCoreDisabled != nil {
 		if *a.topo.Draft.ProxyCoreDisabled {
@@ -320,6 +323,13 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		traceResInput = a.topo.TraceResult.Input
 		traceResLine = a.topo.TraceResult.Line + "|" + a.topo.TraceResult.Adapter
 	}
+	var egressKeyBuf strings.Builder
+	for i, pref := range baseScheme.DefaultEgress {
+		if i > 0 {
+			egressKeyBuf.WriteByte(',')
+		}
+		egressKeyBuf.WriteString(pref.ID)
+	}
 	cacheKey := topoGraphCacheKey{
 		lastRefresh:      a.lastRefresh,
 		adaptersLen:      len(snapshot.Adapters),
@@ -328,18 +338,18 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		schemeMode:       baseScheme.Mode,
 		schemeWired:      baseScheme.WiredID + "|" + baseScheme.WiredName,
 		schemeWifi:       baseScheme.WifiID + "|" + baseScheme.WifiName,
+		schemeEgress:     egressKeyBuf.String(),
 		schemeEnabled:    baseScheme.Enabled,
 		schemeAutoAdapt:  baseScheme.AutoAdaptNICs,
 		wiredDisplay:     a.wiredDisplayName,
 		wifiDisplay:      a.wifiDisplayName,
+		adapterNamesRev:  a.adapterNamesRev,
 		proxyDisabled:    settings.ProxyCoreDisabled,
 		autoFallback:     settings.AutoFallback,
 		probeProbedAt:    a.envProbe.ProbedAt.UnixNano(),
 		probeCtrlOK:      a.envProbe.ControllerOK,
 		probeExe:         a.envProbe.ExecutablePath,
-		wiredDown:        wiredDown,
-		wifiDown:         wifiDown,
-		upstreamOnly:     upstreamOnly,
+		gatewayStamp:     a.lineGateways.stateStamp(),
 		programsLen:      len(a.programs),
 		domainsLen:       len(a.domainRules),
 		routeRulesLen:    len(a.routeRules),
@@ -403,14 +413,14 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		}
 	}
 
-	wiredDown, wifiDown, upstreamOnly = a.lineGateways.unavailableDetail(snapshot, workingScheme)
+	wiredDown, wifiDown, upstreamOnly := a.lineGateways.unavailableDetail(snapshot, workingScheme)
 	controllerOK := a.envProbe.ControllerOK || tunnel.State == ProxyTunnelOnline
 	effectiveMode, fallbackReason := resolveEffectiveModeInMemory(workingScheme, snapshot, settings, tunnel, controllerOK, wiredDown, wifiDown)
 	if upstreamOnly {
 		if wiredDown && effectiveMode == "wifi" {
-			fallbackReason = "有线线路无法连通外网，使用无线线路"
+			fallbackReason = primaryFailoverReason(snapshot, workingScheme, true, true)
 		} else if wifiDown && effectiveMode == "split" {
-			fallbackReason = "备用无线线路无法连通外网，代理临时改走主线路"
+			fallbackReason = secondaryFailoverReason(snapshot, workingScheme, settings, true)
 		}
 	}
 	effectiveScheme := workingScheme
@@ -422,15 +432,16 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	proxyActiveFlow := proxyEnabled && proxyOnline && effectiveMode != "wired"
 
 	g := FlowGraph{
-		Environment:        env,
-		EffectiveMode:      effectiveMode,
-		PersistedMode:      workingScheme.Mode,
-		FallbackReason:     fallbackReason,
-		WifiAutoFailover:   wifiDown && !wiredDown && effectiveMode == "split" && workingScheme.WifiID != "" && workingScheme.WifiID != workingScheme.WiredID,
-		ProxyEnabled:       proxyEnabled,
-		ProxyOnline:        proxyOnline,
-		ProxyStatusLabel:   env.ProxyLabel,
-		TraceHighlightNode: make(map[string]bool),
+		Environment:         env,
+		EffectiveMode:       effectiveMode,
+		PersistedMode:       workingScheme.Mode,
+		FallbackReason:      fallbackReason,
+		WifiAutoFailover:    wifiDown && !wiredDown && effectiveMode == "split" && workingScheme.WifiID != "" && workingScheme.WifiID != workingScheme.WiredID,
+		ProxyFeatureEnabled: !settings.ProxyCoreDisabled,
+		ProxyEnabled:        proxyEnabled,
+		ProxyOnline:         proxyOnline,
+		ProxyStatusLabel:    env.ProxyLabel,
+		TraceHighlightNode:  make(map[string]bool),
 	}
 
 	// Determine Direct NIC and Proxy Uplink NIC.
@@ -441,7 +452,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		directID, directName = effectiveScheme.WifiID, effectiveScheme.WifiName
 	}
 	g.DirectNICID = directID
-	g.DirectNICName = a.displayAdapterName(directName)
+	g.DirectNICName = a.topologyAdapterLabelByID(directID, directName)
 
 	proxyUplinkID, proxyUplinkName, _ := splitProxyAdapter(effectiveScheme, snapshot)
 	if effectiveMode == "wifi" && effectiveScheme.WifiID != "" {
@@ -451,7 +462,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		proxyUplinkID, proxyUplinkName = directID, directName
 	}
 	g.ProxyUplinkNICID = proxyUplinkID
-	g.ProxyUplinkName = a.displayAdapterName(proxyUplinkName)
+	g.ProxyUplinkName = a.topologyAdapterLabelByID(proxyUplinkID, proxyUplinkName)
 
 	// Collect physical NICs (Column 3), ordered by role & health.
 	var nics []FlowNICNode
@@ -508,7 +519,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			ID:            ad.ID,
 			NodeID:        topoNodeNICPref + ad.ID,
 			Name:          ad.Name,
-			DisplayName:   a.displayAdapterName(ad.Name),
+			DisplayName:   a.topologyAdapterLabelByID(ad.ID, ad.Name),
 			KindLabel:     kindLabel,
 			IPv4:          ipText,
 			Gateway:       gwText,
@@ -523,7 +534,33 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			IsSecondary:   isSecondary,
 		})
 	}
+	// Order physical NICs by explicit DefaultEgress priority when configured,
+	// falling back to live role & usability ranking for all 4 physical layouts.
+	egressOrderRank := make(map[string]int)
+	if len(workingScheme.DefaultEgress) > 0 {
+		for idx, pref := range EffectiveEgressOrder(snapshot, workingScheme.DefaultEgress) {
+			egressOrderRank[pref.ID] = idx
+		}
+	}
 	sort.SliceStable(nics, func(i, j int) bool {
+		if a.topo.Draft.PrimaryNICID != "" {
+			if nics[i].ID == a.topo.Draft.PrimaryNICID && nics[j].ID != a.topo.Draft.PrimaryNICID {
+				return true
+			}
+			if nics[j].ID == a.topo.Draft.PrimaryNICID && nics[i].ID != a.topo.Draft.PrimaryNICID {
+				return false
+			}
+		}
+		if len(egressOrderRank) > 0 {
+			ri, oki := egressOrderRank[nics[i].ID]
+			rj, okj := egressOrderRank[nics[j].ID]
+			if oki && okj && ri != rj {
+				return ri < rj
+			}
+			if oki != okj {
+				return oki
+			}
+		}
 		rank := func(n FlowNICNode) int {
 			if n.IsPrimary {
 				return 0
@@ -591,6 +628,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			ID:          ad.ID,
 			NodeID:      topoNodeVPNPref + ad.ID,
 			Name:        ad.Name,
+			DisplayName: a.topologyAdapterLabelByID(ad.ID, ad.Name),
 			IPv4:        ipText,
 			RouteCount:  len(cidrs),
 			SampleCIDRs: sample,
@@ -673,7 +711,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		for _, vpn := range g.VPNs {
 			if (targetID != "" && vpn.ID == targetID) || (targetName != "" && strings.EqualFold(vpn.Name, targetName)) {
 				resolvedVPN = vpn.NodeID
-				resolvedVPNName = vpn.Name
+				resolvedVPNName = fallbackText(vpn.DisplayName, vpn.Name)
 				break
 			}
 		}
@@ -683,7 +721,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		} else if targetID != "" && targetID != directID {
 			if ad, err := snapshot.Adapter(targetID); err == nil && isPhysicalAdapter(ad) {
 				targetNode = topoNodeNICPref + ad.ID
-				targetText = a.displayAdapterName(ad.Name)
+				targetText = a.topologyAdapterLabelByID(ad.ID, ad.Name)
 			}
 		}
 		g.DomainAndRuleChips = append(g.DomainAndRuleChips, FlowChip{
@@ -1205,6 +1243,28 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 
 // applyTopologyDraft commits all staged drag-and-drop policy changes atomically
 // and synchronizes the live Windows routes & proxy core in one pass.
+// topologyAdapterLabel prefers the real OS adapter name (e.g. "以太网", "WLAN")
+// over generic legacy slot names ("主线路", "无线线路", "备用线路") so multi-NIC
+// topologies always distinguish every physical NIC clearly.
+func (a *App) topologyAdapterLabel(actual string) string {
+	actual = strings.TrimSpace(actual)
+	if actual == "" {
+		return ""
+	}
+	custom := strings.TrimSpace(a.displayAdapterName(actual))
+	if isGenericLegacySlotLabel(custom) {
+		return actual
+	}
+	return custom
+}
+
+func (a *App) topologyAdapterLabelByID(id, actual string) string {
+	if custom := a.adapterCustomName(id); custom != "" {
+		return custom
+	}
+	return a.topologyAdapterLabel(actual)
+}
+
 func (a *App) applyTopologyDraft() {
 	if a.busy || !a.topo.Draft.Dirty() {
 		return
@@ -1265,6 +1325,9 @@ func (a *App) applyTopologyDraft() {
 			a.wired = ad.Name
 			if a.wifi == ad.Name {
 				a.wifi = oldWired
+			}
+			if ed := a.ensureEgressEditor(); ed != nil {
+				_ = ed.SetPhysicalPrimary(a.snapshot, ad.ID, ad.Name)
 			}
 			a.manualSingleNIC = a.wifi == "" || a.wifi == a.wired
 			a.syncAdapterChoices()

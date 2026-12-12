@@ -81,12 +81,33 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	} else {
 		resolved := resolveSchemeAdapters(*scheme, snapshot)
 		resolvedScheme = &resolved
-		add("网络方案", "ok", fmt.Sprintf("%s · %s", resolved.Name, resolved.Mode))
-		if resolved.WiredID != "" {
-			checkAdapter(&report, snapshot, "主线路", resolved.WiredID)
+		schemeSummary := fmt.Sprintf("%s · %s", resolved.Name, resolved.Mode)
+		if settings.ProxyCoreDisabled {
+			schemeSummary = fmt.Sprintf("%s · 系统路由", fallbackText(resolved.Name, "通用网络路由"))
 		}
-		if resolved.WifiID != "" && resolved.WifiID != resolved.WiredID && hasPhysicalWifiAdapter(snapshot, resolved) {
-			checkAdapter(&report, snapshot, "备用无线", resolved.WifiID)
+		add("网络方案", "ok", schemeSummary)
+		if resolved.WiredID != "" {
+			checkAdapterWithSettings(&report, snapshot, settings, "主线路", resolved.WiredID)
+		}
+		if resolved.WifiID != "" && resolved.WifiID != resolved.WiredID {
+			if secAd, secErr := snapshot.Adapter(resolved.WifiID); secErr == nil {
+				label := "备用线路"
+				if secAd.Kind == "Wi-Fi" {
+					label = "备用无线"
+				}
+				if adapterCarriesTraffic(snapshot, resolved.WiredID) && !secAd.Up {
+					report.Items = append(report.Items, DiagnosticItem{
+						Name: label, Status: "info", Detail: diagnosticAdapterLabel(settings, secAd) + " 未连接（备用待机）",
+					})
+				} else {
+					checkAdapterWithSettings(&report, snapshot, settings, label, resolved.WifiID)
+				}
+			} else if hasPhysicalWifiAdapter(snapshot, resolved) {
+				checkAdapterWithSettings(&report, snapshot, settings, "备用无线", resolved.WifiID)
+			}
+		}
+		if extraTotal, extraOnline := countExtraPhysicalAdapters(snapshot, resolved); extraTotal > 0 {
+			add("扩展备用网卡", "info", fmt.Sprintf("共 %d 块（%d 块已联网，%d 块待机）", extraTotal, extraOnline, extraTotal-extraOnline))
 		}
 	}
 	checkIPv6(&report, dataRoot, snapshot, resolvedScheme, settings)
@@ -114,14 +135,48 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	return report
 }
 
+func countExtraPhysicalAdapters(snapshot network.Snapshot, resolved DesktopScheme) (total, online int) {
+	seen := map[string]bool{}
+	if resolved.WiredID != "" {
+		seen[resolved.WiredID] = true
+	}
+	if resolved.WifiID != "" {
+		seen[resolved.WifiID] = true
+	}
+	for _, ad := range snapshot.Adapters {
+		if !isPhysicalAdapter(ad) || seen[ad.ID] {
+			continue
+		}
+		seen[ad.ID] = true
+		total++
+		if ad.Up && egressHasDefaultRoute(snapshot, ad.ID) {
+			online++
+		}
+	}
+	return total, online
+}
+
+func diagnosticAdapterLabel(settings AppSettings, adapter network.Adapter) string {
+	label := settings.AdapterLabel(adapter.ID, adapter.Name)
+	if label != "" && label != adapter.Name {
+		return fmt.Sprintf("%s（%s）", label, adapter.Name)
+	}
+	return adapter.Name
+}
+
 func checkAdapter(report *DiagnosticReport, snapshot network.Snapshot, label, id string) {
+	checkAdapterWithSettings(report, snapshot, AppSettings{}, label, id)
+}
+
+func checkAdapterWithSettings(report *DiagnosticReport, snapshot network.Snapshot, settings AppSettings, label, id string) {
 	adapter, err := snapshot.Adapter(id)
 	if err != nil {
 		report.Items = append(report.Items, DiagnosticItem{Name: label, Status: "error", Detail: "网卡不存在"})
 		return
 	}
+	adLabel := diagnosticAdapterLabel(settings, adapter)
 	if !adapter.Up {
-		report.Items = append(report.Items, DiagnosticItem{Name: label, Status: "error", Detail: adapter.Name + " 未连接"})
+		report.Items = append(report.Items, DiagnosticItem{Name: label, Status: "error", Detail: adLabel + " 未连接"})
 		return
 	}
 	gateway := ""
@@ -132,11 +187,11 @@ func checkAdapter(report *DiagnosticReport, snapshot network.Snapshot, label, id
 		}
 	}
 	if gateway == "" {
-		report.Items = append(report.Items, DiagnosticItem{Name: label, Status: "error", Detail: adapter.Name + " 没有 IPv4 默认网关"})
+		report.Items = append(report.Items, DiagnosticItem{Name: label, Status: "error", Detail: adLabel + " 没有 IPv4 默认网关"})
 		return
 	}
 	report.Items = append(report.Items, DiagnosticItem{Name: label, Status: "ok",
-		Detail: fmt.Sprintf("%s · 网关 %s · 跃点 %d · MTU %d", adapter.Name, gateway, adapter.Metric, adapter.MTU)})
+		Detail: fmt.Sprintf("%s · 网关 %s · 跃点 %d · MTU %d", adLabel, gateway, adapter.Metric, adapter.MTU)})
 }
 
 func checkIPv6(report *DiagnosticReport, dataRoot string, snapshot network.Snapshot, scheme *DesktopScheme, settings AppSettings) {
@@ -162,6 +217,10 @@ func checkIPv6(report *DiagnosticReport, dataRoot string, snapshot network.Snaps
 		} else {
 			report.Items = append(report.Items, DiagnosticItem{Name: "IPv6 默认路由", Status: "error", Detail: "分流模式存在 IPv6 直连风险：" + detail})
 		}
+		return
+	}
+	if settings.ProxyCoreDisabled {
+		report.Items = append(report.Items, DiagnosticItem{Name: "IPv6 出口", Status: "info", Detail: "纯路由模式直连正常：" + detail})
 		return
 	}
 	report.Items = append(report.Items, DiagnosticItem{Name: "IPv6 出口", Status: "warn", Detail: "存在 IPv6 直连风险（仅依据路由表）：" + detail})
@@ -554,9 +613,9 @@ func (a *App) runSpeedProbe() {
 					items = append(items, item)
 				}
 			}
-			items = append(items, speedProbeItem("系统路由测速", direct))
+			items = append(items, speedProbeItem("系统路由测速", direct, settings.ProxyCoreDisabled))
 			if includeProxy {
-				items = append(items, speedProbeItem("显式代理测速", proxy))
+				items = append(items, speedProbeItem("显式代理测速", proxy, false))
 				a.status = "两条路径测速完成（结果见网络诊断）"
 			} else {
 				a.status = "系统路由测速完成（结果见网络诊断）"
@@ -571,7 +630,7 @@ func (a *App) runSpeedProbe() {
 	}()
 }
 
-func speedProbeItem(name string, probe SpeedProbe) DiagnosticItem {
+func speedProbeItem(name string, probe SpeedProbe, proxyDisabled bool) DiagnosticItem {
 	if probe.Error != "" {
 		return DiagnosticItem{Name: name, Status: "warn", Detail: probe.Error}
 	}
@@ -580,7 +639,11 @@ func speedProbeItem(name string, probe SpeedProbe) DiagnosticItem {
 	}
 	detail := fmt.Sprintf("%.2f MB/s · %d 字节 · %s", probe.BytesPerS/1024/1024, probe.Bytes, probe.Elapsed)
 	if name == "系统路由测速" {
-		detail += "（无显式 HTTP 代理；系统路由可能仍经过 TUN）"
+		if proxyDisabled {
+			detail += "（系统路由直连）"
+		} else {
+			detail += "（无显式 HTTP 代理；系统路由可能仍经过 TUN）"
+		}
 	} else {
 		detail += "（通过控制器当前 mixed-port）"
 	}

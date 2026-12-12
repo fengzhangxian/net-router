@@ -178,7 +178,7 @@ func TestAdaptiveUIEnvBadgesAndAutoDetectAction(t *testing.T) {
 	}
 }
 
-func TestDetectNetworkTopologyDoesNotInvertUnpluggedEthernet(t *testing.T) {
+func TestDetectNetworkTopologyPrefersOnlineWifiOverUnpluggedEthernetAndHonorsSavedOrder(t *testing.T) {
 	snap := network.Snapshot{
 		Adapters: []network.Adapter{
 			{ID: "eth-1", Name: "Ethernet", Kind: "Ethernet", Up: false, Metric: 25},
@@ -188,15 +188,29 @@ func TestDetectNetworkTopologyDoesNotInvertUnpluggedEthernet(t *testing.T) {
 			{InterfaceID: "wifi-1", Prefix: "0.0.0.0/0", NextHop: "192.168.1.1", Metric: 0},
 		},
 	}
+	// Fresh detection (no saved user priority): online Wi-Fi is recommended as Primary
+	// rather than forcing an unplugged Ethernet port ahead of it.
 	topo := DetectNetworkTopology(snap)
 	if topo.Kind != EnvTopologyDualNIC {
 		t.Fatalf("expected EnvTopologyDualNIC, got %s", topo.Kind)
 	}
-	if topo.Primary.ID != "eth-1" || topo.PrimaryActive {
-		t.Fatalf("unplugged Ethernet must remain Primary (inactive), got %+v", topo)
+	if topo.Primary.ID != "wifi-1" || !topo.PrimaryActive {
+		t.Fatalf("connected Wi-Fi should be recommended Primary when Ethernet is unplugged, got %+v", topo)
 	}
-	if topo.Secondary.ID != "wifi-1" || !topo.SecondaryActive {
-		t.Fatalf("connected Wi-Fi must remain Secondary (active), got %+v", topo)
+	if topo.Secondary.ID != "eth-1" || topo.SecondaryActive {
+		t.Fatalf("unplugged Ethernet should be Secondary (inactive), got %+v", topo)
+	}
+	// When the user explicitly saved Ethernet #1 > Wi-Fi #2, unplugging Ethernet
+	// keeps Ethernet as #1 (inactive) and falls back to Wi-Fi #2 without inverting.
+	savedOrder := DesktopScheme{
+		Mode: "split", Enabled: true,
+		WiredID: "eth-1", WiredName: "Ethernet",
+		WifiID: "wifi-1", WifiName: "WLAN",
+		DefaultEgress: []EgressPreference{{ID: "eth-1", Name: "Ethernet"}, {ID: "wifi-1", Name: "WLAN"}},
+	}
+	resolved := resolveSchemeAdapters(savedOrder, snap)
+	if resolved.WiredID != "eth-1" || resolved.WifiID != "wifi-1" {
+		t.Fatalf("explicit user priority order was inverted when Ethernet unplugged: %+v", resolved)
 	}
 }
 

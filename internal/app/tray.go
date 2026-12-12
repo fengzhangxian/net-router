@@ -74,21 +74,44 @@ func (a *App) newTrayMenu() *mygo.Menu {
 		a.switchPage(pageSettings)
 		a.showWindow()
 	}}
-	menu := mygo.NewMenu([]*mygo.MenuItem{
+	items := []*mygo.MenuItem{
 		{Label: "显示 Net Router", Click: func(*mygo.MenuItem, *mygo.Window) { a.showWindow() }},
 		{Label: "刷新网络状态", Click: func(*mygo.MenuItem, *mygo.Window) { a.refresh() }},
 		{Type: mygo.MenuItemSeparator},
-		{Label: "切换为智能分流", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyAndSaveScheme() }},
-		{Label: "主线路优先", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyWiredMode() }},
-		{Type: mygo.MenuItemSeparator}, a.startupItem, a.ipv6GuardItem,
-		{Type: mygo.MenuItemSeparator},
-		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { a.quit() }},
-	})
+	}
+	if a.proxyCoreDisabled {
+		items = append(items,
+			&mygo.MenuItem{Label: "应用当前路由方案", Click: func(*mygo.MenuItem, *mygo.Window) { a.applySettingsNICOrder() }},
+			&mygo.MenuItem{Label: "快速配置向导", Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.openOnboardingWizard(true)
+				a.showWindow()
+			}},
+		)
+	} else {
+		items = append(items,
+			&mygo.MenuItem{Label: "切换为智能分流", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyAndSaveScheme() }},
+			&mygo.MenuItem{Label: "主线路优先", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyWiredMode() }},
+		)
+	}
+	items = append(items, &mygo.MenuItem{Type: mygo.MenuItemSeparator}, a.startupItem)
+	if !a.proxyCoreDisabled {
+		items = append(items, a.ipv6GuardItem)
+	}
+	items = append(items,
+		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
+		&mygo.MenuItem{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { a.quit() }},
+	)
+	menu := mygo.NewMenu(items)
 	a.trayMenu = menu
+	a.trayMenuProxyDisabled = a.proxyCoreDisabled
 	return menu
 }
 
 func (a *App) syncStartupMenu() {
+	if a.tray != nil && a.trayMenuProxyDisabled != a.proxyCoreDisabled {
+		a.tray.SetMenu(a.newTrayMenu())
+		return
+	}
 	if a.startupItem == nil {
 		return
 	}
@@ -140,6 +163,16 @@ func (a *App) toggleStartupFromTray() {
 		s := *a.scheme
 		schemeCopy = &s
 	}
+	// Pre-build a fallback candidate on the UI thread (read-only snapshot) so
+	// the background goroutine never mutates UI fields outside postUI and only
+	// persists the scheme AFTER startup.SetEnabled(true) succeeds.
+	var fallbackCandidate *DesktopScheme
+	if schemeCopy == nil || !schemeCopy.Enabled {
+		candidate := a.baselineSchemeFromSnapshot(a.snapshot)
+		if candidate.WiredID != "" || candidate.WifiID != "" {
+			fallbackCandidate = &candidate
+		}
+	}
 	dataRoot := a.engine.Store.Root
 	startup := a.startup
 	a.status = "正在读取开机启动状态…"
@@ -161,7 +194,36 @@ func (a *App) toggleStartupFromTray() {
 			})
 			return
 		}
-		a.applyStartupLocked(startup, !current, schemeCopy, dataRoot, releaseStartupLock)
+		targetEnabled := !current
+		autoCreate := false
+		if targetEnabled && (schemeCopy == nil || !schemeCopy.Enabled) {
+			if fallbackCandidate == nil && a.engine.Net != nil {
+				if fresh, snapErr := a.engine.Net.Snapshot(); snapErr == nil {
+					order := RecommendedPhysicalOrder(fresh)
+					if len(order) > 0 {
+						s := a.buildSchemeFromOrder(fresh, order, false)
+						fallbackCandidate = &s
+					}
+				}
+			}
+			if fallbackCandidate == nil {
+				a.postUI(func() {
+					a.startupEnabled = false
+					if a.startupItem != nil {
+						a.startupItem.SetChecked(false)
+					}
+					a.status = "未检测到可用物理网卡，请先连接网络或运行配置向导"
+					a.syncStartupMenu()
+					if a.win != nil {
+						a.win.Invalidate()
+					}
+				})
+				return
+			}
+			schemeCopy = fallbackCandidate
+			autoCreate = true
+		}
+		a.applyStartupLocked(startup, targetEnabled, schemeCopy, dataRoot, releaseStartupLock, autoCreate)
 	}
 	if a.win == nil {
 		run()
@@ -186,18 +248,6 @@ func (a *App) setStartup(enabled bool) {
 		}
 		return
 	}
-	if enabled && (a.scheme == nil || !a.scheme.Enabled) {
-		a.startupEnabled = false
-		if a.startupItem != nil {
-			a.startupItem.SetChecked(false)
-		}
-		a.status = "请先保存并应用网络方案"
-		a.syncStartupMenu()
-		if a.win != nil {
-			a.win.Invalidate()
-		}
-		return
-	}
 	if !a.startupMu.TryLock() {
 		a.status = "后台正在同步网络，请稍后设置开机启动"
 		a.syncStartupMenu()
@@ -207,9 +257,16 @@ func (a *App) setStartup(enabled bool) {
 		return
 	}
 	var schemeCopy *DesktopScheme
-	if a.scheme != nil {
+	autoCreateScheme := false
+	if a.scheme != nil && a.scheme.Enabled {
 		s := *a.scheme
 		schemeCopy = &s
+	} else if enabled {
+		candidate := a.baselineSchemeFromSnapshot(a.snapshot)
+		if candidate.WiredID != "" || candidate.WifiID != "" {
+			schemeCopy = &candidate
+			autoCreateScheme = true
+		}
 	}
 	dataRoot := a.engine.Store.Root
 	startup := a.startup
@@ -221,7 +278,17 @@ func (a *App) setStartup(enabled bool) {
 		var unlockOnce sync.Once
 		releaseStartupLock := func() { unlockOnce.Do(func() { a.startupMu.Unlock() }) }
 		defer releaseStartupLock()
-		a.applyStartupLocked(startup, enabled, schemeCopy, dataRoot, releaseStartupLock)
+		if enabled && schemeCopy == nil && a.engine.Net != nil {
+			if fresh, snapErr := a.engine.Net.Snapshot(); snapErr == nil {
+				order := RecommendedPhysicalOrder(fresh)
+				if len(order) > 0 {
+					s := a.buildSchemeFromOrder(fresh, order, false)
+					schemeCopy = &s
+					autoCreateScheme = true
+				}
+			}
+		}
+		a.applyStartupLocked(startup, enabled, schemeCopy, dataRoot, releaseStartupLock, autoCreateScheme)
 	}
 	if a.win == nil {
 		run()
@@ -230,14 +297,14 @@ func (a *App) setStartup(enabled bool) {
 	go run()
 }
 
-func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *DesktopScheme, dataRoot string, releaseStartupLock func()) {
+func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *DesktopScheme, dataRoot string, releaseStartupLock func(), autoCreateScheme bool) {
 	if enabled && (schemeCopy == nil || !schemeCopy.Enabled) {
 		a.postUI(func() {
 			a.startupEnabled = false
 			if a.startupItem != nil {
 				a.startupItem.SetChecked(false)
 			}
-			a.status = "请先保存并应用网络方案"
+			a.status = "未检测到可用物理网卡，请先连接网络或运行配置向导"
 			a.syncStartupMenu()
 			if a.win != nil {
 				a.win.Invalidate()
@@ -247,13 +314,30 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 	}
 	err := startup.SetEnabled(enabled)
 	if errors.Is(err, ErrElevationRequired) {
-		flag := "--remove-startup"
-		if enabled {
-			flag = "--install-startup"
+		if releaseStartupLock != nil {
+			releaseStartupLock()
 		}
-		startErr := requestElevationArgs(flag, "--data-dir", dataRoot)
+		args := []string{"--elevated", "--data-dir", dataRoot}
+		if enabled {
+			if autoCreateScheme && schemeCopy != nil {
+				candidate := *schemeCopy
+				candidate.StartOnLogin = false
+				if a.networkRunner != nil {
+					_ = a.networkRunner.Do("保存基础网络方案", func() error { return a.schemeStore.Save(candidate) })
+				} else {
+					_ = a.schemeStore.Save(candidate)
+				}
+				args = append(args, "--force-apply", "--install-startup")
+			} else {
+				args = append(args, "--install-startup")
+			}
+		} else {
+			args = append(args, "--remove-startup")
+		}
+		startErr := requestElevationArgs(args...)
 		a.postUI(func() {
 			if startErr != nil {
+				a.startupEnabled = !enabled
 				a.status = "未启动管理员授权：" + startErr.Error()
 			} else {
 				a.status = "请在 UAC 中确认更新开机自启任务"
@@ -291,6 +375,12 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 			if saveErr := a.schemeStore.Save(scheme); saveErr != nil {
 				return saveErr
 			}
+			if autoCreateScheme {
+				_, _ = a.appSettingsStore.Update(func(s *AppSettings) error {
+					s.SetupCompleted = true
+					return nil
+				})
+			}
 			updatedScheme = &scheme
 			return nil
 		}
@@ -316,6 +406,20 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 			a.startupNote = startupNote
 			if updatedScheme != nil {
 				a.scheme = updatedScheme
+				if autoCreateScheme {
+					a.wired = updatedScheme.WiredName
+					a.wifi = updatedScheme.WifiName
+					a.manualSingleNIC = updatedScheme.WifiID == ""
+					a.autoApply = true
+					a.appSettings.SetupCompleted = true
+					if a.settingsBaselineSet {
+						a.settingsBaseline.SetupCompleted = true
+					}
+					if ed := a.ensureEgressEditor(); ed != nil {
+						_ = ed.AdoptApplied(updatedScheme.DefaultEgress)
+					}
+					a.syncAdapterChoices()
+				}
 			}
 		}
 		switch {
@@ -328,7 +432,11 @@ func (a *App) applyStartupLocked(startup Startup, enabled bool, schemeCopy *Desk
 		case !schemeSaved:
 			a.status = "开机自启任务已更新，但保存网络方案失败"
 		case enabled:
-			a.status = "已开启开机自启"
+			if autoCreateScheme {
+				a.status = "已自动保存当前网络方案并开启开机自启"
+			} else {
+				a.status = "已开启开机自启"
+			}
 		default:
 			a.status = "已关闭开机自启"
 		}

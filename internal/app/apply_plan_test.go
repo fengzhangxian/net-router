@@ -50,6 +50,9 @@ func TestCachedProviderServersReadsExistingCacheWithoutFetching(t *testing.T) {
 // the old managed routes and keeps the IPv6 egress protection enabled.
 func TestBuildApplyPlanWifiTemporaryModePreviewsWifiOnly(t *testing.T) {
 	root := t.TempDir()
+	if err := (AppSettingsStore{Root: root}).Save(AppSettings{ProxyCoreDisabled: false, BlockIPv6Egress: true}); err != nil {
+		t.Fatal(err)
+	}
 	source := filepath.Join(root, "source.yaml")
 	raw := []byte("proxies:\n  - name: node\n    type: ss\n    server: 203.0.113.8\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\n")
 	if err := os.WriteFile(source, raw, 0600); err != nil {
@@ -114,6 +117,9 @@ func TestBuildApplyPlanWifiTemporaryModePreviewsWifiOnly(t *testing.T) {
 
 func TestBuildApplyPlanWifiDirectKeepsPersistedPolicy(t *testing.T) {
 	root := t.TempDir()
+	if err := (AppSettingsStore{Root: root}).Save(AppSettings{ProxyCoreDisabled: false, BlockIPv6Egress: true}); err != nil {
+		t.Fatal(err)
+	}
 	source := filepath.Join(root, "source.yaml")
 	raw := []byte("proxies:\n  - name: node\n    type: ss\n    server: 203.0.113.8\n    port: 8388\n    cipher: aes-128-gcm\n    password: secret\n")
 	if err := os.WriteFile(source, raw, 0600); err != nil {

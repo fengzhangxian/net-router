@@ -22,8 +22,8 @@ func Run() {
 	forceApply := flag.Bool("force-apply", false, "内部使用：提权后立即应用刚保存的网络方案")
 	applyScheme := flag.Bool("apply-scheme", false, "以管理员权限应用已保存方案")
 	saveScheme := flag.Bool("save-scheme", false, "保存网络方案")
-	wiredName := flag.String("wired", "", "主有线网卡名称")
-	wifiName := flag.String("wifi", "", "备用无线网卡名称")
+	wiredName := flag.String("wired", "", "主线路网卡名称")
+	wifiName := flag.String("wifi", "", "备用线路网卡名称")
 	profileSource := flag.String("profile", "", "展开节点后的代理 YAML 文件")
 	companyDNS := flag.String("company-dns", "", "回退 DNS")
 	exclusions := flag.String("exclusions", defaultExclusions, "每行一个排除网段")
@@ -170,7 +170,7 @@ func Run() {
 			return a != nil && a.Kind != "Virtual" && !network.IsTunnel(*a)
 		}
 		if (*wiredName != "" && !isPhysical(wired)) || (*wifiName != "" && !isPhysical(wifi)) || (wired == nil && wifi == nil) {
-			fmt.Fprintln(os.Stderr, "未找到所选的物理网卡（支持单网卡或双网卡）")
+			fmt.Fprintln(os.Stderr, "未找到所选的物理网卡（支持单网卡或多网卡）")
 			os.Exit(1)
 		}
 		if wired != nil && wifi != nil && wired.ID == wifi.ID {
@@ -230,7 +230,7 @@ func Run() {
 			os.Exit(1)
 		}
 		if scheme == nil || !scheme.Enabled {
-			fmt.Fprintln(os.Stderr, "没有已启用的双网卡方案")
+			fmt.Fprintln(os.Stderr, "没有已启用的网络方案")
 			os.Exit(1)
 		}
 		engine := Engine{Net: network.DefaultNetwork(), Store: Store{Root: *dataDir}}
@@ -260,9 +260,19 @@ func Run() {
 				setMetric := engine.Net.SetMetric
 				switch appliedMode {
 				case "wifi":
-					// Wireless-only mode: leave NIC metrics untouched.
-					err = apply()
+					if len(effective.DefaultEgress) > 0 {
+						_, err = ApplyDefaultEgressWithSync(s, effective.DefaultEgress, setMetric, apply)
+					} else {
+						// Wireless-only mode: leave NIC metrics untouched.
+						err = apply()
+					}
 				case "wired":
+					if len(effective.DefaultEgress) > 0 {
+						if order := EgressOrderWithFirst(effective.DefaultEgress, effective.WiredID); len(order) > 0 {
+							_, err = ApplyDefaultEgressWithSync(s, order, setMetric, apply)
+							break
+						}
+					}
 					if adapterErr != nil {
 						err = adapterErr
 						break
@@ -274,6 +284,10 @@ func Run() {
 						return apply()
 					})
 				default:
+					if len(effective.DefaultEgress) > 0 {
+						_, err = ApplyDefaultEgressWithSync(s, effective.DefaultEgress, setMetric, apply)
+						break
+					}
 					if _, _, dualNIC := splitProxyAdapter(effective, s); !dualNIC {
 						err = apply()
 						break
@@ -308,7 +322,7 @@ func Run() {
 		}
 		return
 	}
-	if *installStartup || *removeStartup {
+	if (*installStartup || *removeStartup) && !*elevated && !*forceApply {
 		if err = startup.SetEnabled(*installStartup); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -321,6 +335,14 @@ func Run() {
 			}
 		}
 		return
+	}
+	if (*installStartup || *removeStartup) && (*elevated || *forceApply) {
+		if startupErr := startup.SetEnabled(*installStartup); startupErr != nil {
+			logging.AppendRuntimeLog(*dataDir, "提权启动同步开机自启失败："+startupErr.Error())
+		} else if scheme, loadErr := (SchemeStore{Root: *dataDir}).Load(); loadErr == nil && scheme != nil {
+			scheme.StartOnLogin = *installStartup
+			_ = (SchemeStore{Root: *dataDir}).Save(*scheme)
+		}
 	}
 	var guard *instanceGuard
 	deadline := time.Now().Add(15 * time.Second)

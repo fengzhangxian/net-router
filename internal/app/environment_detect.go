@@ -1,12 +1,14 @@
 package app
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -38,14 +40,18 @@ const (
 
 // NetworkTopology holds the auto-detected physical NIC roles and active VPN count.
 type NetworkTopology struct {
-	Kind            EnvironmentTopology
-	Primary         network.Adapter
-	HasPrimary      bool
-	PrimaryActive   bool
-	Secondary       network.Adapter
-	HasSecondary    bool
-	SecondaryActive bool
-	VPNCount        int
+	Kind             EnvironmentTopology
+	Primary          network.Adapter
+	HasPrimary       bool
+	PrimaryActive    bool
+	Secondary        network.Adapter
+	HasSecondary     bool
+	SecondaryActive  bool
+	PhysicalAdapters []network.Adapter
+	PhysicalCount    int
+	EthernetCount    int
+	WiFiCount        int
+	VPNCount         int
 }
 
 // ProxyEnvironmentProbe captures cached out-of-band discovery results (executable
@@ -67,6 +73,10 @@ type NetworkEnvironment struct {
 	SecondaryAdapter  network.Adapter
 	HasSecondary      bool
 	SecondaryActive   bool
+	PhysicalAdapters  []network.Adapter
+	PhysicalCount     int
+	EthernetCount     int
+	WiFiCount         int
 	VPNCount          int
 	ProxyState        EnvironmentProxyState
 	ProxyTunnel       ProxyTunnelResolution
@@ -112,102 +122,115 @@ func adapterDefaultRouteCost(snapshot network.Snapshot, id string) (uint64, bool
 	return best, found
 }
 
-// DetectNetworkTopology inspects the Windows snapshot and automatically classifies
-// whether this machine is in a laptop-style dual-NIC environment (e.g. Ethernet +
-// Wi-Fi or two active physical uplinks), a desktop-style single-NIC environment
-// (Ethernet-only or Wi-Fi-only), or offline.
-func DetectNetworkTopology(snapshot network.Snapshot) NetworkTopology {
-	var ethernets, wifis, others []network.Adapter
+// RecommendedPhysicalAdapters returns every physical adapter ordered by live
+// usability so initial recommendations naturally handle all 4 physical layouts:
+//  1. Ethernet-only
+//  2. Wi-Fi-only
+//  3. Ethernet + Wi-Fi (currently online line first; never forces an unplugged
+//     Ethernet port ahead of an active Wi-Fi connection)
+//  4. Multiple Ethernet and/or multiple Wi-Fi adapters
+func RecommendedPhysicalAdapters(snapshot network.Snapshot) []network.Adapter {
+	type rankedAdapter struct {
+		adapter network.Adapter
+		active  bool
+		cost    uint64
+		tier    int // 0: active with default route, 1: up without default route, 2: offline
+		kind    int // 0: Ethernet, 1: Wi-Fi, 2: Other physical
+	}
+	items := make([]rankedAdapter, 0, len(snapshot.Adapters))
 	for _, adapter := range snapshot.Adapters {
 		if !isPhysicalAdapter(adapter) {
 			continue
 		}
+		cost, active := adapterDefaultRouteCost(snapshot, adapter.ID)
+		tier := 2
+		if active {
+			tier = 0
+		} else if adapter.Up {
+			tier = 1
+		}
+		items = append(items, rankedAdapter{
+			adapter: adapter,
+			active:  active,
+			cost:    cost,
+			tier:    tier,
+			kind:    egressPhysicalRank(adapter),
+		})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].tier != items[j].tier {
+			return items[i].tier < items[j].tier
+		}
+		if items[i].kind != items[j].kind {
+			return items[i].kind < items[j].kind
+		}
+		if items[i].active && items[j].active && items[i].cost != items[j].cost {
+			return items[i].cost < items[j].cost
+		}
+		if items[i].adapter.Name != items[j].adapter.Name {
+			return items[i].adapter.Name < items[j].adapter.Name
+		}
+		return items[i].adapter.ID < items[j].adapter.ID
+	})
+	out := make([]network.Adapter, len(items))
+	for i, item := range items {
+		out[i] = item.adapter
+	}
+	return out
+}
+
+// RecommendedPhysicalOrder converts RecommendedPhysicalAdapters into an ordered
+// DefaultEgress preference list suitable for initial setup and UI defaults.
+func RecommendedPhysicalOrder(snapshot network.Snapshot) []EgressPreference {
+	adapters := RecommendedPhysicalAdapters(snapshot)
+	if len(adapters) == 0 {
+		return nil
+	}
+	out := make([]EgressPreference, len(adapters))
+	for i, a := range adapters {
+		out[i] = EgressPreference{ID: a.ID, Name: a.Name}
+	}
+	return out
+}
+
+// DetectNetworkTopology inspects the OS snapshot and classifies the machine's
+// physical NIC layout purely by adapter type and live routing state. When no
+// user priority order is saved yet, currently active (default-route) adapters
+// are recommended first so Wi-Fi-only laptops are treated as first-class
+// primary lines rather than degraded fallbacks behind an unplugged Ethernet port.
+func DetectNetworkTopology(snapshot network.Snapshot) NetworkTopology {
+	ordered := RecommendedPhysicalAdapters(snapshot)
+	topo := NetworkTopology{
+		PhysicalAdapters: ordered,
+		PhysicalCount:    len(ordered),
+	}
+	for _, adapter := range ordered {
 		switch adapter.Kind {
 		case "Ethernet":
-			ethernets = append(ethernets, adapter)
+			topo.EthernetCount++
 		case "Wi-Fi":
-			wifis = append(wifis, adapter)
-		default:
-			others = append(others, adapter)
+			topo.WiFiCount++
 		}
 	}
-
-	pickBest := func(candidates []network.Adapter, excludeID string) (network.Adapter, bool, bool) {
-		var bestActive network.Adapter
-		var bestCost uint64
-		hasActive := false
-		var firstUp, firstAny network.Adapter
-		hasUp, hasAny := false, false
-		for _, a := range candidates {
-			if a.ID == excludeID {
-				continue
-			}
-			if !hasAny {
-				firstAny, hasAny = a, true
-			}
-			if a.Up && !hasUp {
-				firstUp, hasUp = a, true
-			}
-			if cost, ok := adapterDefaultRouteCost(snapshot, a.ID); ok {
-				if !hasActive || cost < bestCost {
-					bestActive, bestCost, hasActive = a, cost, true
-				}
-			}
-		}
-		if hasActive {
-			return bestActive, true, true
-		}
-		if hasUp {
-			return firstUp, true, false
-		}
-		if hasAny {
-			return firstAny, true, false
-		}
-		return network.Adapter{}, false, false
+	if len(ordered) >= 1 {
+		_, active := adapterDefaultRouteCost(snapshot, ordered[0].ID)
+		topo.Primary, topo.HasPrimary, topo.PrimaryActive = ordered[0], true, active
+	}
+	if len(ordered) >= 2 {
+		_, active := adapterDefaultRouteCost(snapshot, ordered[1].ID)
+		topo.Secondary, topo.HasSecondary, topo.SecondaryActive = ordered[1], true, active
 	}
 
-	var topo NetworkTopology
-
-	// Primary & Secondary selection:
-	// - When a machine has BOTH Ethernet and Wi-Fi hardware (typical laptop),
-	//   always keep Ethernet as Primary and Wi-Fi as Secondary even while the
-	//   cable is unplugged, so roles never invert and temporary wireless fallback
-	//   works cleanly once Ethernet is plugged back in.
-	// - When only Wi-Fi exists (Wi-Fi-only desktop/ultrabook), Wi-Fi is Primary.
-	// - When two active physical adapters of the same kind exist (e.g. dual
-	//   Ethernet workstation), recognize the second active uplink as Secondary.
-	if len(ethernets) > 0 && len(wifis) > 0 {
-		if eth, ok, active := pickBest(ethernets, ""); ok {
-			topo.Primary, topo.HasPrimary, topo.PrimaryActive = eth, true, active
-		}
-		if wifi, ok, active := pickBest(wifis, topo.Primary.ID); ok {
-			topo.Secondary, topo.HasSecondary, topo.SecondaryActive = wifi, true, active
-		}
-	} else {
-		if eth, ok, active := pickBest(ethernets, ""); ok && active {
-			topo.Primary, topo.HasPrimary, topo.PrimaryActive = eth, true, true
-		} else if activeNIC, ok := defaultPhysicalEgressAdapter(snapshot); ok {
-			topo.Primary, topo.HasPrimary, topo.PrimaryActive = activeNIC, true, true
-		} else if eth, ok, active := pickBest(ethernets, ""); ok {
-			topo.Primary, topo.HasPrimary, topo.PrimaryActive = eth, true, active
-		} else if wifi, ok, active := pickBest(wifis, ""); ok {
-			topo.Primary, topo.HasPrimary, topo.PrimaryActive = wifi, true, active
-		} else if other, ok, active := pickBest(others, ""); ok {
-			topo.Primary, topo.HasPrimary, topo.PrimaryActive = other, true, active
-		}
-		if topo.HasPrimary {
-			allPhysical := make([]network.Adapter, 0, len(ethernets)+len(wifis)+len(others))
-			allPhysical = append(allPhysical, ethernets...)
-			allPhysical = append(allPhysical, wifis...)
-			allPhysical = append(allPhysical, others...)
-			if second, ok, active := pickBest(allPhysical, topo.Primary.ID); ok && active {
-				topo.Secondary, topo.HasSecondary, topo.SecondaryActive = second, true, true
-			}
+	anyActive := false
+	for _, a := range ordered {
+		if _, active := adapterDefaultRouteCost(snapshot, a.ID); active {
+			anyActive = true
+			break
 		}
 	}
 
 	switch {
-	case !topo.HasPrimary || (!topo.PrimaryActive && !topo.SecondaryActive):
+	case !topo.HasPrimary || !anyActive:
 		topo.Kind = EnvTopologyOffline
 	case topo.HasSecondary:
 		topo.Kind = EnvTopologyDualNIC
@@ -257,6 +280,10 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 		SecondaryAdapter:  topo.Secondary,
 		HasSecondary:      topo.HasSecondary,
 		SecondaryActive:   topo.SecondaryActive,
+		PhysicalAdapters:  topo.PhysicalAdapters,
+		PhysicalCount:     topo.PhysicalCount,
+		EthernetCount:     topo.EthernetCount,
+		WiFiCount:         topo.WiFiCount,
 		VPNCount:          vpnCount,
 		ProxyTunnel:       tunnel,
 		ProxyExePath:      strings.TrimSpace(probe.ExecutablePath),
@@ -294,18 +321,30 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 
 	switch env.Topology {
 	case EnvTopologyDualNIC:
-		env.TopologyLabel = "双网卡"
+		if env.PhysicalCount >= 3 {
+			env.TopologyLabel = fmt.Sprintf("多网卡 (%d)", env.PhysicalCount)
+		} else {
+			env.TopologyLabel = "双网卡"
+		}
 		if env.UseProxyCore {
 			if env.PrimaryActive && env.SecondaryActive {
 				env.StrategyCode = "dual_split_proxy"
-				env.StrategyTitle = "双网卡智能分流"
+				if env.PhysicalCount >= 3 {
+					env.StrategyTitle = "多网卡智能分流"
+				} else {
+					env.StrategyTitle = "双网卡智能分流"
+				}
 			} else {
 				env.StrategyCode = "dual_single_active_proxy"
 				env.StrategyTitle = "单线承载 · 代理联动"
 			}
 		} else {
 			env.StrategyCode = "dual_system_route"
-			env.StrategyTitle = "双网卡系统路由"
+			if env.PhysicalCount >= 3 {
+				env.StrategyTitle = "多网卡系统路由"
+			} else {
+				env.StrategyTitle = "双网卡系统路由"
+			}
 		}
 	case EnvTopologySingleNIC:
 		env.TopologyLabel = "单网卡"
@@ -345,10 +384,6 @@ var proxyEnvProbeCache = struct {
 // controller endpoint is listening. Must be called off the UI thread.
 func ProbeProxyEnvironment(dataRoot string, settings AppSettings) ProxyEnvironmentProbe {
 	now := time.Now()
-	if settings.ProxyCoreDisabled {
-		return ProxyEnvironmentProbe{ProbedAt: now}
-	}
-
 	exeKey := strings.TrimSpace(settings.ProxyExecutablePath) + "|" +
 		strings.TrimSpace(settings.FlClashExePath) + "|" +
 		strings.TrimSpace(settings.ProxyExecutableName)
@@ -369,6 +404,17 @@ func ProbeProxyEnvironment(dataRoot string, settings AppSettings) ProxyEnvironme
 		proxyEnvProbeCache.exePath = exePath
 		proxyEnvProbeCache.exeAt = time.Now()
 		proxyEnvProbeCache.mu.Unlock()
+	}
+
+	// When proxy core linkage is disabled (pure routing mode), skip all local
+	// controller HTTP/TCP probes while still returning cached executable
+	// detection so onboarding and Settings can show an optional opt-in hint.
+	if settings.ProxyCoreDisabled {
+		return ProxyEnvironmentProbe{
+			ExecutablePath: exePath,
+			ControllerOK:   false,
+			ProbedAt:       now,
+		}
 	}
 
 	ctrlKey := strings.TrimSpace(dataRoot) + "|" + strings.TrimSpace(settings.ControllerURL) + "|" + strings.TrimSpace(settings.ProxyDataDirectory)
@@ -456,6 +502,10 @@ func probeLocalProxyControllerFast(dataRoot string) bool {
 // match the currently detected physical hardware without breaking dual-NIC
 // failover when a USB dock/cable is unplugged.
 func adaptSchemeToTopology(scheme DesktopScheme, snapshot network.Snapshot) DesktopScheme {
+	// Never overwrite an explicit user-defined DefaultEgress priority order.
+	if len(scheme.DefaultEgress) > 0 {
+		return scheme
+	}
 	topo := DetectNetworkTopology(snapshot)
 	// Case 1: Previously Wi-Fi-only scheme now has an active Ethernet adapter
 	// plugged in alongside Wi-Fi -> promote cleanly to dual-NIC (Ethernet + Wi-Fi).
@@ -466,20 +516,28 @@ func adaptSchemeToTopology(scheme DesktopScheme, snapshot network.Snapshot) Desk
 		return scheme
 	}
 	// Case 2: Primary adaptation — never overwrite WiredID with the saved WifiID
-	// (e.g. when a USB-C dock is unplugged), so wireless temporary fallback works
-	// and re-docking seamlessly restores dual-NIC.
+	// (e.g. when a USB-C dock is unplugged), and never replace a present Ethernet
+	// primary with a Wi-Fi adapter (keep the active Wi-Fi as secondary fallback
+	// so plugging the cable back restores Ethernet).
 	if topo.HasPrimary && topo.Primary.ID != scheme.WifiID && (scheme.WiredID == "" || !adapterCarriesTraffic(snapshot, scheme.WiredID)) {
-		_, wiredPresent := snapshot.Adapter(scheme.WiredID)
-		if scheme.WiredID == "" || wiredPresent != nil || (topo.PrimaryActive && topo.Primary.ID != scheme.WiredID) {
+		wiredAdapter, wiredPresent := snapshot.Adapter(scheme.WiredID)
+		sameKindUpgrade := wiredPresent == nil && topo.PrimaryActive && topo.Primary.ID != scheme.WiredID && topo.Primary.Kind == wiredAdapter.Kind
+		if scheme.WiredID == "" || wiredPresent != nil || sameKindUpgrade {
 			scheme.WiredID, scheme.WiredName = topo.Primary.ID, topo.Primary.Name
 		}
 	}
-	// Case 3: Secondary adaptation — adopt a newly connected active secondary
-	// physical NIC when no secondary is configured or the previous one is absent
-	// or disconnected (e.g. plugging in USB Wi-Fi while onboard Wi-Fi is down).
-	if topo.HasSecondary && topo.SecondaryActive && topo.Secondary.ID != scheme.WiredID {
-		if scheme.WifiID == "" || !adapterCarriesTraffic(snapshot, scheme.WifiID) {
-			scheme.WifiID, scheme.WifiName = topo.Secondary.ID, topo.Secondary.Name
+	// Case 3: Secondary adaptation — adopt the highest-priority active physical
+	// adapter distinct from WiredID when no secondary is configured or the
+	// previous secondary is absent/disconnected.
+	if scheme.WifiID == "" || !adapterCarriesTraffic(snapshot, scheme.WifiID) {
+		for _, candidate := range topo.PhysicalAdapters {
+			if candidate.ID == scheme.WiredID {
+				continue
+			}
+			if adapterCarriesTraffic(snapshot, candidate.ID) {
+				scheme.WifiID, scheme.WifiName = candidate.ID, candidate.Name
+				break
+			}
 		}
 	}
 	if scheme.WifiID != "" && scheme.WifiID == scheme.WiredID {

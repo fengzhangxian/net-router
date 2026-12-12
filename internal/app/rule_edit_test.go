@@ -373,6 +373,9 @@ func TestRuleConflictDetection(t *testing.T) {
 func TestRuleApplyFailureKeepsDraftAndRetrySucceeds(t *testing.T) {
 	a := newRuleEditTestApp(t)
 	root := a.ruleEditRoot()
+	if err := (AppSettingsStore{Root: root}).Save(AppSettings{ProxyCoreDisabled: false}); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
 	seedRuleEditConfig(t, root, nil, NetworkPolicy{}, []SubscriptionSource{{Name: "A", URL: "https://example.com/a", Enabled: true}})
 	a.snapshot = testNetworkSnapshot()
 	if err := a.LoadRuleDraft(); err != nil {

@@ -142,20 +142,33 @@ func (h *gatewayHealth) observeTarget(now time.Time, target gatewayTarget, probe
 type lineGatewayHealth struct {
 	mu            sync.RWMutex
 	generation    uint64
+	stateVersion  uint64
 	wired         gatewayHealth
 	wifi          gatewayHealth
 	wiredUpstream gatewayHealth
 	wifiUpstream  gatewayHealth
+	extra         map[string]gatewayHealth
+	extraUpstream map[string]gatewayHealth
 }
 
 func (h *lineGatewayHealth) reset() {
 	h.mu.Lock()
 	h.generation++
+	h.stateVersion++
 	h.wired = gatewayHealth{}
 	h.wifi = gatewayHealth{}
 	h.wiredUpstream = gatewayHealth{}
 	h.wifiUpstream = gatewayHealth{}
+	h.extra = nil
+	h.extraUpstream = nil
 	h.mu.Unlock()
+}
+
+func (h *lineGatewayHealth) stateStamp() uint64 {
+	h.mu.RLock()
+	v := h.stateVersion
+	h.mu.RUnlock()
+	return v
 }
 
 func (h *lineGatewayHealth) observe(now time.Time, snapshot network.Snapshot, scheme DesktopScheme, settings ...AppSettings) bool {
@@ -183,6 +196,14 @@ func (h *lineGatewayHealth) observeWithProbes(
 	gen := h.generation
 	wired, wifi := h.wired, h.wifi
 	wiredUp, wifiUp := h.wiredUpstream, h.wifiUpstream
+	prevExtra := make(map[string]gatewayHealth, len(h.extra))
+	for k, v := range h.extra {
+		prevExtra[k] = v
+	}
+	prevExtraUp := make(map[string]gatewayHealth, len(h.extraUpstream))
+	for k, v := range h.extraUpstream {
+		prevExtraUp[k] = v
+	}
 	h.mu.RUnlock()
 
 	scheme = resolveSchemeAdapters(scheme, snapshot)
@@ -209,6 +230,34 @@ func (h *lineGatewayHealth) observeWithProbes(
 	wifiChanged := probeLine(&wifi, &wifiUp, wifiTarget)
 	wiredChanged := <-wiredResult
 
+	// Also probe additional physical NICs (#3, #4, ...) when DefaultEgress has
+	// 3+ physical adapters so cascading failover knows which fallback is healthy.
+	extraChanged := false
+	nextExtra := make(map[string]gatewayHealth)
+	nextExtraUp := make(map[string]gatewayHealth)
+	if len(scheme.DefaultEgress) > 0 {
+		for _, pref := range EffectiveEgressOrder(snapshot, scheme.DefaultEgress) {
+			if pref.ID == "" || pref.ID == scheme.WiredID || pref.ID == scheme.WifiID {
+				continue
+			}
+			ad, err := snapshot.Adapter(pref.ID)
+			if err != nil || !isPhysicalAdapter(ad) {
+				continue
+			}
+			target, _ := defaultGatewayTarget(snapshot, ad.ID)
+			if !target.address.IsValid() {
+				continue
+			}
+			arp := prevExtra[ad.ID]
+			up := prevExtraUp[ad.ID]
+			if probeLine(&arp, &up, target) {
+				extraChanged = true
+			}
+			nextExtra[ad.ID] = arp
+			nextExtraUp[ad.ID] = up
+		}
+	}
+
 	h.mu.Lock()
 	if h.generation != gen {
 		// A concurrent reset() (e.g. manual apply or wake) superseded these
@@ -218,8 +267,46 @@ func (h *lineGatewayHealth) observeWithProbes(
 	}
 	h.wired, h.wifi = wired, wifi
 	h.wiredUpstream, h.wifiUpstream = wiredUp, wifiUp
+	if len(nextExtra) > 0 {
+		h.extra, h.extraUpstream = nextExtra, nextExtraUp
+	} else {
+		h.extra, h.extraUpstream = nil, nil
+	}
+	changed := wiredChanged || wifiChanged || extraChanged
+	if changed {
+		h.stateVersion++
+	}
 	h.mu.Unlock()
-	return wiredChanged || wifiChanged
+	return changed
+}
+
+// isAdapterDown reports whether adapter id is confirmed unreachable by L2 ARP
+// or upstream probe (while at least one other physical adapter remains healthy).
+func (h *lineGatewayHealth) isAdapterDown(snapshot network.Snapshot, scheme DesktopScheme, id string) bool {
+	if id == "" {
+		return false
+	}
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	if id == resolved.WiredID {
+		wd, _ := h.unavailable(snapshot, resolved)
+		return wd
+	}
+	if id == resolved.WifiID {
+		_, sd := h.unavailable(snapshot, resolved)
+		return sd
+	}
+	target, _ := defaultGatewayTarget(snapshot, id)
+	if !target.address.IsValid() {
+		return false
+	}
+	h.mu.RLock()
+	arp := h.extra[id]
+	up := h.extraUpstream[id]
+	h.mu.RUnlock()
+	if arp.down && arp.target == target {
+		return true
+	}
+	return up.down && up.target == target
 }
 
 func (h *lineGatewayHealth) unavailable(snapshot network.Snapshot, scheme DesktopScheme) (wired, wifi bool) {
@@ -363,12 +450,13 @@ func (a *App) resolveEffectiveMode(scheme DesktopScheme, snapshot network.Snapsh
 	wiredDown, wifiDown, upstreamOnly := a.lineGateways.unavailableDetail(snapshot, scheme)
 	mode, reason := resolveEffectiveModeWithGateways(a.engine.Store.Root, scheme, snapshot, settings, wiredDown, wifiDown)
 	if upstreamOnly {
+		resolved := resolveSchemeAdapters(scheme, snapshot)
 		if wiredDown && mode == "wifi" {
-			reason = "有线线路无法连通外网，使用无线线路"
+			reason = primaryFailoverReason(snapshot, resolved, true, true)
 		} else if wifiDown && mode == "split" {
-			reason = "备用无线线路无法连通外网，代理临时改走主线路"
-		} else if wifiDown && mode == "wired" {
-			reason = "备用无线网卡无法连通外网"
+			reason = secondaryFailoverReason(snapshot, resolved, settings, true)
+		} else if wifiDown && mode == "wired" && !settings.ProxyCoreDisabled {
+			reason = "备用线路无法连通外网"
 		}
 	}
 	return mode, reason

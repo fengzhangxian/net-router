@@ -19,6 +19,9 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 
 	ui.Column(c).Fill().Gap(12).Children(func() {
 		a.topologyToolbar(c, graph)
+		if a.scheme == nil {
+			a.topologyFirstSetupStrip(c)
+		}
 		if graph.FallbackReason != "" || (graph.Environment.Topology == EnvTopologyOffline) {
 			a.topologyNoticeStrip(c, graph)
 		}
@@ -50,24 +53,35 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 	ui.Column(c).FillWidth().Shrink(0).Gap(8).Children(func() {
 		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-			// Segmented mode switch
-			splitActive := graph.PersistedMode != "wired"
-			ui.Row(c).Shrink(0).Padding(3).Gap(3).Radius(10).Background(panel).Border(1, line).Children(func() {
-				a.modeSegmentBtn(c, "智能分流", splitActive, func() {
-					if a.topo.Draft.Dirty() {
-						a.topo.Draft.ModeOverride = "split"
-					} else {
-						a.applyAndSaveScheme()
-					}
+			// Mode switch: show proxy-vs-direct toggle only when proxy linkage is enabled;
+			// in pure routing mode keep the toolbar clean and focused on universal routing.
+			if graph.ProxyFeatureEnabled {
+				splitActive := graph.PersistedMode != "wired"
+				ui.Row(c).Shrink(0).Padding(3).Gap(3).Radius(10).Background(panel).Border(1, line).Children(func() {
+					a.modeSegmentBtn(c, "智能分流", splitActive, func() {
+						if a.topo.Draft.Dirty() {
+							a.topo.Draft.ModeOverride = "split"
+						} else {
+							a.applyAndSaveScheme()
+						}
+					})
+					a.modeSegmentBtn(c, "主线路直连", !splitActive, func() {
+						if a.topo.Draft.Dirty() {
+							a.topo.Draft.ModeOverride = "wired"
+						} else {
+							a.applyWiredMode()
+						}
+					})
 				})
-				a.modeSegmentBtn(c, "主线路直连", !splitActive, func() {
-					if a.topo.Draft.Dirty() {
-						a.topo.Draft.ModeOverride = "wired"
-					} else {
-						a.applyWiredMode()
-					}
-				})
-			})
+			} else {
+				ui.Row(c).Shrink(0).Gap(6).Padding(5, 11).Radius(9).
+					Background(blue.Alpha(0.10)).Border(1, blue.Alpha(0.32)).AlignItems(ui.Center).
+					Tooltip("当前为通用网络路由模式（不依赖代理与订阅），可在「设置 → 代理与订阅」按需开启代理联动").
+					Children(func() {
+						statusLed(c, blue, 6)
+						ui.Text(c, "通用网络路由").FontSize(fontCaption).Bold().TextColor(blue).SingleLine()
+					})
+			}
 
 			// Environment pill
 			envColor := teal
@@ -143,6 +157,26 @@ func (a *App) modeSegmentBtn(c *ui.Context, label string, active bool, onClick f
 	btn.OnClick(onClick)
 }
 
+func (a *App) topologyFirstSetupStrip(c *ui.Context) {
+	ui.Row(c).FillWidth().Wrap().Shrink(0).Padding(9, 14).Gap(10).Radius(10).
+		Background(teal.Alpha(0.10)).Border(1, teal.Alpha(0.36)).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Grow(1).MinWidth(220).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, iconBolt).Size(15, 15).TextColor(teal).Shrink(0)
+			ui.Text(c, "尚未保存网络路由方案：可使用快速向导确认主线路与开机自启，或直接一键启用当前线路。").
+				FontSize(fontSmall).TextColor(ink).Grow(1).MinWidth(0)
+		})
+		ui.Row(c).Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Button(c, "快速配置向导").Height(28).Radius(8).Shrink(0).Disabled(a.busy).OnClick(func() {
+				a.openOnboardingWizard(true)
+			})
+			primaryButton(c, "一键启用").Height(28).Shrink(0).Disabled(a.busy).OnClick(func() {
+				a.markSetupCompleted()
+				a.applySettingsNICOrder()
+			})
+		})
+	})
+}
+
 func (a *App) topologyNoticeStrip(c *ui.Context, graph FlowGraph) {
 	color := warning
 	text := graph.FallbackReason
@@ -196,8 +230,14 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 
 			// Column 2: Processing & Tunnels
 			ui.Column(c).Grow(1).MinWidth(colMinWidth).Gap(cardGap).Children(func() {
-				topoColumnHeader(c, "分流与隧道", "拖拽代理内核可指定出站网卡")
-				a.topoProxyHandlerCard(c, graph)
+				col2Tip := "点击节点查看系统直连与 VPN 路由策略"
+				if graph.ProxyFeatureEnabled {
+					col2Tip = "拖拽代理内核可指定出站网卡"
+				}
+				topoColumnHeader(c, "分流与隧道", col2Tip)
+				if graph.ProxyFeatureEnabled {
+					a.topoProxyHandlerCard(c, graph)
+				}
 				a.topoDirectHandlerCard(c, graph)
 				for _, vpn := range graph.VPNs {
 					a.topoVPNHandlerCard(c, graph, vpn)
@@ -245,7 +285,9 @@ func topoFlowColor(kind string) ui.Color {
 
 func (a *App) topologyCanvasFooter(c *ui.Context, graph FlowGraph, compact bool) {
 	ui.Row(c).FillWidth().Shrink(0).Padding(8, 14).Gap(12).AlignItems(ui.Center).Children(func() {
-		topoLegendDot(c, topoFlowColor("proxy"), "代理")
+		if graph.ProxyFeatureEnabled {
+			topoLegendDot(c, topoFlowColor("proxy"), "代理")
+		}
 		topoLegendDot(c, topoFlowColor("direct"), "直连")
 		if len(graph.VPNs) > 0 {
 			topoLegendDot(c, topoFlowColor("vpn"), "VPN 隧道")
@@ -350,11 +392,15 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 		noteText = "待开启代理 TUN"
 	}
 	bw, bc := a.topoNodeBorder(topoNodeDefault, graph, false, accent)
+	defaultTip := "点击查看路由策略与主线路状态"
+	if graph.ProxyFeatureEnabled {
+		defaultTip = "点击查看模式策略；也可拖到「代理内核」或「系统直连」切换默认流向"
+	}
 	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
 		Background(panel).Border(bw, bc).Cursor(ui.CursorPointer).
-		Tooltip("点击查看模式策略；也可拖到「代理内核」或「系统直连」切换默认流向").
+		Tooltip(defaultTip).
 		OnClick(func() { a.selectTopoNode(topoNodeDefault) })
-	if !a.busy {
+	if !a.busy && graph.ProxyFeatureEnabled {
 		cardBox.Drag(topoDragPayload{Kind: topoDragDefault, ID: topoNodeDefault, Label: "默认全部流量"})
 	}
 	cardBox.Draw(func(p *ui.Painter, r ui.Rect) {
@@ -365,7 +411,9 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, iconGlobe).Size(16, 16).TextColor(accent).Shrink(0)
 			ui.Text(c, "默认全部流量").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
-			ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
+			if graph.ProxyFeatureEnabled {
+				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
+			}
 		})
 		ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "当前流向").FontSize(fontCaption).TextColor(muted).Shrink(0)
@@ -496,10 +544,14 @@ func (a *App) topoDraggableChip(c *ui.Context, chip FlowChip, dotColor ui.Color)
 	if chip.Modified {
 		borderColor = warning
 	}
+	chipTip := fmt.Sprintf("%s → %s（拖拽到右侧「直连」「VPN」或网卡即可修改）", chip.Label, chip.TargetText)
+	if !a.proxyCoreDisabled {
+		chipTip = fmt.Sprintf("%s → %s（拖拽到右侧「代理」「直连」「VPN」或网卡即可修改）", chip.Label, chip.TargetText)
+	}
 	pill := ui.Row(c).Shrink(0).Padding(3, 8).Gap(5).Radius(7).
 		Background(raised).Border(1, borderColor).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).
-		Tooltip(fmt.Sprintf("%s → %s（拖拽到右侧「代理」「直连」「VPN」或网卡即可修改）", chip.Label, chip.TargetText))
+		Tooltip(chipTip)
 	if !a.busy {
 		pill.Drag(topoDragPayload{Kind: chip.Kind, ID: chip.ID, Label: chip.Label})
 	}
@@ -600,9 +652,13 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 
 func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
 	dropOver := false
+	directTip := "把网段或域名规则拖放至此即可走系统直连"
+	if graph.ProxyFeatureEnabled {
+		directTip = "把程序、域名或默认流量拖放至此即可走系统直连"
+	}
 	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
 		Background(panel).Cursor(ui.CursorPointer).
-		Tooltip("把程序、域名或默认流量拖放至此即可走系统直连").
+		Tooltip(directTip).
 		OnClick(func() { a.selectTopoNode(topoNodeDirect) })
 
 	if !a.busy {
@@ -655,15 +711,19 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph) {
 func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode) {
 	dropOver := false
 	vpnColor := topoFlowColor("vpn")
+	vpnTip := "已自动识别该 VPN 专网段并保留直连路由；拖入网段规则可指定走此隧道"
+	if graph.ProxyFeatureEnabled {
+		vpnTip = "已自动识别并从代理 TUN 排除该 VPN 专网段；拖入网段规则可指定走此隧道"
+	}
 	cardBox := ui.Column(c).FillWidth().Padding(11, 14).Gap(6).Radius(12).
 		Background(panel).Cursor(ui.CursorPointer).
-		Tooltip("已自动识别并从代理 TUN 排除该 VPN 专网段；拖入网段规则可指定走此隧道").
+		Tooltip(vpnTip).
 		OnClick(func() { a.selectTopoNode(vpn.NodeID) })
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok && payload.Kind == topoDragRoute {
 			a.topo.Draft.SetRouteRuleTarget(payload.ID, vpn.ID, vpn.Name)
-			a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, vpn.Name)
+			a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, fallbackText(vpn.DisplayName, vpn.Name))
 		}
 		if payload, over := ui.DragOver[topoDragPayload](cardBox); over && payload.Kind == topoDragRoute {
 			dropOver = true
@@ -679,7 +739,8 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 	cardBox.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Gap(7).AlignItems(ui.Center).Children(func() {
 			statusLed(c, vpnColor, 6)
-			ui.Text(c, vpn.Name).FontSize(fontSmall).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(vpn.Name)
+			vpnLabel := fallbackText(vpn.DisplayName, vpn.Name)
+			ui.Text(c, vpnLabel).FontSize(fontSmall).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(vpn.Name)
 			ui.Row(c).Shrink(0).Padding(2, 6).Radius(5).Background(vpnColor.Alpha(0.16)).Children(func() {
 				ui.Text(c, "VPN").FontSize(fontCaption).TextColor(vpnColor).SingleLine()
 			})
@@ -723,9 +784,13 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode) {
 
 	dropOver := false
 	dropHint := ""
+	nicTip := "拖拽到其他网卡可调换默认主出口；可把网段规则拖放至此"
+	if graph.ProxyFeatureEnabled {
+		nicTip = "拖拽到其他网卡可调换默认主出口；可把「代理内核」或网段规则拖放至此"
+	}
 	cardBox := ui.Column(c).FillWidth().Padding(12, 14).Gap(6).Radius(12).
 		Background(panel).Cursor(ui.CursorPointer).
-		Tooltip("拖拽到其他网卡可调换默认主出口；可把「代理内核」或网段规则拖放至此").
+		Tooltip(nicTip).
 		OnClick(func() { a.selectTopoNode(nic.NodeID) })
 
 	if !a.busy {

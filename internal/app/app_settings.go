@@ -18,7 +18,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 10
+const appSettingsVersion = 11
 
 const defaultConfigurationHistoryLimit = 50
 
@@ -32,6 +32,9 @@ type AppSettings struct {
 	Version                     int
 	WiredDisplayName            string
 	WifiDisplayName             string
+	// AdapterDisplayNames 为每块网卡保存独立的自定义显示名称（按网卡 ID 索引）。
+	// 留空或未设置时默认展示操作系统网卡名称，改名后在拓扑、顶栏、设置和诊断中统一生效。
+	AdapterDisplayNames         map[string]string `json:"AdapterDisplayNames,omitempty"`
 	ControllerURL               string
 	ControllerSecret            string
 	DefaultProxyGroup           string
@@ -103,6 +106,8 @@ type AppSettings struct {
 	AutoApplyOnStart bool
 	// SilentStart 为 true 时启动程序后直接隐藏主窗口到系统托盘，不自动弹出窗口。
 	SilentStart bool
+	// SetupCompleted 标记用户已完成（或跳过）首次安装引导向导。
+	SetupCompleted bool
 	// 窗口最后的位置和大小（DIP）；全部为零表示首次启动，由显示器工作区决定。
 	WindowX      int
 	WindowY      int
@@ -122,16 +127,19 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	raw, err := os.ReadFile(s.Path())
 	if errors.Is(err, os.ErrNotExist) {
 		return AppSettings{
-			Version: appSettingsVersion, WiredDisplayName: "主线路", WifiDisplayName: "无线线路",
+			Version: appSettingsVersion, WiredDisplayName: "主线路", WifiDisplayName: "备用线路",
 			SubscriptionIntervalMinutes: 30,
 			ConfigurationHistoryLimit:   defaultConfigurationHistoryLimit,
-			AutoStartFlClash:            true,
+			AutoFallback:                true,
+			ProxyCoreDisabled:           true,
+			AutoStartFlClash:            false,
 			BlockIPv6Egress:             true,
 			UIOverlayOpacity:            defaultOverlayOpacity,
 			UITheme:                     defaultSkinID,
 			UIFont:                      defaultFontID,
 			TableDensity:                defaultTableDensity,
 			AutoApplyOnStart:            true,
+			SetupCompleted:              false,
 		}, nil
 	}
 	if err != nil {
@@ -172,6 +180,12 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 	}
 	if settings.Version < 10 {
 		settings.AutoApplyOnStart = true
+	}
+	if settings.Version < 11 {
+		// Existing installations upgrading from v1–v10 already configured the
+		// app and preserve their prior proxy linkage setting without forcing
+		// the fresh-install onboarding wizard.
+		settings.SetupCompleted = true
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
@@ -271,6 +285,30 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	}
 	settings.WiredDisplayName = strings.TrimSpace(settings.WiredDisplayName)
 	settings.WifiDisplayName = strings.TrimSpace(settings.WifiDisplayName)
+	if len(settings.AdapterDisplayNames) > 0 {
+		cleaned := make(map[string]string, len(settings.AdapterDisplayNames))
+		for rawID, rawName := range settings.AdapterDisplayNames {
+			id := strings.TrimSpace(rawID)
+			name := strings.TrimSpace(rawName)
+			if id == "" || name == "" {
+				continue
+			}
+			if utf8.RuneCountInString(name) > 80 {
+				return AppSettings{}, errors.New("网卡显示名称不能超过 80 个字符")
+			}
+			if strings.ContainsAny(name, "\r\n") {
+				return AppSettings{}, errors.New("网卡显示名称不能包含换行")
+			}
+			cleaned[id] = name
+		}
+		if len(cleaned) > 0 {
+			settings.AdapterDisplayNames = cleaned
+		} else {
+			settings.AdapterDisplayNames = nil
+		}
+	} else {
+		settings.AdapterDisplayNames = nil
+	}
 	settings.ControllerURL = strings.TrimSpace(settings.ControllerURL)
 	settings.ControllerSecret = strings.TrimSpace(settings.ControllerSecret)
 	// Register the value before anything can log it: error strings and journal
@@ -373,6 +411,24 @@ func (s AppSettings) WifiLabel(actual string) string {
 		return name
 	}
 	return actual
+}
+
+func (s AppSettings) AdapterLabel(id, actual string) string {
+	if name := strings.TrimSpace(s.AdapterDisplayNames[strings.TrimSpace(id)]); name != "" {
+		return name
+	}
+	return actual
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 func validateProfileOverridesYAML(raw string) error {

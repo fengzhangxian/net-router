@@ -95,6 +95,283 @@ func (e *DefaultEgressEditor) AppliedOrderForSave(s network.Snapshot) []EgressPr
 	return EffectiveEgressOrder(s, e.Working)
 }
 
+// WorkingOrRecommended returns the user's effective priority order when one is
+// configured, or falls back to the live recommended physical adapter order so
+// multi-NIC UI views always display an actionable ranked list.
+func (e *DefaultEgressEditor) WorkingOrRecommended(s network.Snapshot) []EgressPreference {
+	if e != nil && len(e.Working) > 0 {
+		return EffectiveEgressOrder(s, e.Working)
+	}
+	return RecommendedPhysicalOrder(s)
+}
+
+// SetPrimary promotes id to slot #1 (the primary line). When the working order
+// is still empty, it seeds the full physical adapter list from the snapshot
+// first so every other physical NIC remains an ordered fallback behind id.
+func (e *DefaultEgressEditor) SetPrimary(s network.Snapshot, id, name string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("缺少网卡标识")
+	}
+	return e.updateDraft(func() (bool, error) {
+		if len(e.Working) == 0 {
+			e.Working = RecommendedPhysicalOrder(s)
+		}
+		if idx := egressIndex(e.Working, id); idx >= 0 {
+			if idx == 0 {
+				return false, nil
+			}
+			item := e.Working[idx]
+			if strings.TrimSpace(name) != "" {
+				item.Name = strings.TrimSpace(name)
+			}
+			next := make([]EgressPreference, 0, len(e.Working))
+			next = append(next, item)
+			next = append(next, e.Working[:idx]...)
+			next = append(next, e.Working[idx+1:]...)
+			e.Working = next
+			return true, nil
+		}
+		item := EgressPreference{ID: id, Name: strings.TrimSpace(name)}
+		next := make([]EgressPreference, 0, len(e.Working)+1)
+		next = append(next, item)
+		next = append(next, e.Working...)
+		e.Working = next
+		return true, nil
+	})
+}
+
+// MoveInSnapshot seeds from the snapshot's recommended order if Working is
+// empty, then shifts id by delta positions.
+func (e *DefaultEgressEditor) MoveInSnapshot(s network.Snapshot, id string, delta int) error {
+	if delta == 0 {
+		return nil
+	}
+	return e.updateDraft(func() (bool, error) {
+		if len(e.Working) == 0 {
+			e.Working = RecommendedPhysicalOrder(s)
+		}
+		from := egressIndex(e.Working, id)
+		if from < 0 {
+			return false, errors.New("排序项已不存在")
+		}
+		target := from + delta
+		if target < 0 {
+			target = 0
+		}
+		if target >= len(e.Working) {
+			target = len(e.Working) - 1
+		}
+		if target == from {
+			return false, nil
+		}
+		item := e.Working[from]
+		rest := append([]EgressPreference(nil), e.Working[:from]...)
+		rest = append(rest, e.Working[from+1:]...)
+		next := make([]EgressPreference, 0, len(e.Working))
+		next = append(next, rest[:target]...)
+		next = append(next, item)
+		next = append(next, rest[target:]...)
+		e.Working = next
+		return true, nil
+	})
+}
+
+// ReplaceOrder replaces the working priority order with a normalized copy.
+func (e *DefaultEgressEditor) ReplaceOrder(order []EgressPreference) error {
+	normalized := normalizeEgressPreferences(order)
+	return e.updateDraft(func() (bool, error) {
+		if egressPreferencesEqual(e.Working, normalized) {
+			return false, nil
+		}
+		e.Working = normalized
+		return true, nil
+	})
+}
+
+// materializedOrder ensures newly plugged physical adapters are materialized
+// into the working order while preserving any existing VPN entries intact.
+func (e *DefaultEgressEditor) materializedOrder(s network.Snapshot) []EgressPreference {
+	if len(e.Working) == 0 {
+		return RecommendedPhysicalOrder(s)
+	}
+	return EffectiveEgressOrder(s, e.Working)
+}
+
+func isPhysicalPref(s network.Snapshot, pref EgressPreference) bool {
+	if ad, err := s.Adapter(pref.ID); err == nil {
+		return isPhysicalAdapter(ad)
+	}
+	return true
+}
+
+// SetPhysicalPrimary promotes physical adapter id to the first physical slot,
+// keeping any explicitly-ranked VPN slots in place and materializing newly
+// plugged physical adapters cleanly.
+func (e *DefaultEgressEditor) SetPhysicalPrimary(s network.Snapshot, id, name string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("缺少网卡标识")
+	}
+	return e.updateDraft(func() (bool, error) {
+		full := e.materializedOrder(s)
+		physPositions := make([]int, 0, len(full))
+		fromPhys := -1
+		for i, pref := range full {
+			if isPhysicalPref(s, pref) {
+				if pref.ID == id {
+					fromPhys = len(physPositions)
+				}
+				physPositions = append(physPositions, i)
+			}
+		}
+		if fromPhys == 0 {
+			if egressPreferencesEqual(e.Working, full) {
+				return false, nil
+			}
+			e.Working = full
+			return true, nil
+		}
+		var chosen EgressPreference
+		if fromPhys > 0 {
+			chosen = full[physPositions[fromPhys]]
+			if strings.TrimSpace(name) != "" {
+				chosen.Name = strings.TrimSpace(name)
+			}
+			// Shift physical entries [0..fromPhys-1] down by one physical slot.
+			for k := fromPhys; k > 0; k-- {
+				full[physPositions[k]] = full[physPositions[k-1]]
+			}
+			full[physPositions[0]] = chosen
+			e.Working = full
+			return true, nil
+		}
+		// Not yet listed: insert at first physical slot (or index 0).
+		chosen = EgressPreference{ID: id, Name: strings.TrimSpace(name)}
+		insertAt := 0
+		if len(physPositions) > 0 {
+			insertAt = physPositions[0]
+		}
+		next := make([]EgressPreference, 0, len(full)+1)
+		next = append(next, full[:insertAt]...)
+		next = append(next, chosen)
+		next = append(next, full[insertAt:]...)
+		e.Working = next
+		return true, nil
+	})
+}
+
+// MovePhysical moves physical adapter id by delta among physical slots,
+// materializing newly plugged adapters and preserving VPN slot positions.
+func (e *DefaultEgressEditor) MovePhysical(s network.Snapshot, id string, delta int) error {
+	if delta == 0 {
+		return nil
+	}
+	return e.updateDraft(func() (bool, error) {
+		full := e.materializedOrder(s)
+		physPositions := make([]int, 0, len(full))
+		fromPhys := -1
+		for i, pref := range full {
+			if isPhysicalPref(s, pref) {
+				if pref.ID == id {
+					fromPhys = len(physPositions)
+				}
+				physPositions = append(physPositions, i)
+			}
+		}
+		if fromPhys < 0 {
+			return false, errors.New("排序项已不存在")
+		}
+		targetPhys := fromPhys + delta
+		if targetPhys < 0 {
+			targetPhys = 0
+		}
+		if targetPhys >= len(physPositions) {
+			targetPhys = len(physPositions) - 1
+		}
+		if targetPhys == fromPhys {
+			return false, nil
+		}
+		return e.reorderPhysicalInFull(full, physPositions, fromPhys, targetPhys), nil
+	})
+}
+
+// MovePhysicalTo moves physical adapter id to the 0-based physical index
+// targetPhysIdx while keeping VPN slots untouched.
+func (e *DefaultEgressEditor) MovePhysicalTo(s network.Snapshot, id string, targetPhysIdx int) error {
+	return e.updateDraft(func() (bool, error) {
+		full := e.materializedOrder(s)
+		physPositions := make([]int, 0, len(full))
+		fromPhys := -1
+		for i, pref := range full {
+			if isPhysicalPref(s, pref) {
+				if pref.ID == id {
+					fromPhys = len(physPositions)
+				}
+				physPositions = append(physPositions, i)
+			}
+		}
+		if fromPhys < 0 {
+			return false, errors.New("排序项已不存在")
+		}
+		if targetPhysIdx < 0 {
+			targetPhysIdx = 0
+		}
+		if targetPhysIdx >= len(physPositions) {
+			targetPhysIdx = len(physPositions) - 1
+		}
+		if targetPhysIdx == fromPhys {
+			return false, nil
+		}
+		return e.reorderPhysicalInFull(full, physPositions, fromPhys, targetPhysIdx), nil
+	})
+}
+
+func (e *DefaultEgressEditor) reorderPhysicalInFull(full []EgressPreference, physPositions []int, fromPhys, targetPhys int) bool {
+	item := full[physPositions[fromPhys]]
+	if targetPhys < fromPhys {
+		for k := fromPhys; k > targetPhys; k-- {
+			full[physPositions[k]] = full[physPositions[k-1]]
+		}
+	} else {
+		for k := fromPhys; k < targetPhys; k++ {
+			full[physPositions[k]] = full[physPositions[k+1]]
+		}
+	}
+	full[physPositions[targetPhys]] = item
+	e.Working = full
+	return true
+}
+
+// ResetPhysicalOrder reorders physical slots to match physicalOrder while
+// preserving any explicitly configured VPN slots in Working.
+func (e *DefaultEgressEditor) ResetPhysicalOrder(s network.Snapshot, physicalOrder []EgressPreference) error {
+	recommended := normalizeEgressPreferences(physicalOrder)
+	return e.updateDraft(func() (bool, error) {
+		if len(e.Working) == 0 {
+			if egressPreferencesEqual(e.Working, recommended) {
+				return false, nil
+			}
+			e.Working = recommended
+			return true, nil
+		}
+		var vpns []EgressPreference
+		for _, pref := range e.Working {
+			if ad, err := s.Adapter(pref.ID); err == nil && !isPhysicalAdapter(ad) {
+				vpns = append(vpns, pref)
+			}
+		}
+		next := make([]EgressPreference, 0, len(recommended)+len(vpns))
+		next = append(next, recommended...)
+		next = append(next, vpns...)
+		if egressPreferencesEqual(e.Working, next) {
+			return false, nil
+		}
+		e.Working = next
+		return true, nil
+	})
+}
+
 func (e *DefaultEgressEditor) Move(id string, delta int) error {
 	from := egressIndex(e.Working, id)
 	if from < 0 {

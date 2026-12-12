@@ -20,7 +20,6 @@ func (a *App) view(c *ui.Context) {
 	applySkin(skinByID(a.uiTheme))
 	applyUIFont(a.uiFont)
 	c.SetTheme(appTheme())
-	a.bindShortcuts(c)
 	if c.Vibrancy() {
 		// 窗口启用了系统材质：根节点不画背景，让毛玻璃透出。
 		c.Root().Background(ui.Transparent)
@@ -28,6 +27,11 @@ func (a *App) view(c *ui.Context) {
 		c.Root().Background(deep)
 	}
 	bar := c.TitleBar()
+	if a.onboarding.Open {
+		a.onboardingWizardView(c, bar)
+		return
+	}
+	a.bindShortcuts(c)
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		a.sidebar(c, bar)
 		a.workspace(c, bar)
@@ -114,6 +118,9 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 				Shadow(0, 0, 12, 0, teal.Alpha(0.45))
 			ui.Text(c, pageTitles[a.page]).FontSize(fontTitle).Bold().SingleLine().Grow(1).MinWidth(0)
 			if a.page == pageSettings {
+				ui.Button(c, "重新运行配置向导").Height(30).Radius(8).Shrink(0).Disabled(a.busy).
+					Tooltip("3 步快速完成主线路、工作模式与开机自启配置").
+					OnClick(func() { a.openOnboardingWizard(true) })
 				issues := settingsIssues
 				dirty := a.settingsDirtyGiven(issues)
 				if dirty {
@@ -232,14 +239,7 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 			})
 		}
 		ui.Box(c).Grow(1).Height(barHeight).DragWindow()
-		var wiredDown, wifiDown bool
-		if a.scheme != nil {
-			wiredDown, wifiDown = a.lineGateways.unavailable(a.snapshot, *a.scheme)
-		}
-		connectionPillWithHealth(c, "主线路", a.adapterUp(a.wired), wiredDown)
-		if a.hasSecondaryWifi() {
-			connectionPillWithHealth(c, "无线", a.adapterUp(a.wifi), wifiDown)
-		}
+		a.topBarLinePills(c)
 		if !a.snapshot.Elevated {
 			iconButton(c, iconShield, "启用管理员功能").OnClick(func() {
 				if err := requestElevation(a.engine.Store.Root); err != nil {
@@ -250,6 +250,113 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 			})
 		}
 		iconButton(c, iconRefresh, "刷新 · F5").OnClick(a.refresh)
+	})
+}
+
+// topBarLinePills renders multi-NIC-aware status pills in the top title bar
+// using the actual physical adapter names from the user's priority order,
+// avoiding hardcoded "主线路 / 无线" assumptions and alarming red states for
+// unused standby backup adapters.
+func (a *App) topBarLinePills(c *ui.Context) {
+	order := a.settingsPhysicalPriorityOrder()
+	if len(order) == 0 {
+		connectionPillWithHealth(c, "未连接网络", false, false)
+		return
+	}
+	var wiredDown bool
+	if a.scheme != nil {
+		wiredDown, _ = a.lineGateways.unavailable(a.snapshot, *a.scheme)
+	}
+	adapterInfo := func(pref EgressPreference) (displayName, osName, kind string, up, hasDefault bool) {
+		osName = pref.Name
+		kind = "物理网卡"
+		if ad, err := a.snapshot.Adapter(pref.ID); err == nil {
+			if ad.Name != "" {
+				osName = ad.Name
+			}
+			switch ad.Kind {
+			case "Ethernet":
+				kind = "有线"
+			case "Wi-Fi":
+				kind = "无线"
+			}
+			up = ad.Up
+			hasDefault = up && egressHasDefaultRoute(a.snapshot, ad.ID)
+		}
+		if osName == "" {
+			osName = pref.ID
+		}
+		displayName = a.adapterDisplayNameByID(pref.ID, osName)
+		return
+	}
+
+	pName, pOS, pKind, pUp, pDefault := adapterInfo(order[0])
+	pColor := danger
+	pState := "未连接"
+	switch {
+	case pUp && !wiredDown && pDefault:
+		pColor = teal
+		pState = "已联网"
+	case pUp && !wiredDown:
+		pColor = warning
+		pState = "仅内网（无默认网关）"
+	case pUp && wiredDown:
+		pColor = warning
+		pState = "网关无应答（已自动绕开）"
+	}
+	pTip := fmt.Sprintf("#1 主线路：%s（%s）· %s", pName, pKind, pState)
+	if pName != pOS {
+		pTip = fmt.Sprintf("#1 主线路：%s（系统名：%s · %s）· %s", pName, pOS, pKind, pState)
+	}
+	a.renderStatusPill(c, "主 · "+pName, pColor, pTip)
+
+	if len(order) < 2 {
+		return
+	}
+	backupTotal := len(order) - 1
+	backupOnline := 0
+	firstOnlineName := ""
+	var tipLines []string
+	for idx, pref := range order[1:] {
+		bName, bOS, bKind, bUp, bDefault := adapterInfo(pref)
+		bState := "未连接"
+		if bUp && bDefault {
+			bState = "已联网"
+			backupOnline++
+			if firstOnlineName == "" {
+				firstOnlineName = bName
+			}
+		} else if bUp {
+			bState = "仅内网"
+		}
+		if bName != bOS {
+			tipLines = append(tipLines, fmt.Sprintf("#%d 备用：%s（%s · %s）· %s", idx+2, bName, bOS, bKind, bState))
+		} else {
+			tipLines = append(tipLines, fmt.Sprintf("#%d 备用：%s（%s）· %s", idx+2, bName, bKind, bState))
+		}
+	}
+	bTip := strings.Join(tipLines, "\n")
+	primaryHealthy := pUp && !wiredDown && pDefault
+	switch {
+	case !primaryHealthy && firstOnlineName != "":
+		a.renderStatusPill(c, "接管 · "+firstOnlineName, blue, "主线路不可用，当前由备用线路接管：\n"+bTip)
+	case backupOnline == 1 && backupTotal == 1:
+		a.renderStatusPill(c, "备 · "+firstOnlineName, teal, bTip)
+	case backupOnline > 0:
+		a.renderStatusPill(c, fmt.Sprintf("备用 %d/%d", backupOnline, backupTotal), teal, bTip)
+	case backupTotal == 1:
+		a.renderStatusPill(c, "备用 · 待机", muted, bTip)
+	default:
+		a.renderStatusPill(c, fmt.Sprintf("备用 0/%d", backupTotal), muted, bTip)
+	}
+}
+
+func (a *App) renderStatusPill(c *ui.Context, label string, color ui.Color, tip string) {
+	ui.Row(c).Shrink(0).Gap(7).Padding(5, 11).Radius(11).AlignItems(ui.Center).
+		Background(panel).Border(1, line).
+		Tooltip(tip).Children(func() {
+		statusLed(c, color, 6)
+		ui.Text(c, label).FontSize(fontCaption).TextColor(muted).SingleLine()
 	})
 }
 
@@ -863,6 +970,7 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 	ui.Column(c).FillWidth().Gap(14).Children(func() {
 		switch a.settingsTab {
 		case settingsTabGeneral:
+			a.settingsPrimaryLineCard(c)
 			if twoCol {
 				ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Gap(14).Children(func() {
@@ -901,14 +1009,6 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 		if ui.Checkbox(c, &a.silentStart, "静默启动（启动时隐藏到系统托盘）").Changed() {
 			a.setSilentStart(a.silentStart)
 		}
-		var wiredInput, wifiInput ui.Element
-		ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
-			wiredInput = settingsInput(c, &a.wiredDisplayName, "主线路名称", a.wired, 0, settingsIssueFor(issues, "wiredName"))
-			wifiInput = settingsInput(c, &a.wifiDisplayName, "无线线路名称", a.wifi, 0, settingsIssueFor(issues, "wifiName"))
-		})
-		if wiredInput.Changed() || wifiInput.Changed() {
-			a.onAdapterLabelsChanged()
-		}
 		ui.Checkbox(c, &a.autoConnectWifi, "自动连接指定的无线网络")
 		if a.autoConnectWifi {
 			settingsInput(c, &a.wifiAutoConnectSSID, "开机自动连接的无线网络", "无线网络名称 (SSID)", 0, settingsIssueFor(issues, "wifiSSID"))
@@ -922,13 +1022,291 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 	})
 }
 
+type settingsNICDrag struct {
+	ID string
+}
+
+func (a *App) ensureEgressEditor() *DefaultEgressEditor {
+	if a.egressEdit != nil {
+		return a.egressEdit
+	}
+	var applied []EgressPreference
+	if a.scheme != nil {
+		applied = a.scheme.DefaultEgress
+	}
+	if ed, err := OpenDefaultEgressEditor(a.engine.Store.Root, applied); err == nil {
+		a.egressEdit = ed
+	}
+	return a.egressEdit
+}
+
+func (a *App) settingsPhysicalPriorityOrder() []EgressPreference {
+	var raw []EgressPreference
+	if a.egressEdit != nil && len(a.egressEdit.Working) > 0 {
+		raw = EffectiveEgressOrder(a.snapshot, a.egressEdit.Working)
+	} else if a.scheme != nil && len(a.scheme.DefaultEgress) > 0 {
+		raw = EffectiveEgressOrder(a.snapshot, a.scheme.DefaultEgress)
+	} else {
+		raw = RecommendedPhysicalOrder(a.snapshot)
+	}
+	// Display physical adapters (and retained offline physical slots); VPNs
+	// stay managed separately so the primary-line list stays crystal clear.
+	out := make([]EgressPreference, 0, len(raw))
+	for _, pref := range raw {
+		if ad, err := a.snapshot.Adapter(pref.ID); err == nil && !isPhysicalAdapter(ad) {
+			continue
+		}
+		out = append(out, pref)
+	}
+	return out
+}
+
+func (a *App) applySettingsNICOrder() {
+	if a.busy {
+		return
+	}
+	ed := a.ensureEgressEditor()
+	order := a.settingsPhysicalPriorityOrder()
+	if len(order) == 0 {
+		a.status = "未检测到可用物理网卡"
+		return
+	}
+	if ed != nil && len(ed.Working) == 0 {
+		_ = ed.ReplaceOrder(order)
+	}
+	// Keep in-memory wired/wifi aligned with the new #1 / #2 physical slots.
+	tempScheme := a.buildSchemeFromOrder(a.snapshot, order, a.startupEnabled)
+	a.wired = tempScheme.WiredName
+	a.wifi = tempScheme.WifiName
+	a.manualSingleNIC = tempScheme.WifiID == ""
+	a.syncAdapterChoices()
+	targetMode := "split"
+	if a.scheme != nil && a.scheme.Mode != "" {
+		targetMode = a.scheme.Mode
+	}
+	a.applyMode(targetMode)
+}
+
+func (a *App) settingsPrimaryLineCard(c *ui.Context) {
+	width, _ := c.Size()
+	compactRow := width < 920
+	order := a.settingsPhysicalPriorityOrder()
+	subtitle := "排第 1 的是默认主线路，断线时按顺序自动切换，恢复后自动切回（支持拖拽、上下移动或一键设为主线路）。"
+	if a.scheme == nil || len(a.scheme.DefaultEgress) == 0 {
+		subtitle = onboardingTopologySummary(DetectNetworkTopology(a.snapshot))
+	}
+	cardIcon(c, iconLines, "主线路与多网卡优先级", subtitle, func() {
+		if len(order) == 0 {
+			ui.Text(c, "未检测到物理网卡，请连接网线或 Wi-Fi 后刷新。").FontSize(fontSmall).TextColor(muted)
+			return
+		}
+		ui.Column(c).FillWidth().Gap(6).Children(func() {
+			for idx, pref := range order {
+				idx, pref := idx, pref
+				ad, err := a.snapshot.Adapter(pref.ID)
+				found := err == nil
+				osName := pref.Name
+				if found && ad.Name != "" {
+					osName = ad.Name
+				}
+				if osName == "" {
+					osName = pref.ID
+				}
+				name := a.adapterDisplayNameByID(pref.ID, osName)
+				hasCustomName := a.adapterCustomName(pref.ID) != ""
+				kindLabel := "物理网卡"
+				if found {
+					switch ad.Kind {
+					case "Ethernet":
+						kindLabel = "有线"
+					case "Wi-Fi":
+						kindLabel = "无线"
+					}
+				}
+				online := found && ad.Up
+				hasDefault := online && egressHasDefaultRoute(a.snapshot, ad.ID)
+				stateText, stateColor := "未连接", muted
+				if !found {
+					stateText, stateColor = "已移除", warning
+				} else if hasDefault {
+					stateText, stateColor = "已联网", teal
+				} else if online {
+					stateText, stateColor = "仅内网", warning
+				}
+				nameTip := name + "\n系统网卡：" + osName + "\n" + pref.ID
+				if found && strings.TrimSpace(ad.Description) != "" {
+					nameTip = name + "\n系统网卡：" + osName + "\n" + ad.Description + "\n" + pref.ID
+				}
+				isPrimary := idx == 0
+				isRenaming := a.renamingAdapterID == pref.ID
+				rowBg := raised.Alpha(0.55)
+				rowBorder := line
+				if isPrimary {
+					rowBg = teal.Alpha(0.09)
+					rowBorder = teal.Alpha(0.42)
+				}
+				rowCard := ui.Column(c).FillWidth().Padding(8, 10).Gap(8).Radius(9).
+					Background(rowBg).Border(1, rowBorder)
+				if !a.busy && len(order) > 1 {
+					if payload, ok := ui.Drop[settingsNICDrag](rowCard); ok && payload.ID != pref.ID {
+						if ed := a.ensureEgressEditor(); ed != nil {
+							if moveErr := ed.MovePhysicalTo(a.snapshot, payload.ID, idx); moveErr != nil {
+								a.status = "调整优先级失败：" + moveErr.Error()
+							} else {
+								a.status = "已调整网卡优先级，点击「应用主线路顺序」生效"
+							}
+						}
+					}
+					if _, over := ui.DragOver[settingsNICDrag](rowCard); over {
+						rowCard.Border(1.5, teal)
+					}
+				}
+				rowCard.Children(func() {
+					rowBox := ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center)
+					if compactRow {
+						rowBox.Wrap()
+					}
+					rowBox.Children(func() {
+						if len(order) > 1 {
+							handle := iconButton(c, iconDrag, "拖拽排序").Disabled(a.busy)
+							if !a.busy {
+								handle.Drag(settingsNICDrag{ID: pref.ID})
+							}
+						}
+						badge := fmt.Sprintf("#%d 备用", idx+1)
+						badgeColor := muted
+						if isPrimary {
+							badge = "#1 主线路"
+							badgeColor = teal
+						}
+						ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(badgeColor.Alpha(0.14)).Children(func() {
+							ui.Text(c, badge).FontSize(fontCaption).Bold().TextColor(badgeColor).SingleLine()
+						})
+						ui.Row(c).Grow(1).MinWidth(120).Gap(6).AlignItems(ui.Center).Tooltip(nameTip).Children(func() {
+							if name != osName {
+								ui.Text(c, name).FontSize(fontSmall).Bold().SingleLine().Shrink(1).MinWidth(0)
+								ui.Text(c, "("+osName+")").FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+							} else {
+								ui.Text(c, name).FontSize(fontSmall).Bold().Grow(1).MinWidth(0).SingleLine()
+							}
+						})
+						ui.Text(c, kindLabel).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+						ui.Text(c, stateText).FontSize(fontCaption).TextColor(stateColor).SingleLine().Shrink(0)
+						ui.Row(c).Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+							renameTip := "自定义网卡名称"
+							if hasCustomName {
+								renameTip = "修改或还原自定义名称"
+							}
+							iconButton(c, iconEdit, renameTip).Disabled(a.busy).OnClick(func() {
+								if a.renamingAdapterID == pref.ID {
+									a.renamingAdapterID = ""
+									a.renamingAdapterText = ""
+								} else {
+									a.renamingAdapterID = pref.ID
+									a.renamingAdapterText = a.adapterCustomName(pref.ID)
+								}
+							})
+							if len(order) > 1 {
+								if !isPrimary {
+									ui.Button(c, "设为主线路").Height(26).Radius(7).Shrink(0).Disabled(a.busy).OnClick(func() {
+										if ed := a.ensureEgressEditor(); ed != nil {
+											if setErr := ed.SetPhysicalPrimary(a.snapshot, pref.ID, osName); setErr != nil {
+												a.status = "设置主线路失败：" + setErr.Error()
+											} else {
+												a.status = fmt.Sprintf("草稿：已将 %s 设为 #1 主线路，点击「应用主线路顺序」生效", name)
+											}
+										}
+									})
+								}
+								iconButton(c, iconUp, "上移").Disabled(a.busy || idx == 0).OnClick(func() {
+									if ed := a.ensureEgressEditor(); ed != nil {
+										if moveErr := ed.MovePhysical(a.snapshot, pref.ID, -1); moveErr != nil {
+											a.status = "调整优先级失败：" + moveErr.Error()
+										} else {
+											a.status = "已调整网卡优先级，点击「应用主线路顺序」生效"
+										}
+									}
+								})
+								iconButton(c, iconDown, "下移").Disabled(a.busy || idx == len(order)-1).OnClick(func() {
+									if ed := a.ensureEgressEditor(); ed != nil {
+										if moveErr := ed.MovePhysical(a.snapshot, pref.ID, 1); moveErr != nil {
+											a.status = "调整优先级失败：" + moveErr.Error()
+										} else {
+											a.status = "已调整网卡优先级，点击「应用主线路顺序」生效"
+										}
+									}
+								})
+							}
+						})
+					})
+					if isRenaming {
+						ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Padding(2, 0, 0, 0).Children(func() {
+							input := ui.TextInput(c, &a.renamingAdapterText).
+								Label("自定义名称").
+								Placeholder("输入自定义名称，留空恢复系统名「" + osName + "」").
+								Grow(1).MinWidth(180)
+							if input.Submitted() && !a.busy {
+								a.setAdapterCustomName(pref.ID, a.renamingAdapterText)
+							}
+							primaryButton(c, "保存").Height(28).Shrink(0).Disabled(a.busy).OnClick(func() {
+								a.setAdapterCustomName(pref.ID, a.renamingAdapterText)
+							})
+							if hasCustomName {
+								ui.Button(c, "还原默认").Height(28).Radius(8).Shrink(0).Disabled(a.busy).OnClick(func() {
+									a.setAdapterCustomName(pref.ID, "")
+								})
+							}
+							ui.Button(c, "取消").Height(28).Radius(8).Shrink(0).OnClick(func() {
+								a.renamingAdapterID = ""
+								a.renamingAdapterText = ""
+							})
+						})
+					}
+				})
+			}
+		})
+		dirty := a.egressEdit != nil && a.egressEdit.Dirty
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
+			if dirty {
+				ui.Text(c, "优先级草稿未应用").FontSize(fontCaption).TextColor(warning)
+				ui.Button(c, "恢复").Height(28).Radius(8).Disabled(a.busy).OnClick(func() {
+					if err := a.egressEdit.Reset(); err != nil {
+						a.status = "恢复失败：" + err.Error()
+					} else {
+						a.status = "已恢复已应用的主线路顺序"
+					}
+				})
+			} else if len(order) > 1 {
+				ui.Button(c, "按联网状态推荐排序").Height(28).Radius(8).Disabled(a.busy).OnClick(func() {
+					if ed := a.ensureEgressEditor(); ed != nil {
+						_ = ed.ResetPhysicalOrder(a.snapshot, RecommendedPhysicalOrder(a.snapshot))
+						a.status = "已按当前联网状态重排，点击「应用主线路顺序」生效"
+					}
+				})
+			}
+			ui.Box(c).Grow(1)
+			if dirty || a.scheme == nil {
+				primaryButton(c, "应用主线路顺序").Height(28).Disabled(a.busy).OnClick(a.applySettingsNICOrder)
+			}
+		})
+	})
+}
+
 func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
-	cardIcon(c, iconPlug, "代理内核联动", "", func() {
+	cardIcon(c, iconPlug, "代理内核联动", "可选扩展 · 不开启也能完整使用多网卡主备、规则分流、VPN 共存与 DNS 等全部路由能力", func() {
 		enabled := !a.proxyCoreDisabled
-		if ui.Checkbox(c, &enabled, "自动识别并联动本地代理内核（FlClash / Mihomo）").Changed() {
+		if ui.Checkbox(c, &enabled, "启用本地代理内核联动（FlClash / Mihomo）").Changed() {
 			a.proxyCoreDisabled = !enabled
 		}
 		if a.proxyCoreDisabled {
+			if a.envProbe.ExecutablePath != "" || a.envProbe.ControllerOK {
+				ui.Row(c).FillWidth().Padding(8, 10).Gap(8).Radius(8).
+					Background(blue.Alpha(0.08)).Border(1, blue.Alpha(0.28)).AlignItems(ui.Center).Children(func() {
+					statusLed(c, blue, 6)
+					ui.Text(c, "检测到本机已安装代理程序，如需联动规则分流，可勾选上方开关并保存设置。").
+						FontSize(fontCaption).TextColor(blue).Grow(1).MinWidth(0)
+				})
+			}
 			return
 		}
 		ui.Checkbox(c, &a.autoStartFlClash, "应用方案时若代理程序未运行则自动启动")
@@ -993,10 +1371,14 @@ func (a *App) settingsNetworkCardWithIssues(c *ui.Context, issues []settingsIssu
 				a.settingsManagedDNSStatus(c)
 			}
 		}
-		if settingsIssueFor(issues, "companyDNS") != "" || settingsIssueFor(issues, "additionalDirectExclusions") != "" {
+		if settingsIssueFor(issues, "companyDNS") != "" || (!a.proxyCoreDisabled && settingsIssueFor(issues, "additionalDirectExclusions") != "") {
 			a.showNetworkDNSAdvanced = true
 		}
-		ui.Collapsible(c, "DNS 接管与自定义直连排除", &a.showNetworkDNSAdvanced, func() {
+		dnsSectionTitle := "回退 DNS 设置"
+		if !a.proxyCoreDisabled {
+			dnsSectionTitle = "DNS 接管与自定义直连排除"
+		}
+		ui.Collapsible(c, dnsSectionTitle, &a.showNetworkDNSAdvanced, func() {
 			ui.Column(c).FillWidth().Gap(10).Padding(8, 0, 0, 0).Children(func() {
 				ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
 					ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
@@ -1008,12 +1390,12 @@ func (a *App) settingsNetworkCardWithIssues(c *ui.Context, issues []settingsIssu
 				if a.companyDNSManual {
 					settingsInput(c, &a.companyDNS, "回退 DNS", "192.168.1.1", 240, settingsIssueFor(issues, "companyDNS"))
 				}
-				ui.Text(c, "额外直连排除").FontSize(fontCaption).TextColor(muted)
-				ui.TextArea(c, &a.additionalDirectExclusions).Placeholder("每行一个 IP、CIDR 或域名").Height(76).FillWidth()
-				if message := settingsIssueFor(issues, "additionalDirectExclusions"); message != "" {
-					ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
-				}
 				if !a.proxyCoreDisabled {
+					ui.Text(c, "额外直连排除").FontSize(fontCaption).TextColor(muted)
+					ui.TextArea(c, &a.additionalDirectExclusions).Placeholder("每行一个 IP、CIDR 或域名").Height(76).FillWidth()
+					if message := settingsIssueFor(issues, "additionalDirectExclusions"); message != "" {
+						ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
+					}
 					a.dnsPage(c)
 					ui.Row(c).FillWidth().Children(func() {
 						ui.Box(c).Grow(1)
@@ -1361,23 +1743,52 @@ func (a *App) diagnosticOverviewCard(c *ui.Context) {
 				} else {
 					env := EvaluateNetworkEnvironmentWithTunnel(a.snapshot, a.appSettings, a.cachedProxyTunnel(), a.envProbe)
 					diagStatPill(c, fallbackText(env.StrategyTitle, "自动识别"), teal)
-					if a.wired != "" {
+					order := a.settingsPhysicalPriorityOrder()
+					if len(order) > 0 {
+						pOS := order[0].Name
+						pUp := false
+						pDefault := false
+						if ad, err := a.snapshot.Adapter(order[0].ID); err == nil {
+							if ad.Name != "" {
+								pOS = ad.Name
+							}
+							pUp = ad.Up
+							pDefault = pUp && egressHasDefaultRoute(a.snapshot, ad.ID)
+						}
+						pName := a.adapterDisplayNameByID(order[0].ID, pOS)
 						col := danger
-						txt := a.displayWiredName() + " 断开"
-						if a.adapterUp(a.wired) {
+						txt := "主 · " + pName + " 断开"
+						if pUp && pDefault {
 							col = blue
-							txt = a.displayWiredName() + " 在线"
+							txt = "主 · " + pName + " 在线"
+						} else if pUp {
+							col = warning
+							txt = "主 · " + pName + " 仅内网"
 						}
 						diagStatPill(c, txt, col)
-					}
-					if a.wifi != "" && a.wifi != a.wired {
-						col := danger
-						txt := a.displayWifiName() + " 断开"
-						if a.adapterUp(a.wifi) {
-							col = teal
-							txt = a.displayWifiName() + " 在线"
+						if len(order) >= 2 {
+							backupTotal := len(order) - 1
+							backupOnline := 0
+							firstOnline := ""
+							for _, pref := range order[1:] {
+								if ad, err := a.snapshot.Adapter(pref.ID); err == nil && ad.Up && egressHasDefaultRoute(a.snapshot, ad.ID) {
+									backupOnline++
+									if firstOnline == "" {
+										firstOnline = a.adapterDisplayNameByID(pref.ID, ad.Name)
+									}
+								}
+							}
+							switch {
+							case backupOnline == 1 && backupTotal == 1:
+								diagStatPill(c, "备 · "+firstOnline+" 在线", teal)
+							case backupOnline > 0:
+								diagStatPill(c, fmt.Sprintf("备用 %d/%d 在线", backupOnline, backupTotal), teal)
+							case backupTotal == 1:
+								diagStatPill(c, "备用 待机", muted)
+							default:
+								diagStatPill(c, fmt.Sprintf("备用 0/%d 待机", backupTotal), muted)
+							}
 						}
-						diagStatPill(c, txt, col)
 					}
 				}
 			})
@@ -1456,7 +1867,7 @@ func (a *App) ruleSimulatorCard(c *ui.Context) {
 					ui.Text(c, simulationSummary(a.simulationResult)).FontSize(fontSmall).Bold().TextColor(teal).Grow(1).MinWidth(0)
 					iconButton(c, iconCollapse, "关闭模拟结果").Disabled(a.simulationRunning).OnClick(func() { a.simulationResult = SimulationResult{} })
 				})
-				ui.Text(c, "出口："+fallbackText(a.simulationResult.Adapter, "默认线路")).FontSize(fontCaption).TextColor(muted)
+				ui.Text(c, "出口："+fallbackText(a.displayAdapterName(a.simulationResult.Adapter), "默认线路")).FontSize(fontCaption).TextColor(muted)
 				if a.simulationResult.Note != "" {
 					ui.Text(c, a.simulationResult.Note).FontSize(fontCaption).TextColor(warning)
 				}
@@ -1470,8 +1881,12 @@ func (a *App) ruleSimulatorCard(c *ui.Context) {
 
 func (a *App) speedProbeCard(c *ui.Context) {
 	cardIcon(c, iconBolt, "路径测速", "", func() {
+		speedPlaceholder := "留空使用默认测速地址"
+		if !a.proxyCoreDisabled {
+			speedPlaceholder = "留空使用默认节点测速"
+		}
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-			url := formInput(c, &a.speedURL, "测速地址", "留空使用默认节点测速", 0)
+			url := formInput(c, &a.speedURL, "测速地址", speedPlaceholder, 0)
 			ui.Button(c, "开始测速").Height(34).Radius(9).Shrink(0).Disabled(a.diagnosticRunning).OnClick(a.runSpeedProbe)
 			if url.Submitted() && !a.diagnosticRunning {
 				a.runSpeedProbe()
@@ -1578,6 +1993,12 @@ func (a *App) modeStatus() (string, ui.Color) {
 	if a.scheme == nil || !a.scheme.Enabled {
 		return "未启用", muted
 	}
+	if a.proxyCoreDisabled {
+		if a.scheme.Mode == "wifi" || a.currentEffectiveMode() == "wifi" {
+			return "备用线路承载", blue
+		}
+		return "通用网络路由", teal
+	}
 	if a.scheme.Mode == "wifi" || a.currentEffectiveMode() == "wifi" {
 		if effectiveModeDirect(a.scheme.Mode, "wifi") {
 			return "仅无线（直连）", blue
@@ -1593,6 +2014,12 @@ func (a *App) modeStatus() (string, ui.Color) {
 func (a *App) effectiveModeLabel() string {
 	if a.scheme == nil || !a.scheme.Enabled {
 		return "未启用"
+	}
+	if a.proxyCoreDisabled {
+		if a.scheme.Mode == "wifi" || a.currentEffectiveMode() == "wifi" {
+			return "备用线路"
+		}
+		return "通用网络路由"
 	}
 	mode := a.scheme.Mode
 	if a.currentEffectiveMode() == "wifi" {
@@ -1631,6 +2058,15 @@ func (a *App) usageSummary() string {
 		return "已识别" + env.TopologyLabel + " · 推荐" + env.StrategyTitle
 	}
 	effective := a.currentEffectiveMode()
+	if a.proxyCoreDisabled {
+		if a.scheme.Mode == "wifi" || effective == "wifi" {
+			return "备用线路承载 · " + a.displayWifiName()
+		}
+		if a.hasSecondaryWifi() && a.adapterUp(a.wifi) {
+			return "通用网络路由 · 主 " + a.displayWiredName() + " / 备 " + a.displayWifiName()
+		}
+		return "通用网络路由 · " + a.displayWiredName()
+	}
 	if a.scheme.Mode == "wifi" || effective == "wifi" {
 		if effectiveModeDirect(a.scheme.Mode, "wifi") {
 			return "仅无线直连 · " + a.displayWifiName()

@@ -522,6 +522,9 @@ func TestSingleNICWiredSplitProfilePlanAndDNS(t *testing.T) {
 	if overrides == "" {
 		t.Fatal("expected non-empty single-NIC DNS overrides")
 	}
+	if err := (AppSettingsStore{Root: root}).Save(AppSettings{ProxyCoreDisabled: false}); err != nil {
+		t.Fatal(err)
+	}
 	plan, err := BuildApplyPlan(root, scheme, snapshot, "split")
 	if err != nil {
 		t.Fatal(err)

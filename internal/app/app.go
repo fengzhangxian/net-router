@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 	"net-router/internal/logging"
@@ -28,6 +29,7 @@ type App struct {
 	win                         *mygo.Window
 	tray                        *mygo.Tray
 	trayMenu                    *mygo.Menu
+	trayMenuProxyDisabled       bool
 	startup                     Startup
 	startupItem                 *mygo.MenuItem
 	startupEnabled              bool
@@ -48,6 +50,7 @@ type App struct {
 	settingsTab                 int
 	diagTab                     int
 	topo                        TopologyWorkbenchState
+	onboarding                  OnboardingState
 	traffic                     interfaceTrafficTracker
 	trafficWatch                bool
 	trafficWatchMu              sync.Mutex
@@ -150,6 +153,10 @@ type App struct {
 	appearanceSaveTimer         *time.Timer
 	wiredDisplayName            string
 	wifiDisplayName             string
+	customAdapterNames          map[string]string
+	adapterNamesRev             uint64
+	renamingAdapterID           string
+	renamingAdapterText         string
 	adapterLabelRevision        uint64
 	adapterLabelTimer           *time.Timer
 	appearanceRevision          uint64
@@ -480,7 +487,7 @@ func (a *App) refresh() {
 				_, wiredExists := s.Adapter(a.scheme.WiredID)
 				_, wifiExists := s.Adapter(a.scheme.WifiID)
 				missingSavedAdapter := (a.scheme.WiredID != "" && wiredExists != nil) || (a.scheme.WifiID != "" && wifiExists != nil)
-				if a.scheme.AutoAdaptNICs || missingSavedAdapter {
+				if a.scheme.AutoAdaptNICs || missingSavedAdapter || len(a.scheme.DefaultEgress) > 0 {
 					adapted := resolveSchemeAdapters(*a.scheme, s)
 					if adapted.WiredName != "" {
 						a.wired = adapted.WiredName
@@ -533,6 +540,14 @@ func (a *App) refresh() {
 				a.status = "网络状态已刷新；" + a.startupNote
 			} else {
 				a.status = "已刷新"
+			}
+			if a.onboarding.Open {
+				a.refreshOnboardingOrder()
+			} else if !a.onboarding.AutoChecked && !a.windowHidden.Load() {
+				a.onboarding.AutoChecked = true
+				if a.scheme == nil && !a.appSettings.SetupCompleted && !a.onboarding.Dismissed {
+					a.openOnboardingWizard(false)
+				}
 			}
 			if a.win != nil && !a.startupUpdateChecked {
 				a.startupUpdateChecked = true
@@ -857,9 +872,13 @@ func firstIPv4DNS(adapter network.Adapter) string {
 }
 
 func (a *App) applyAppSettings(settings AppSettings) {
+	settings.AdapterDisplayNames = cloneStringMap(settings.AdapterDisplayNames)
 	a.appSettings = settings
 	a.settingsBaseline = settings
+	a.settingsBaseline.AdapterDisplayNames = cloneStringMap(settings.AdapterDisplayNames)
 	a.settingsBaselineSet = true
+	a.customAdapterNames = cloneStringMap(settings.AdapterDisplayNames)
+	a.adapterNamesRev++
 	a.tableDensity = settings.TableDensity
 	if a.tableDensity == "" {
 		a.tableDensity = defaultTableDensity
@@ -879,6 +898,9 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.managedDNSListen = settings.ManagedDNS.ListenAddress
 	a.refreshIPv6GuardStatus()
 	a.proxyCoreDisabled = settings.ProxyCoreDisabled
+	if a.tray != nil && a.trayMenuProxyDisabled != a.proxyCoreDisabled {
+		a.syncStartupMenu()
+	}
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.autoApplyOnStart = settings.AutoApplyOnStart
 	a.silentStart = settings.SilentStart
@@ -915,7 +937,128 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	}
 }
 
+func (a *App) adapterCustomName(id string) string {
+	if len(a.customAdapterNames) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(a.customAdapterNames[strings.TrimSpace(id)])
+}
+
+func isGenericLegacySlotLabel(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "", "主线路", "无线线路", "备用线路":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) adapterDisplayNameByID(id, fallbackName string) string {
+	if custom := a.adapterCustomName(id); custom != "" {
+		return custom
+	}
+	osName := strings.TrimSpace(fallbackName)
+	if ad, err := a.snapshot.Adapter(id); err == nil && strings.TrimSpace(ad.Name) != "" {
+		osName = ad.Name
+	}
+	if osName == "" {
+		osName = id
+	}
+	if a.wired != "" && strings.EqualFold(osName, a.wired) && !isGenericLegacySlotLabel(a.wiredDisplayName) {
+		return strings.TrimSpace(a.wiredDisplayName)
+	}
+	if a.wifi != "" && strings.EqualFold(osName, a.wifi) && !isGenericLegacySlotLabel(a.wifiDisplayName) {
+		return strings.TrimSpace(a.wifiDisplayName)
+	}
+	return osName
+}
+
+func (a *App) setAdapterCustomName(id, rawName string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	name := strings.TrimSpace(rawName)
+	if strings.ContainsAny(name, "\r\n") {
+		a.status = "网卡自定义名称不能包含换行"
+		return
+	}
+	if utf8.RuneCountInString(name) > 80 {
+		a.status = "网卡自定义名称不能超过 80 个字符"
+		return
+	}
+	osName := id
+	if ad, err := a.snapshot.Adapter(id); err == nil && strings.TrimSpace(ad.Name) != "" {
+		osName = ad.Name
+	}
+	next := cloneStringMap(a.customAdapterNames)
+	if name == "" || name == osName {
+		delete(next, id)
+		if len(next) == 0 {
+			next = nil
+		}
+		name = ""
+	} else {
+		if next == nil {
+			next = make(map[string]string, 1)
+		}
+		next[id] = name
+	}
+	a.customAdapterNames = next
+	a.appSettings.AdapterDisplayNames = cloneStringMap(next)
+	if a.settingsBaselineSet {
+		a.settingsBaseline.AdapterDisplayNames = cloneStringMap(next)
+	}
+	a.adapterNamesRev++
+	if a.renamingAdapterID == id {
+		a.renamingAdapterID = ""
+		a.renamingAdapterText = ""
+	}
+	a.syncAdapterChoices()
+	if name == "" {
+		a.status = fmt.Sprintf("已恢复「%s」的系统默认名称", osName)
+	} else {
+		a.status = fmt.Sprintf("已将「%s」命名为「%s」", osName, name)
+	}
+	rev := a.adapterNamesRev
+	snapshotNames := cloneStringMap(next)
+	persist := func() {
+		saved, err := a.appSettingsStore.Update(func(s *AppSettings) error {
+			s.AdapterDisplayNames = cloneStringMap(snapshotNames)
+			return nil
+		})
+		a.postUI(func() {
+			if rev != a.adapterNamesRev {
+				return
+			}
+			if err != nil {
+				a.status = "网卡自定义名称保存失败：" + err.Error()
+				return
+			}
+			a.appSettings.AdapterDisplayNames = cloneStringMap(saved.AdapterDisplayNames)
+			if a.settingsBaselineSet {
+				a.settingsBaseline.AdapterDisplayNames = cloneStringMap(saved.AdapterDisplayNames)
+			}
+		})
+	}
+	if a.win == nil {
+		persist()
+		return
+	}
+	go persist()
+}
+
 func (a *App) displayWiredName() string {
+	if a.wired != "" {
+		for _, ad := range a.snapshot.Adapters {
+			if strings.EqualFold(ad.Name, a.wired) {
+				if custom := a.adapterCustomName(ad.ID); custom != "" {
+					return custom
+				}
+				break
+			}
+		}
+	}
 	if name := strings.TrimSpace(a.wiredDisplayName); name != "" {
 		return name
 	}
@@ -923,6 +1066,16 @@ func (a *App) displayWiredName() string {
 }
 
 func (a *App) displayWifiName() string {
+	if a.wifi != "" {
+		for _, ad := range a.snapshot.Adapters {
+			if strings.EqualFold(ad.Name, a.wifi) {
+				if custom := a.adapterCustomName(ad.ID); custom != "" {
+					return custom
+				}
+				break
+			}
+		}
+	}
 	if name := strings.TrimSpace(a.wifiDisplayName); name != "" {
 		return name
 	}
@@ -930,6 +1083,16 @@ func (a *App) displayWifiName() string {
 }
 
 func (a *App) displayAdapterName(actual string) string {
+	if actual != "" && len(a.customAdapterNames) > 0 {
+		for _, ad := range a.snapshot.Adapters {
+			if strings.EqualFold(ad.Name, actual) {
+				if custom := a.adapterCustomName(ad.ID); custom != "" {
+					return custom
+				}
+				break
+			}
+		}
+	}
 	switch actual {
 	case a.wired:
 		return a.displayWiredName()
@@ -1431,7 +1594,7 @@ func (a *App) retryAutoApply() error {
 		return err
 	}
 	if scheme == nil || !scheme.Enabled {
-		return errors.New("没有已启用的双网卡方案")
+		return errors.New("没有已启用的网络方案")
 	}
 	settings, err := a.appSettingsStore.Load()
 	if err != nil {
@@ -1630,7 +1793,9 @@ func (a *App) saveAppSettings() {
 				incoming.HighContrastBackground, incoming.TableDensity = current.HighContrastBackground, current.TableDensity
 				incoming.AutoApplyOnStart = current.AutoApplyOnStart
 				incoming.SilentStart = current.SilentStart
+				incoming.SetupCompleted = current.SetupCompleted || incoming.SetupCompleted
 				incoming.DNS = current.DNS
+				incoming.AdapterDisplayNames = cloneStringMap(current.AdapterDisplayNames)
 				*current = incoming
 				return nil
 			}); err != nil {
@@ -1647,12 +1812,20 @@ func (a *App) saveAppSettings() {
 		if err != nil {
 			return err
 		}
+		var refreshedProbe *ProxyEnvironmentProbe
+		if !saved.ProxyCoreDisabled {
+			p := ProbeProxyEnvironment(a.engine.Store.Root, saved)
+			refreshedProbe = &p
+		}
 		scheme, err := a.schemeStore.Load()
 		if err != nil {
 			return err
 		}
 		a.postUI(func() {
 			a.applyAppSettings(saved)
+			if refreshedProbe != nil {
+				a.envProbe = *refreshedProbe
+			}
 			if saved.ProxyCoreDisabled {
 				a.syncWarnings = nil
 			}
@@ -2053,7 +2226,12 @@ func (a *App) operation(kind operationKind, label string, fn func() error) {
 
 func (a *App) named(name string) (network.Adapter, error) {
 	for _, nic := range a.snapshot.Adapters {
-		if nic.Name == name || a.displayAdapterName(nic.Name) == name {
+		if nic.Name == name {
+			return nic, nil
+		}
+	}
+	for _, nic := range a.snapshot.Adapters {
+		if a.adapterDisplayNameByID(nic.ID, nic.Name) == name || a.displayAdapterName(nic.Name) == name {
 			return nic, nil
 		}
 	}
@@ -2183,7 +2361,11 @@ func (a *App) applyMode(mode string) {
 		// adapter is active; single-NIC split runs natively on the sole line.
 		if shouldValidateSplitPriority(a.snapshot, wired.ID, wifi.ID, a.autoFallback) {
 			if _, err := network.MakePriorityPlan(a.snapshot, wired.ID, wifi.ID); err != nil {
-				a.status = "当前网络不能启用智能分流：" + err.Error()
+				if a.proxyCoreDisabled {
+					a.status = "当前网络不能应用路由方案：" + err.Error()
+				} else {
+					a.status = "当前网络不能启用智能分流：" + err.Error()
+				}
 				return
 			}
 		}
@@ -2193,14 +2375,23 @@ func (a *App) applyMode(mode string) {
 	if primary := primarySubscriptionSource(savedSubscriptions); primary != nil && primary.URL != "" {
 		profileMode = "subscription"
 	}
+	egressOrder := a.egressAppliedOrderForSave(a.snapshot)
+	schemeName := modeName(persistedMode)
+	if a.proxyCoreDisabled {
+		schemeName = "通用网络路由"
+	}
+	autoAdapt := !a.manualSingleNIC
+	if len(egressOrder) > 0 {
+		autoAdapt = false
+	}
 	scheme := DesktopScheme{
-		ID: "default", Name: modeName(persistedMode), Mode: persistedMode, Enabled: true,
+		ID: "default", Name: schemeName, Mode: persistedMode, Enabled: true,
 		WiredID: wired.ID, WiredName: wired.Name, WifiID: wifi.ID, WifiName: wifi.Name,
 		ProfileMode: profileMode, SubscriptionURL: a.subscriptionURL, ProfileSource: a.source,
 		Subscriptions: append([]SubscriptionSource(nil), savedSubscriptions...),
 		CompanyDNS:    a.companyDNS, CompanyDNSManual: a.companyDNSManual, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
-		AutoAdaptNICs: !a.manualSingleNIC,
-		DefaultEgress: a.egressAppliedOrderForSave(a.snapshot),
+		AutoAdaptNICs: autoAdapt,
+		DefaultEgress: egressOrder,
 	}
 	if !a.snapshot.Elevated {
 		if a.busy {
@@ -2279,6 +2470,25 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 	scheme = resolveSchemeAdapters(scheme, snapshot)
 	switch mode {
 	case "wifi":
+		if len(scheme.DefaultEgress) > 0 {
+			wiredDown, _ := a.lineGateways.unavailable(snapshot, scheme)
+			if !wiredDown {
+				// Primary is offline/unplugged; applying the ordered egress list
+				// automatically skips offline slots and assigns metrics 2, 3, ...
+				// to remaining online adapters in the user's exact priority order.
+				err := a.applyEgressOrderQuiet(scheme.DefaultEgress, snapshot, sync, true)
+				if err == nil {
+					a.tempFailoverMetric.clear()
+				}
+				return err
+			}
+			// Primary has a dead gateway (fake-online): rank healthy physical
+			// slots ahead of dead-gateway slots so #2 beats #3/#4 deterministically.
+			reordered := a.egressOrderDemotingDeadGateways(scheme, snapshot)
+			if len(reordered) > 0 {
+				return a.applyEgressOrderQuiet(reordered, snapshot, sync, true)
+			}
+		}
 		return a.applyWifiGatewayMetrics(scheme, snapshot, sync)
 	case "wired":
 		var err error
@@ -2353,6 +2563,10 @@ func (a *App) applyModeMetrics(scheme DesktopScheme, snapshot network.Snapshot, 
 // succeed. Entries that cannot take part (offline, removed, no default route)
 // keep their slot so they return to the same position once reachable again.
 func (a *App) applyEgressOrder(order []EgressPreference, snapshot network.Snapshot, sync func() error) error {
+	return a.applyEgressOrderQuiet(order, snapshot, sync, false)
+}
+
+func (a *App) applyEgressOrderQuiet(order []EgressPreference, snapshot network.Snapshot, sync func() error, quietSkipped bool) error {
 	result, err := ApplyDefaultEgressWithSync(snapshot, order, a.engine.Net.SetMetric, sync)
 	if err != nil {
 		return err
@@ -2366,7 +2580,7 @@ func (a *App) applyEgressOrder(order []EgressPreference, snapshot network.Snapsh
 				return
 			}
 		}
-		if len(skipped) > 0 {
+		if !quietSkipped && len(skipped) > 0 {
 			notes := make([]string, 0, len(skipped))
 			for _, skip := range skipped {
 				notes = append(notes, egressLabel(skip.Preference)+"："+skip.Reason)
@@ -2375,6 +2589,28 @@ func (a *App) applyEgressOrder(order []EgressPreference, snapshot network.Snapsh
 		}
 	})
 	return nil
+}
+
+// egressOrderDemotingDeadGateways keeps all healthy adapters in the user's
+// relative order ahead of adapters confirmed down by gateway/upstream probes.
+func (a *App) egressOrderDemotingDeadGateways(scheme DesktopScheme, snapshot network.Snapshot) []EgressPreference {
+	effective := EffectiveEgressOrder(snapshot, scheme.DefaultEgress)
+	if len(effective) == 0 {
+		return nil
+	}
+	healthy := make([]EgressPreference, 0, len(effective))
+	dead := make([]EgressPreference, 0, len(effective))
+	for _, pref := range effective {
+		if a.lineGateways.isAdapterDown(snapshot, scheme, pref.ID) {
+			dead = append(dead, pref)
+		} else {
+			healthy = append(healthy, pref)
+		}
+	}
+	if len(dead) == 0 || len(healthy) == 0 {
+		return nil
+	}
+	return append(healthy, dead...)
 }
 
 // egressAppliedOrderForSave persists the user-ranked order, appending newly
@@ -2429,12 +2665,12 @@ func (a *App) waitAndApplyScheme() {
 		}
 		if scheme == nil {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用未找到方案文件")
-			a.setAutoStatus("没有已启用的双网卡方案", false)
+			a.setAutoStatus("没有已启用的网络方案", false)
 			return
 		}
 		if !scheme.Enabled {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用方案处于停用状态")
-			a.setAutoStatus("没有已启用的双网卡方案", false)
+			a.setAutoStatus("没有已启用的网络方案", false)
 			return
 		}
 		s, err := a.engine.Net.Snapshot()
@@ -2832,6 +3068,9 @@ func (a *App) startRouteWatch() {
 										}
 										a.syncAdapterChoices()
 									}
+									if a.onboarding.Open {
+										a.refreshOnboardingOrder()
+									}
 									a.refreshIPv6GuardStatus()
 								})
 							}
@@ -2973,11 +3212,7 @@ func (a *App) startRouteWatch() {
 								result, innerErr = a.syncConfigurationLocked(effective, fresh, false, scheme.Mode, false)
 								if effectiveFallback != "" && result.FallbackReason == "" {
 									if effectiveMode != scheme.Mode {
-										if effectiveMode == "wifi" {
-											result.FallbackReason = wifiFallbackMessage(scheme.Mode)
-										} else {
-											result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载：" + effectiveFallback
-										}
+										result.FallbackReason = formatFallbackNotice(fresh, effective, settings, scheme.Mode, effectiveMode, effectiveFallback)
 									} else {
 										result.FallbackReason = effectiveFallback
 									}
@@ -3001,7 +3236,8 @@ func (a *App) startRouteWatch() {
 								case result.FallbackReason != "":
 									message = result.FallbackReason
 								case previousMode == "wifi" && desiredMode != "wifi":
-									message = "有线线路已恢复，已回到" + modeName(desiredMode)
+									primaryName := fallbackText(settings.AdapterLabel(effective.WiredID, effective.WiredName), "主线路")
+									message = fmt.Sprintf("主线路（%s）已恢复，已回到%s", primaryName, modeNameForSettings(desiredMode, settings))
 								case len(result.Warnings) > 0:
 									message = result.Warnings[0]
 								}
@@ -3036,7 +3272,7 @@ func (a *App) startRouteWatch() {
 								// stale "no network" status.
 								lastHealthError = ""
 								a.resetAutoApplyRetry()
-								message := "网络已恢复，" + modeName(desiredMode) + "继续运行"
+								message := "网络已恢复，" + modeNameForSettings(desiredMode, settings) + "继续运行"
 								a.networkRecovery.complete(time.Now(), fingerprint, message)
 								a.setAutoStatus(message, false)
 							}
@@ -3053,12 +3289,9 @@ func (a *App) startRouteWatch() {
 							}
 							if err == nil && needRuntime && repaired == 0 {
 								a.resetAutoApplyRetry()
-								message := "网络已恢复，" + modeName(desiredMode) + "继续运行"
+								message := "网络已恢复，" + modeNameForSettings(desiredMode, settings) + "继续运行"
 								if fallbackReason != "" {
-									message = fallbackStatusMessage(desiredMode, fallbackReason)
-									if desiredMode == "wifi" {
-										message = wifiFallbackMessage(scheme.Mode)
-									}
+									message = formatFallbackNotice(snapshot, resolvedScheme, settings, scheme.Mode, desiredMode, fallbackReason)
 								}
 								a.networkRecovery.complete(time.Now(), fingerprint, message)
 								a.setAutoStatus(message, false)
@@ -3103,14 +3336,14 @@ func (a *App) startRouteWatch() {
 								}
 							}
 							adaptedWired, adaptedWifi := resolvedScheme.WiredName, resolvedScheme.WifiName
-							adaptNICs := resolvedScheme.AutoAdaptNICs
+							adaptNICs := resolvedScheme.AutoAdaptNICs || len(resolvedScheme.DefaultEgress) > 0
 							if a.win != nil {
 								a.postUI(func() {
 									a.snapshot = uiSnap
 									a.envProbe = envProbe
 									a.proxyTunnelCacheKey = ""
 									a.lastRefresh = time.Now().Format("15:04:05")
-									if adaptNICs && !a.manualSingleNIC {
+									if adaptNICs && (!a.manualSingleNIC || len(resolvedScheme.DefaultEgress) > 0) {
 										if adaptedWired != "" {
 											a.wired = adaptedWired
 										}
@@ -3127,10 +3360,7 @@ func (a *App) startRouteWatch() {
 						}
 						if err == nil && fallbackReason != "" && desiredMode != scheme.Mode && lastHealthError != fallbackReason {
 							lastHealthError = fallbackReason
-							message := fallbackStatusMessage(desiredMode, fallbackReason)
-							if desiredMode == "wifi" {
-								message = wifiFallbackMessage(scheme.Mode)
-							}
+							message := formatFallbackNotice(snapshot, resolvedScheme, settings, scheme.Mode, desiredMode, fallbackReason)
 							a.setAutoStatus(message, false)
 						}
 					}
@@ -3296,13 +3526,7 @@ func (a *App) synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload bool) 
 	effective = a.applyGatewayHealthToScheme(effective, snapshot)
 	result, err := a.syncConfigurationLocked(effective, snapshot, forceFetch, scheme.Mode, forceFlClashReload)
 	if fallbackReason != "" {
-		if mode == "wifi" {
-			result.FallbackReason = wifiFallbackMessage(scheme.Mode)
-		} else if mode == "split" {
-			result.FallbackReason = fallbackReason
-		} else {
-			result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载：" + fallbackReason
-		}
+		result.FallbackReason = formatFallbackNotice(snapshot, effective, settings, scheme.Mode, mode, fallbackReason)
 	}
 	return result, err
 }
@@ -3333,14 +3557,8 @@ func (a *App) syncConfigurationLocked(scheme DesktopScheme, snapshot network.Sna
 		a.runtimeStateMu.Unlock()
 	}
 	if persistedMode != "" && scheme.Mode != persistedMode {
-		switch scheme.Mode {
-		case "wired":
-			result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载"
-		case "wifi":
-			result.FallbackReason = wifiFallbackMessage(persistedMode)
-		default:
-			result.FallbackReason = "已恢复到用户配置的智能分流模式"
-		}
+		settings := schemeSettingsOrDefault(a.engine.Store.Root)
+		result.FallbackReason = formatFallbackNotice(snapshot, scheme, settings, persistedMode, scheme.Mode, "")
 	}
 	if result.CompletedAt != "" {
 		a.postUI(func() {
@@ -3467,6 +3685,56 @@ func modeName(mode string) string {
 	}
 }
 
+func modeNameForSettings(mode string, settings AppSettings) string {
+	if settings.ProxyCoreDisabled {
+		if mode == "wifi" {
+			return "备用线路"
+		}
+		return "通用网络路由"
+	}
+	return modeName(mode)
+}
+
+func formatFallbackNotice(snapshot network.Snapshot, resolved DesktopScheme, settings AppSettings, persistedMode, effectiveMode, fallbackReason string) string {
+	switch effectiveMode {
+	case "wifi":
+		if !settings.ProxyCoreDisabled {
+			pAd, pErr := snapshot.Adapter(resolved.WiredID)
+			sAd, sErr := snapshot.Adapter(resolved.WifiID)
+			classic := (pErr != nil || pAd.Kind == "Ethernet") && (sErr != nil || sAd.Kind == "Wi-Fi")
+			if classic {
+				return wifiFallbackMessage(persistedMode)
+			}
+		}
+		if strings.TrimSpace(fallbackReason) != "" {
+			return fallbackReason
+		}
+		customResolved := resolved
+		customResolved.WiredName = settings.AdapterLabel(resolved.WiredID, resolved.WiredName)
+		customResolved.WifiName = settings.AdapterLabel(resolved.WifiID, resolved.WifiName)
+		return primaryFailoverReason(snapshot, customResolved, false, false)
+	case "wired":
+		if settings.ProxyCoreDisabled {
+			if strings.TrimSpace(fallbackReason) != "" {
+				return fallbackReason
+			}
+			return "已由主线路承载流量"
+		}
+		if strings.TrimSpace(fallbackReason) != "" {
+			return "智能分流暂时不可用，主线路正在临时承载：" + fallbackReason
+		}
+		return "智能分流暂时不可用，主线路正在临时承载"
+	default:
+		if strings.TrimSpace(fallbackReason) != "" {
+			return fallbackReason
+		}
+		if settings.ProxyCoreDisabled {
+			return "已恢复到通用网络路由模式"
+		}
+		return "已恢复到用户配置的智能分流模式"
+	}
+}
+
 // fallbackStatusMessage renders the temporary mode used while the configured
 // primary line is unavailable. The wireless line is never persisted as the
 // selected mode; it only carries traffic until the original line recovers.
@@ -3547,8 +3815,12 @@ func (a *App) currentSchemeFromForm() (DesktopScheme, error) {
 	// Build from a copy: a preview must not change the active scheme.
 	current := a.scheme
 	if current == nil {
+		schemeName := "智能分流"
+		if a.proxyCoreDisabled {
+			schemeName = "通用网络路由"
+		}
 		current = &DesktopScheme{
-			ID: "default", Name: "智能分流", Mode: "split", Enabled: true,
+			ID: "default", Name: schemeName, Mode: "split", Enabled: true,
 			WiredID: wired.ID, WiredName: wired.Name, WifiID: wifi.ID, WifiName: wifi.Name,
 			CompanyDNS: a.companyDNS, CompanyDNSManual: a.companyDNSManual, ProfileExclusions: a.exclusions, FailoverToWired: true, StartOnLogin: a.autoApply,
 			AutoAdaptNICs: !a.manualSingleNIC,

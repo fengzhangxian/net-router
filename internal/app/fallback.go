@@ -278,11 +278,14 @@ func defaultPhysicalEgressAdapter(snapshot network.Snapshot) (network.Adapter, b
 }
 
 // resolveSchemeAdapters aligns saved scheme adapter IDs/names with the current
-// snapshot. If a saved GUID is stale (e.g. after moving config to another PC or
-// reinstalling a NIC driver), it matches by saved adapter name; if neither
-// configured line matches a usable physical adapter on a single-NIC machine, it
-// binds the primary line to the active physical default-route adapter.
+// snapshot. When the user saved an explicit DefaultEgress priority order, that
+// order is strictly authoritative: #1 physical adapter is Primary and the
+// highest-priority active physical adapter after #1 is Secondary (or #2 if
+// none are active). Otherwise legacy WiredID/WifiID matching applies.
 func resolveSchemeAdapters(scheme DesktopScheme, snapshot network.Snapshot) DesktopScheme {
+	if len(scheme.DefaultEgress) > 0 {
+		return resolveSchemeFromEgressOrder(scheme, snapshot)
+	}
 	matchLine := func(id, name, excludeID string) (network.Adapter, bool) {
 		if strings.TrimSpace(id) != "" {
 			if a, err := snapshot.Adapter(id); err == nil && a.ID != excludeID {
@@ -355,6 +358,105 @@ func resolveSchemeAdapters(scheme DesktopScheme, snapshot network.Snapshot) Desk
 	return scheme
 }
 
+// resolveSchemeFromEgressOrder derives the primary (WiredID) and active
+// secondary/fallback (WifiID) slots directly from the user's explicit
+// DefaultEgress priority list, supporting 1, 2, or N physical NICs (wired and
+// wireless in any combination) without ever inverting the user's chosen order.
+func resolveSchemeFromEgressOrder(scheme DesktopScheme, snapshot network.Snapshot) DesktopScheme {
+	effective := EffectiveEgressOrder(snapshot, scheme.DefaultEgress)
+	// Check whether any explicitly persisted adapter in DefaultEgress (or
+	// WiredID/WifiID) still exists on this machine. If none exist (e.g. config
+	// migrated to another PC or driver reinstall regenerated all GUIDs), fall
+	// back to live recommended physical order so the machine is never locked
+	// behind a ghost offline #1 slot.
+	anyPersistedFound := false
+	for _, pref := range scheme.DefaultEgress {
+		if _, err := snapshot.Adapter(pref.ID); err == nil {
+			anyPersistedFound = true
+			break
+		}
+	}
+	if !anyPersistedFound {
+		if scheme.WiredID != "" {
+			if _, err := snapshot.Adapter(scheme.WiredID); err == nil {
+				anyPersistedFound = true
+			}
+		}
+		if !anyPersistedFound && scheme.WifiID != "" {
+			if _, err := snapshot.Adapter(scheme.WifiID); err == nil {
+				anyPersistedFound = true
+			}
+		}
+	}
+
+	type resolvedSlot struct {
+		id     string
+		name   string
+		found  bool
+		active bool
+	}
+	physicals := make([]resolvedSlot, 0, len(effective))
+	if !anyPersistedFound {
+		for _, ad := range RecommendedPhysicalAdapters(snapshot) {
+			physicals = append(physicals, resolvedSlot{
+				id:     ad.ID,
+				name:   ad.Name,
+				found:  true,
+				active: adapterCarriesTraffic(snapshot, ad.ID),
+			})
+		}
+	} else {
+		for _, pref := range effective {
+			if ad, err := snapshot.Adapter(pref.ID); err == nil {
+				if !isPhysicalAdapter(ad) {
+					continue
+				}
+				physicals = append(physicals, resolvedSlot{
+					id:     ad.ID,
+					name:   ad.Name,
+					found:  true,
+					active: adapterCarriesTraffic(snapshot, ad.ID),
+				})
+			} else if pref.ID != "" && (pref.ID == scheme.WiredID || pref.ID == scheme.WifiID) {
+				// Retain an absent primary/secondary physical adapter identity
+				// (e.g., unplugged USB dock) while other saved adapters exist on
+				// this machine, so re-docking restores its exact priority slot.
+				physicals = append(physicals, resolvedSlot{
+					id:     pref.ID,
+					name:   pref.Name,
+					found:  false,
+					active: false,
+				})
+			}
+		}
+	}
+	if len(physicals) == 0 {
+		return scheme
+	}
+	primary := physicals[0]
+	scheme.WiredID = primary.id
+	if primary.name != "" {
+		scheme.WiredName = primary.name
+	}
+	scheme.WifiID, scheme.WifiName = "", ""
+	if len(physicals) > 1 {
+		// Pick the highest-priority online physical fallback after #1; if none
+		// are currently carrying traffic, keep #2 as the designated secondary.
+		secondary := physicals[1]
+		for _, candidate := range physicals[1:] {
+			if candidate.active {
+				secondary = candidate
+				break
+			}
+		}
+		if secondary.id != primary.id {
+			scheme.WifiID = secondary.id
+			scheme.WifiName = secondary.name
+		}
+	}
+	return scheme
+}
+
 // effectiveSplitSchemeForGateways redirects split-mode proxy egress to the
 // healthy primary line when the secondary wireless line is up at the OS level
 // but confirmed unreachable by gateway/upstream probes (fake-online Wi-Fi).
@@ -402,7 +504,17 @@ func splitProxyAdapter(scheme DesktopScheme, snapshot network.Snapshot) (id, nam
 // currently carry traffic.
 func hasUsableLine(snapshot network.Snapshot, scheme DesktopScheme) bool {
 	resolved := resolveSchemeAdapters(scheme, snapshot)
-	return adapterCarriesTraffic(snapshot, resolved.WiredID) || adapterCarriesTraffic(snapshot, resolved.WifiID)
+	if adapterCarriesTraffic(snapshot, resolved.WiredID) || adapterCarriesTraffic(snapshot, resolved.WifiID) {
+		return true
+	}
+	if len(resolved.DefaultEgress) > 0 {
+		for _, pref := range EffectiveEgressOrder(snapshot, resolved.DefaultEgress) {
+			if ad, err := snapshot.Adapter(pref.ID); err == nil && isPhysicalAdapter(ad) && adapterCarriesTraffic(snapshot, ad.ID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasPhysicalWifiAdapter reports whether the machine currently exposes a Wi-Fi
@@ -468,26 +580,70 @@ func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, sna
 	return resolveEffectiveModeInMemory(resolved, snapshot, settings, tunnel, controllerOK, wiredDown, wifiDown)
 }
 
+// primaryFailoverReason formats an accurate user-facing reason when the
+// primary line is unavailable and traffic fails over to the secondary line.
+func primaryFailoverReason(snapshot network.Snapshot, resolved DesktopScheme, wiredDown, upstreamOnly bool) string {
+	primaryAdapter, primaryErr := snapshot.Adapter(resolved.WiredID)
+	secondaryAdapter, secondaryErr := snapshot.Adapter(resolved.WifiID)
+	classicWiredToWifi := (primaryErr != nil || primaryAdapter.Kind == "Ethernet") && (secondaryErr != nil || secondaryAdapter.Kind == "Wi-Fi")
+	if classicWiredToWifi {
+		if wiredDown {
+			if upstreamOnly {
+				return "有线线路无法连通外网，使用无线线路"
+			}
+			return "有线默认网关连续探测无应答，使用无线线路"
+		}
+		return "有线线路不可用，使用无线线路"
+	}
+	pName := fallbackText(resolved.WiredName, "主线路")
+	sName := fallbackText(resolved.WifiName, "备用线路")
+	if wiredDown {
+		if upstreamOnly {
+			return fmt.Sprintf("主线路（%s）无法连通外网，已切换至备用线路（%s）", pName, sName)
+		}
+		return fmt.Sprintf("主线路（%s）网关无应答，已切换至备用线路（%s）", pName, sName)
+	}
+	return fmt.Sprintf("主线路（%s）不可用，已切换至备用线路（%s）", pName, sName)
+}
+
+// secondaryFailoverReason formats the notice when a secondary line fails while
+// the primary line remains healthy. In pure-routing mode it never mentions proxy.
+func secondaryFailoverReason(snapshot network.Snapshot, resolved DesktopScheme, settings AppSettings, upstreamOnly bool) string {
+	if settings.ProxyCoreDisabled {
+		return ""
+	}
+	secondaryAdapter, secondaryErr := snapshot.Adapter(resolved.WifiID)
+	isWifi := secondaryErr != nil || secondaryAdapter.Kind == "Wi-Fi"
+	if isWifi {
+		if upstreamOnly {
+			return "备用无线线路无法连通外网，代理临时改走主线路"
+		}
+		return "备用无线网关连续探测无应答，代理临时改走主线路"
+	}
+	sName := fallbackText(resolved.WifiName, "备用线路")
+	if upstreamOnly {
+		return fmt.Sprintf("备用线路（%s）无法连通外网，代理临时改走主线路", sName)
+	}
+	return fmt.Sprintf("备用线路（%s）网关无应答，代理临时改走主线路", sName)
+}
+
 // resolveEffectiveModeInMemory computes the effective operating mode using
 // already-resolved in-memory state (zero disk I/O, zero HTTP calls) so UI
 // rendering never blocks on the FlClash controller or filesystem.
 func resolveEffectiveModeInMemory(resolved DesktopScheme, snapshot network.Snapshot, settings AppSettings, tunnel ProxyTunnelResolution, controllerOK, wiredDown, wifiDown bool) (string, string) {
 	wiredUsable := !wiredDown && adapterCarriesTraffic(snapshot, resolved.WiredID)
 	wifiUsable := !wifiDown && resolved.WifiID != "" && resolved.WifiID != resolved.WiredID && adapterCarriesTraffic(snapshot, resolved.WifiID)
-	// When only the wireless line can carry traffic, run directly on it
-	// (split stays split over Wi-Fi; direct stays direct over Wi-Fi).
+	// When only the secondary/fallback line can carry traffic, run directly on it
+	// (split stays split over fallback; direct stays direct over fallback).
 	if !wiredUsable && wifiUsable {
 		if strings.TrimSpace(resolved.WiredID) == "" && strings.TrimSpace(resolved.WiredName) == "" {
 			return "wifi", ""
 		}
-		if wiredDown {
-			return "wifi", "有线默认网关连续探测无应答，使用无线线路"
-		}
-		return "wifi", "有线线路不可用，使用无线线路"
+		return "wifi", primaryFailoverReason(snapshot, resolved, wiredDown, false)
 	}
 	wifiSplitFailoverReason := ""
 	if resolved.Mode == "split" && wiredUsable && wifiDown && resolved.WifiID != "" && resolved.WifiID != resolved.WiredID {
-		wifiSplitFailoverReason = "备用无线网关连续探测无应答，代理临时改走主线路"
+		wifiSplitFailoverReason = secondaryFailoverReason(snapshot, resolved, settings, false)
 	}
 	if resolved.Mode != "split" || !settings.AutoFallback {
 		return resolved.Mode, wifiSplitFailoverReason

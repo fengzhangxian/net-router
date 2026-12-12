@@ -202,6 +202,7 @@ func (a *App) settingsDraft() AppSettings {
 	draft.Version = appSettingsVersion
 	draft.WiredDisplayName = strings.TrimSpace(a.wiredDisplayName)
 	draft.WifiDisplayName = strings.TrimSpace(a.wifiDisplayName)
+	draft.AdapterDisplayNames = cloneStringMap(a.customAdapterNames)
 	draft.ControllerURL = strings.TrimSpace(a.controllerURL)
 	if normalized, err := validateControllerURL(draft.ControllerURL); err == nil {
 		draft.ControllerURL = normalized
@@ -318,8 +319,10 @@ func (a *App) settingsValidation() []settingsIssue {
 			add(key, label, "不能超过 80 个字符")
 		}
 	}
-	if _, err := normalizeAdditionalDirectExclusions(a.additionalDirectExclusions); err != nil {
-		add("additionalDirectExclusions", "额外直连排除", err.Error())
+	if !a.proxyCoreDisabled {
+		if _, err := normalizeAdditionalDirectExclusions(a.additionalDirectExclusions); err != nil {
+			add("additionalDirectExclusions", "额外直连排除", err.Error())
+		}
 	}
 	if !a.proxyCoreDisabled {
 		if _, err := normalizeProxyTunnelSettings(AppSettings{
@@ -335,8 +338,8 @@ func (a *App) settingsValidation() []settingsIssue {
 			}
 		}
 	}
-	checkName("wiredName", "主有线显示名称", a.wiredDisplayName)
-	checkName("wifiName", "无线显示名称", a.wifiDisplayName)
+	checkName("wiredName", "主线路显示名称", a.wiredDisplayName)
+	checkName("wifiName", "备用线路显示名称", a.wifiDisplayName)
 	checkName("wifiSSID", "自动连接 SSID", a.wifiAutoConnectSSID)
 	if !a.proxyCoreDisabled {
 		if _, err := validateControllerURL(a.controllerURL); err != nil {
@@ -436,6 +439,8 @@ func (a *App) settingsDirtyGiven(issues []settingsIssue) bool {
 	draft.HighContrastBackground, baseline.HighContrastBackground = false, false
 	draft.AutoApplyOnStart, baseline.AutoApplyOnStart = false, false
 	draft.SilentStart, baseline.SilentStart = false, false
+	draft.SetupCompleted, baseline.SetupCompleted = false, false
+	draft.AdapterDisplayNames, baseline.AdapterDisplayNames = nil, nil
 	draft.DiagnosticsSpeedURL, baseline.DiagnosticsSpeedURL = "", ""
 	draft.DiagnosticsMTUHost, baseline.DiagnosticsMTUHost = "", ""
 	if !reflect.DeepEqual(draft, baseline) {

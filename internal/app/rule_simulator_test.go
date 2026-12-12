@@ -18,6 +18,9 @@ func simulatorFixture(t *testing.T) (string, DesktopScheme, string) {
 			{ID: "d2", Target: "10.20.0.0/16", Kind: "ip", Mode: "proxy", ProxyGroup: "PROXY", Enabled: true},
 		},
 	}
+	if err := (AppSettingsStore{Root: root}).Save(AppSettings{ProxyCoreDisabled: false}); err != nil {
+		t.Fatal(err)
+	}
 	if err := (RoutingPolicyStore{Root: root}).Save(policy); err != nil {
 		t.Fatal(err)
 	}

@@ -32,7 +32,7 @@ func (e Engine) ApplyAdapterMetric(adapterID string, desired uint32) error {
 		return err
 	}
 	if !adapter.Up {
-		return errors.New("主有线网卡尚未连接")
+		return errors.New("主线路网卡尚未连接")
 	}
 	if network.IsTunnel(adapter) || adapter.Loopback || adapter.Kind == "Virtual" {
 		return errors.New("不能把 VPN 或代理虚拟网卡设为默认线路")

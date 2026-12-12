@@ -134,7 +134,7 @@ func reconcileIPv6EgressGuard(root string, enabled bool, adapterIDs []string, op
 		return retryPendingIPv6Flags(path, &state, nil, ops)
 	}
 	if len(ids) == 0 {
-		return errors.New("IPv6 出口保护需要已选择的有线和无线网卡")
+		return errors.New("IPv6 出口保护需要已选择的物理网卡")
 	}
 	return errors.Join(enableIPv6Guard(root, path, &state, ids, ops), retryPendingIPv6Flags(path, &state, ids, ops))
 }

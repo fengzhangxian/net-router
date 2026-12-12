@@ -112,7 +112,7 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 			requireAdapter(scheme.WiredID, "主线路网卡不可用")
 		}
 	case "wired":
-		requireAdapter(scheme.WiredID, "主有线网卡不可用")
+		requireAdapter(scheme.WiredID, "主线路网卡不可用")
 	case "wifi":
 		// 无线单网卡模式只要求无线网卡存在。
 		requireAdapter(scheme.WifiID, "无线网卡不可用")
