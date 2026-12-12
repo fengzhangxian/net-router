@@ -272,6 +272,7 @@ func (a *App) settingsDraft() AppSettings {
 	draft.UITheme = a.uiTheme
 	draft.HighContrastBackground = a.highContrastBackground()
 	draft.TableDensity = a.effectiveTableDensity()
+	draft.SilentStart = a.silentStart
 	// When proxy core linkage is disabled, proxy-only inputs are hidden and
 	// excluded from validation; preserve saved baseline values so hidden
 	// unvalidated edits never make normalizeAppSettings reject the save.
@@ -430,6 +431,7 @@ func (a *App) settingsDirtyGiven(issues []settingsIssue) bool {
 	draft.UITheme, baseline.UITheme = "", ""
 	draft.UIOverlayOpacity, baseline.UIOverlayOpacity = 0, 0
 	draft.HighContrastBackground, baseline.HighContrastBackground = false, false
+	draft.SilentStart, baseline.SilentStart = false, false
 	draft.DiagnosticsSpeedURL, baseline.DiagnosticsSpeedURL = "", ""
 	draft.DiagnosticsMTUHost, baseline.DiagnosticsMTUHost = "", ""
 	if !reflect.DeepEqual(draft, baseline) {

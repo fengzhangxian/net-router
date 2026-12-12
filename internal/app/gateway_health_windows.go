@@ -367,9 +367,16 @@ func (a *App) resolveEffectiveMode(scheme DesktopScheme, snapshot network.Snapsh
 	if upstreamOnly {
 		if wiredDown && mode == "wifi" {
 			reason = "有线线路无法连通外网，使用无线线路"
+		} else if wifiDown && mode == "split" {
+			reason = "备用无线线路无法连通外网，代理临时改走主线路"
 		} else if wifiDown && mode == "wired" {
 			reason = "备用无线网卡无法连通外网"
 		}
 	}
 	return mode, reason
+}
+
+func (a *App) applyGatewayHealthToScheme(scheme DesktopScheme, snapshot network.Snapshot) DesktopScheme {
+	wiredDown, wifiDown := a.lineGateways.unavailable(snapshot, scheme)
+	return effectiveSplitSchemeForGateways(scheme, snapshot, wiredDown, wifiDown)
 }

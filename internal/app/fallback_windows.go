@@ -355,6 +355,26 @@ func resolveSchemeAdapters(scheme DesktopScheme, snapshot network.Snapshot) Desk
 	return scheme
 }
 
+// effectiveSplitSchemeForGateways redirects split-mode proxy egress to the
+// healthy primary line when the secondary wireless line is up at the OS level
+// but confirmed unreachable by gateway/upstream probes (fake-online Wi-Fi).
+// AutoAdaptNICs is cleared on this in-memory copy so downstream
+// resolveSchemeAdapters calls inside SyncConfiguration do not re-attach the
+// unreachable wireless NIC; the persisted scheme on disk is never modified.
+func effectiveSplitSchemeForGateways(scheme DesktopScheme, snapshot network.Snapshot, wiredDown, wifiDown bool) DesktopScheme {
+	resolved := resolveSchemeAdapters(scheme, snapshot)
+	if resolved.Mode != "split" || !wifiDown || wiredDown {
+		return resolved
+	}
+	if !adapterCarriesTraffic(snapshot, resolved.WiredID) || resolved.WifiID == "" || resolved.WifiID == resolved.WiredID {
+		return resolved
+	}
+	resolved.WifiID = ""
+	resolved.WifiName = ""
+	resolved.AutoAdaptNICs = false
+	return resolved
+}
+
 // splitProxyAdapter returns the physical adapter that carries proxy node traffic
 // in split mode. When both physical lines carry traffic, proxy nodes use the
 // secondary wireless line; on a single-NIC machine (or when only one line is
@@ -450,14 +470,18 @@ func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, sna
 		}
 		return "wifi", "有线线路不可用，使用无线线路"
 	}
+	wifiSplitFailoverReason := ""
+	if resolved.Mode == "split" && wiredUsable && wifiDown && resolved.WifiID != "" && resolved.WifiID != resolved.WiredID {
+		wifiSplitFailoverReason = "备用无线网关连续探测无应答，代理临时改走主线路"
+	}
 	if resolved.Mode != "split" || !settings.AutoFallback {
-		return resolved.Mode, ""
+		return resolved.Mode, wifiSplitFailoverReason
 	}
 	// Single-NIC wired split is a first-class operating mode, not a fallback:
 	// when Wi-Fi is absent or disconnected, stay in "split" over the sole
 	// active wired adapter as long as the proxy core/tunnel itself is healthy.
 	if !proxyCoreActive(settings, resolved) {
-		return resolved.Mode, ""
+		return resolved.Mode, wifiSplitFailoverReason
 	}
 	tunnel := ResolveProxyTunnel(dataRoot, snapshot, settings)
 	switch tunnel.State {
@@ -467,10 +491,13 @@ func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, sna
 		// An unrecognised tunnel is not proof of an outage. Switching to the
 		// direct line here would silently bypass the proxy policy, so keep the
 		// persisted mode and let the operator configure the interface.
+		if wifiSplitFailoverReason != "" {
+			return resolved.Mode, wifiSplitFailoverReason
+		}
 		return resolved.Mode, "未识别到代理隧道，保持当前模式"
 	}
 	if err := checkFlClashController(dataRoot); err != nil {
 		return "wired", "代理内核控制服务不可用"
 	}
-	return resolved.Mode, ""
+	return resolved.Mode, wifiSplitFailoverReason
 }

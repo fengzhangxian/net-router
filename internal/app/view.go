@@ -854,6 +854,9 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 			Disabled(a.busy || a.startup == nil).Changed() {
 			a.setStartup(a.startupEnabled)
 		}
+		if ui.Checkbox(c, &a.silentStart, "静默启动（启动时隐藏到系统托盘）").Changed() {
+			a.setSilentStart(a.silentStart)
+		}
 		var wiredInput, wifiInput ui.Element
 		ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
 			wiredInput = settingsInput(c, &a.wiredDisplayName, "主有线显示名称", a.wired, 0, settingsIssueFor(issues, "wiredName"))

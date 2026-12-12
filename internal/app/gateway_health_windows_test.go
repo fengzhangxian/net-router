@@ -302,3 +302,72 @@ func TestNormalizeLineProbeSettings(t *testing.T) {
 		t.Fatal("default line probe targets should not be empty")
 	}
 }
+
+func TestFakeOnlineWifiRedirectsSplitProxyToWired(t *testing.T) {
+	now := time.Unix(4000, 0)
+	snapshot := fixture()
+	snapshot.Adapters[0].Index = 2
+	snapshot.Adapters[0].Addresses = []string{"192.168.30.2/24"}
+	snapshot.Adapters[1].Index = 18
+	snapshot.Adapters[1].Addresses = []string{"192.168.0.41/24"}
+	scheme := DesktopScheme{
+		Mode:          "split",
+		WiredID:       "wired",
+		WiredName:     "以太网",
+		WifiID:        "wifi",
+		WifiName:      "WLAN",
+		AutoAdaptNICs: true,
+	}
+
+	a := newApp(Engine{Net: &fakeNetwork{State: snapshot}, Store: Store{Root: t.TempDir()}})
+	// Simulate WLAN showing Up in Windows while its gateway ARP is unreachable.
+	arpProbe := func(index int, _ netip.Addr) gatewayProbeResult {
+		if index == 18 {
+			return gatewayProbeUnreachable
+		}
+		return gatewayProbeReachable
+	}
+	upstreamProbe := func(target gatewayTarget) gatewayProbeResult {
+		if target.id == "wifi" {
+			return gatewayProbeUnreachable
+		}
+		return gatewayProbeReachable
+	}
+
+	a.lineGateways.observeWithProbes(now, snapshot, scheme, arpProbe, upstreamProbe)
+	a.lineGateways.observeWithProbes(now.Add(10*time.Second), snapshot, scheme, arpProbe, upstreamProbe)
+
+	mode, reason := a.resolveEffectiveMode(scheme, snapshot, AppSettings{AutoFallback: true})
+	if mode != "split" || reason == "" {
+		t.Fatalf("expected split mode with wifi failover reason, got mode=%q reason=%q", mode, reason)
+	}
+	effective := a.applyGatewayHealthToScheme(scheme, snapshot)
+	if effective.WifiID != "" || effective.WifiName != "" || effective.AutoAdaptNICs {
+		t.Fatalf("dead wifi was not detached from in-memory split scheme: %+v", effective)
+	}
+	// Downstream resolveSchemeAdapters and splitProxyAdapter must stay on wired.
+	proxyID, proxyName, dualNIC := splitProxyAdapter(effective, snapshot)
+	if proxyID != "wired" || proxyName != snapshot.Adapters[0].Name || dualNIC {
+		t.Fatalf("splitProxyAdapter = (%q, %q, dual=%t), want wired single-NIC failover", proxyID, proxyName, dualNIC)
+	}
+	// Fingerprint must differ from the healthy dual-NIC state so health patrol triggers a re-sync.
+	fpHealthy := networkFingerprint(scheme, snapshot, "split", "")
+	fpFailover := networkFingerprint(effective, snapshot, mode, reason)
+	if fpHealthy == fpFailover {
+		t.Fatal("failover fingerprint must differ from healthy dual-NIC fingerprint")
+	}
+
+	// Once WLAN L2 ARP recovers (2 probes) and upstream passes 2 consecutive probes,
+	// split mode automatically returns to dual-NIC.
+	arpOK := func(int, netip.Addr) gatewayProbeResult { return gatewayProbeReachable }
+	upOK := func(gatewayTarget) gatewayProbeResult { return gatewayProbeReachable }
+	a.lineGateways.observeWithProbes(now.Add(20*time.Second), snapshot, scheme, arpOK, upOK)
+	a.lineGateways.observeWithProbes(now.Add(30*time.Second), snapshot, scheme, arpOK, upOK)
+	a.lineGateways.observeWithProbes(now.Add(40*time.Second), snapshot, scheme, arpOK, upOK)
+
+	recovered := a.applyGatewayHealthToScheme(scheme, snapshot)
+	proxyID, proxyName, dualNIC = splitProxyAdapter(recovered, snapshot)
+	if proxyID != "wifi" || proxyName != snapshot.Adapters[1].Name || !dualNIC {
+		t.Fatalf("recovered splitProxyAdapter = (%q, %q, dual=%t), want restored WLAN dual-NIC", proxyID, proxyName, dualNIC)
+	}
+}

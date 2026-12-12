@@ -96,6 +96,8 @@ type AppSettings struct {
 	// TargetGuardEnabled 决定是否为访问规则安装持久 WFP 断线保护过滤器。
 	// 该过滤器会跨进程存活，网卡重建后可能切断仍可用的隧道，因此默认关闭。
 	TargetGuardEnabled bool
+	// SilentStart 为 true 时启动程序后直接隐藏主窗口到系统托盘，不自动弹出窗口。
+	SilentStart bool
 	// 窗口最后的位置和大小（DIP）；全部为零表示首次启动，由显示器工作区决定。
 	WindowX      int
 	WindowY      int

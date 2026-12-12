@@ -32,6 +32,9 @@ type App struct {
 	startup                     Startup
 	startupItem                 *mygo.MenuItem
 	startupEnabled              bool
+	silentStart                 bool
+	silentStartRevision         uint64
+	pendingSilentStart          bool
 	startupNote                 string
 	quitting                    bool
 	engine                      Engine
@@ -865,6 +868,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.refreshIPv6GuardStatus()
 	a.proxyCoreDisabled = settings.ProxyCoreDisabled
 	a.autoStartFlClash = settings.AutoStartFlClash
+	a.silentStart = settings.SilentStart
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
 	a.wifiAutoConnectSSID = settings.WifiAutoConnectSSID
@@ -1009,6 +1013,44 @@ func replaceAdapterLabel(value, oldLabel, newLabel, actualName string) string {
 		return newLabel + strings.TrimPrefix(value, actualName)
 	}
 	return value
+}
+
+// setSilentStart 立即保存静默启动开关，无需触发整套网络方案同步。
+func (a *App) setSilentStart(enabled bool) {
+	a.silentStart = enabled
+	a.silentStartRevision++
+	revision := a.silentStartRevision
+	a.settingsWriteMu.Lock()
+	a.pendingSilentStart = enabled
+	a.settingsWriteMu.Unlock()
+	run := func() {
+		settings, err := a.appSettingsStore.Update(func(settings *AppSettings) error {
+			a.settingsWriteMu.Lock()
+			val := a.pendingSilentStart
+			a.settingsWriteMu.Unlock()
+			settings.SilentStart = val
+			return nil
+		})
+		a.postUI(func() {
+			if revision != a.silentStartRevision {
+				return
+			}
+			if err != nil {
+				a.silentStart = a.appSettings.SilentStart
+				a.status = "静默启动设置保存失败：" + err.Error()
+				return
+			}
+			a.appSettings.SilentStart = settings.SilentStart
+			if a.settingsBaselineSet {
+				a.settingsBaseline.SilentStart = settings.SilentStart
+			}
+		})
+	}
+	if a.win == nil {
+		run()
+		return
+	}
+	go run()
 }
 
 // persistAppearance 只保存外观设置，拖动透明度滑块时不必同步网络方案。
@@ -1349,6 +1391,7 @@ func (a *App) retryAutoApply() error {
 		}
 		effective := resolveSchemeAdapters(*scheme, fresh)
 		effective.Mode, _ = a.resolveEffectiveMode(effective, fresh, settings)
+		effective = a.applyGatewayHealthToScheme(effective, fresh)
 		return a.applyModeMetrics(effective, fresh, effective.Mode, func() error {
 			_, syncErr := a.syncConfigurationLocked(effective, fresh, false, scheme.Mode, false)
 			return syncErr
@@ -1525,6 +1568,7 @@ func (a *App) saveAppSettings() {
 				incoming.WindowWidth, incoming.WindowHeight = current.WindowWidth, current.WindowHeight
 				incoming.UITheme, incoming.UIOverlayOpacity = current.UITheme, current.UIOverlayOpacity
 				incoming.HighContrastBackground, incoming.TableDensity = current.HighContrastBackground, current.TableDensity
+				incoming.SilentStart = current.SilentStart
 				incoming.DNS = current.DNS
 				*current = incoming
 				return nil
@@ -2823,7 +2867,10 @@ func (a *App) startRouteWatch() {
 						}
 						previousMode := a.currentEffectiveMode()
 						routeMissing := managedRoutesMissing(a.engine.Store.Root, snapshot)
-						fingerprint := networkFingerprint(resolvedScheme, snapshot, desiredMode, fallbackReason)
+						effectiveForFingerprint := resolvedScheme
+						effectiveForFingerprint.Mode = desiredMode
+						effectiveForFingerprint = effectiveSplitSchemeForGateways(effectiveForFingerprint, snapshot, wiredDown, wifiDown)
+						fingerprint := networkFingerprint(effectiveForFingerprint, snapshot, desiredMode, fallbackReason)
 						needRuntime := a.networkRecovery.needsRecovery(fingerprint)
 						modeChanged := desiredMode != previousMode
 						forceApply := a.networkRecovery.needsForceApply()
@@ -2870,17 +2917,22 @@ func (a *App) startRouteWatch() {
 							effective := resolveSchemeAdapters(*scheme, fresh)
 							effectiveMode, effectiveFallback := a.resolveEffectiveMode(effective, fresh, settings)
 							effective.Mode = effectiveMode
+							effective = a.applyGatewayHealthToScheme(effective, fresh)
 							desiredMode = effectiveMode
 							fallbackReason = effectiveFallback
 							fingerprint = networkFingerprint(effective, fresh, desiredMode, fallbackReason)
 							sync := func() error {
 								var innerErr error
 								result, innerErr = a.syncConfigurationLocked(effective, fresh, false, scheme.Mode, false)
-								if effectiveFallback != "" && effectiveMode != scheme.Mode && result.FallbackReason == "" {
-									if effectiveMode == "wifi" {
-										result.FallbackReason = wifiFallbackMessage(scheme.Mode)
+								if effectiveFallback != "" && result.FallbackReason == "" {
+									if effectiveMode != scheme.Mode {
+										if effectiveMode == "wifi" {
+											result.FallbackReason = wifiFallbackMessage(scheme.Mode)
+										} else {
+											result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载：" + effectiveFallback
+										}
 									} else {
-										result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载：" + effectiveFallback
+										result.FallbackReason = effectiveFallback
 									}
 								}
 								// Keep non-fatal proxy core load warnings from rolling back
@@ -3194,10 +3246,13 @@ func (a *App) synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload bool) 
 	effective := *scheme
 	mode, fallbackReason := a.resolveEffectiveMode(effective, snapshot, settings)
 	effective.Mode = mode
+	effective = a.applyGatewayHealthToScheme(effective, snapshot)
 	result, err := a.syncConfigurationLocked(effective, snapshot, forceFetch, scheme.Mode, forceFlClashReload)
 	if fallbackReason != "" {
 		if mode == "wifi" {
 			result.FallbackReason = wifiFallbackMessage(scheme.Mode)
+		} else if mode == "split" {
+			result.FallbackReason = fallbackReason
 		} else {
 			result.FallbackReason = "智能分流暂时不可用，主线路正在临时承载：" + fallbackReason
 		}
@@ -3328,6 +3383,7 @@ func (a *App) generateProfileNow() {
 		}
 		preferredMode := scheme.Mode
 		scheme.Mode, _ = a.resolveEffectiveMode(scheme, snapshot, settings)
+		scheme = a.applyGatewayHealthToScheme(scheme, snapshot)
 		result, err := a.runConfigurationSync(scheme, snapshot, true, preferredMode, true)
 		if err != nil {
 			return err

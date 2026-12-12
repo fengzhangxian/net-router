@@ -28,7 +28,7 @@ func Run() {
 	exclusions := flag.String("exclusions", defaultExclusions, "每行一个排除网段")
 	installStartup := flag.Bool("install-startup", false, "安装最高权限开机任务")
 	removeStartup := flag.Bool("remove-startup", false, "删除最高权限开机任务")
-	_ = flag.Bool("elevated", false, "由 UAC 启动的窗口")
+	elevated := flag.Bool("elevated", false, "由 UAC 启动的窗口")
 	enableLocation := flag.Bool("enable-desktop-location", false, "允许桌面程序访问位置信息")
 	desktopLocationMarker := flag.String("desktop-location-marker", "", "内部使用：位置权限修复完成标记")
 	allowExisting := flag.Bool("allow-existing", false, "替换正在退出的普通权限实例")
@@ -336,6 +336,9 @@ func Run() {
 			break
 		}
 		if !*allowExisting {
+			if *trayOnly {
+				return
+			}
 			response, handshakeErr := notifyExistingInstance(*dataDir, "show")
 			if handshakeErr == nil {
 				fmt.Printf("Net Router %s 已在运行（PID %d），已请求显示现有窗口\n", response.Version, response.PID)
@@ -369,6 +372,8 @@ func Run() {
 		app.applyAppSettings(savedSettings)
 		setHighContrastRendering(savedSettings.HighContrastBackground)
 	}
+	startHidden := shouldStartHidden(*trayOnly, *elevated, savedSettings)
+	logging.AppendRuntimeLog(*dataDir, fmt.Sprintf("窗口启动模式：tray=%t elevated=%t silentStart=%t startHidden=%t", *trayOnly, *elevated, savedSettings.SilentStart, startHidden))
 	savedWindow := WindowState{
 		X: savedSettings.WindowX, Y: savedSettings.WindowY,
 		Width: savedSettings.WindowWidth, Height: savedSettings.WindowHeight,
@@ -399,7 +404,7 @@ func Run() {
 			Height:    bounds.Height,
 			MinWidth:  minWidth,
 			MinHeight: minHeight,
-			Hidden:    *trayOnly,
+			Hidden:    startHidden,
 			// 隐藏系统标题栏，由视图绘制带科技感的自定义顶栏；
 			// Acrylic 让窗口背景透出毛玻璃，内容区以半透明渐变覆盖。
 			TitleBarStyle:   mygo.TitleBarHidden,
@@ -460,6 +465,19 @@ func Run() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// shouldStartHidden reports whether the main window should start hidden in the
+// system tray. Explicit --tray always starts hidden; explicit --elevated (from
+// UAC relaunch inside the UI) opens the window; otherwise SilentStart applies.
+func shouldStartHidden(trayOnly, elevated bool, settings AppSettings) bool {
+	if trayOnly {
+		return true
+	}
+	if elevated {
+		return false
+	}
+	return settings.SilentStart
 }
 
 // shouldReconcileOnLaunch makes a normal GUI launch take over the saved

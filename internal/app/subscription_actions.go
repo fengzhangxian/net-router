@@ -236,6 +236,7 @@ func (a *App) rollbackSubscription() {
 			}
 			preferredMode := scheme.Mode
 			scheme.Mode, _ = a.resolveEffectiveMode(scheme, snapshot, settings)
+			scheme = a.applyGatewayHealthToScheme(scheme, snapshot)
 			result, syncErr := a.syncConfigurationLocked(scheme, snapshot, false, preferredMode, true)
 			if syncErr != nil {
 				return syncErr
