@@ -34,3 +34,8 @@
 /cmd/winres/*
 !/cmd/winres/main.go
 !/cmd/winres/THIRD_PARTY_NOTICES.md
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/release.yml

@@ -27,7 +27,7 @@ type builtFlClashProfile struct {
 }
 
 func buildFlClashProfile(dataRoot, source string, options ProfileOptions) (builtFlClashProfile, error) {
-	snapshot, snapshotErr := (network.WindowsNetwork{}).Snapshot()
+	snapshot, snapshotErr := network.DefaultNetwork().Snapshot()
 	return buildFlClashProfileWithSnapshot(dataRoot, source, options, snapshot, snapshotErr)
 }
 
@@ -214,7 +214,7 @@ func mergeExclusionLines(groups ...string) string {
 }
 
 func includeWifiNetworks(options ProfileOptions) ProfileOptions {
-	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	snapshot, err := network.DefaultNetwork().Snapshot()
 	if err != nil {
 		return options
 	}
@@ -222,7 +222,7 @@ func includeWifiNetworks(options ProfileOptions) ProfileOptions {
 }
 
 func includeProxyEndpoints(options ProfileOptions, raw []byte, dataRoot string) (ProfileOptions, []string) {
-	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	snapshot, err := network.DefaultNetwork().Snapshot()
 	return includeProxyEndpointsWithSnapshot(options, raw, dataRoot, snapshot, err)
 }
 

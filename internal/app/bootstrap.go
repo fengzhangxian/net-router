@@ -58,7 +58,7 @@ func Run() {
 		return
 	}
 	if *snapshotPath != "" {
-		s, err := (network.WindowsNetwork{}).Snapshot()
+		s, err := (network.DefaultNetwork()).Snapshot()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -84,7 +84,7 @@ func Run() {
 	}
 	go cleanupUpdateArtifacts(*dataDir)
 	if *cleanup {
-		snapshot, snapErr := (network.WindowsNetwork{}).Snapshot()
+		snapshot, snapErr := (network.DefaultNetwork()).Snapshot()
 		if snapErr != nil {
 			// Tell a waiting uninstaller right away instead of letting it time out.
 			writeCleanupMarker(*cleanupMarker, "error: "+snapErr.Error())
@@ -142,9 +142,9 @@ func Run() {
 	} else {
 		logging.AppendRuntimeLog(*dataDir, fmt.Sprintf("启动方案预检：enabled=%t mode=%s", probe.Enabled, probe.Mode))
 	}
-	startup := WindowsStartup{Executable: exe, DataDir: *dataDir}
+	startup := newPlatformStartup(exe, *dataDir)
 	if *saveScheme {
-		s, err := (network.WindowsNetwork{}).Snapshot()
+		s, err := (network.DefaultNetwork()).Snapshot()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -233,7 +233,7 @@ func Run() {
 			fmt.Fprintln(os.Stderr, "没有已启用的双网卡方案")
 			os.Exit(1)
 		}
-		engine := Engine{Net: network.WindowsNetwork{}, Store: Store{Root: *dataDir}}
+		engine := Engine{Net: network.DefaultNetwork(), Store: Store{Root: *dataDir}}
 		s, err := engine.Net.Snapshot()
 		effective := *scheme
 		if err == nil && !hasUsableLine(s, *scheme) {
@@ -364,7 +364,7 @@ func Run() {
 		logging.AppendRuntimeLog(*dataDir, "启动恢复：上次应用中途退出，已恢复状态记录，巡检将重新协调网络")
 	}
 	recoverOrphanedNetworkState(*dataDir)
-	app := newApp(Engine{Net: network.WindowsNetwork{}, Store: Store{Root: *dataDir}})
+	app := newApp(Engine{Net: network.DefaultNetwork(), Store: Store{Root: *dataDir}})
 	app.startup = startup
 	// Use the saved skin and contrast mode immediately, before refresh loads
 	// settings, so first paint and Acrylic edges match the saved appearance.
@@ -411,7 +411,7 @@ func Run() {
 			// Acrylic 让窗口背景透出毛玻璃，内容区以半透明渐变覆盖。
 			TitleBarStyle:   mygo.TitleBarHidden,
 			TitleBarHeight:  barHeight,
-			Vibrancy:        mygo.VibrancyAcrylic,
+			Vibrancy:        platformWindowVibrancy(),
 			BackgroundColor: colorHex(skinByID(app.uiTheme).Deep),
 			Content:         ui.View(app.view),
 		})

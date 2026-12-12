@@ -32,19 +32,20 @@ func TestProviderDataDirectoryPrecedesLegacyFallback(t *testing.T) {
 	if got := providerPathCandidates(absolute, dataRoot, providerDir); len(got) != 1 || got[0] != absolute {
 		t.Fatalf("absolute path must not be expanded: %v", got)
 	}
-	if got := providerPathCandidates(relative, "", ""); len(got) != 1 {
+	if got := providerPathCandidates(relative, "", ""); len(got) == 0 {
 		t.Fatalf("legacy fallback only: %v", got)
 	}
 }
 
 func TestSettingsProxyDataDirectoryValidation(t *testing.T) {
-	for _, invalid := range []string{"relative\\dir", "C:\\bad\nname", "C:\\" + string(make([]rune, 300))} {
+	validAbs := filepath.Join(t.TempDir(), "ProxyData")
+	for _, invalid := range []string{"relative\\dir", validAbs + "\nname", validAbs + string(make([]rune, 300))} {
 		if _, err := normalizeProxyTunnelSettings(AppSettings{ProxyDataDirectory: invalid}); err == nil {
 			t.Errorf("%q: expected error", invalid)
 		}
 	}
-	settings, err := normalizeProxyTunnelSettings(AppSettings{ProxyDataDirectory: "  C:\\Users\\Example\\ProxyData  "})
-	if err != nil || settings.ProxyDataDirectory != "C:\\Users\\Example\\ProxyData" {
+	settings, err := normalizeProxyTunnelSettings(AppSettings{ProxyDataDirectory: "  " + validAbs + "  "})
+	if err != nil || settings.ProxyDataDirectory != validAbs {
 		t.Fatalf("normalize: %q %v", settings.ProxyDataDirectory, err)
 	}
 	store := AppSettingsStore{Root: t.TempDir()}
@@ -52,12 +53,12 @@ func TestSettingsProxyDataDirectoryValidation(t *testing.T) {
 	if err != nil || saved.ProxyDataDirectory != "" {
 		t.Fatalf("default: %+v %v", saved, err)
 	}
-	saved.ProxyDataDirectory = "C:\\Users\\Example\\ProxyData"
+	saved.ProxyDataDirectory = validAbs
 	if err := store.Save(saved); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := store.Load()
-	if err != nil || loaded.ProxyDataDirectory != "C:\\Users\\Example\\ProxyData" {
+	if err != nil || loaded.ProxyDataDirectory != validAbs {
 		t.Fatalf("roundtrip: %q %v", loaded.ProxyDataDirectory, err)
 	}
 	a := &App{appSettings: loaded, proxyDataDirectory: "relative", settingsBaselineSet: true}

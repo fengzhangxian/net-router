@@ -7,7 +7,6 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1202,23 +1201,6 @@ func withHealthPublication(root string, snapshot network.Snapshot, expected [2]s
 	return apply()
 }
 
-// Point lookups only: do not enumerate adapters, addresses, DNS, or route
-// tables while holding the publication gate. A changed LUID/up state requires
-// a new snapshot on the next pass, including the offline blocking policy.
-func validateHealthAdapterIdentities(snapshot network.Snapshot) error {
-	for _, adapter := range snapshot.Adapters {
-		luid, err := network.ResolveLUID(adapter.ID)
-		if err != nil || uint64(luid) != adapter.LUID {
-			return errHealthInspectionSkipped
-		}
-		row, err := luid.Interface()
-		if err != nil || (row.OperStatus == winipcfg.IfOperStatusUp) != adapter.Up {
-			return errHealthInspectionSkipped
-		}
-	}
-	return nil
-}
-
 func prepareHealthTargetGuards(root string, snapshot network.Snapshot, rules []RouteRule, op targetGuardOperator) (func() error, error) {
 	planned, err := targetGuardRulesFromSnapshot(snapshot, rules, nil)
 	if err != nil {
@@ -1236,7 +1218,7 @@ func prepareHealthTargetGuards(root string, snapshot network.Snapshot, rules []R
 }
 
 func (a *App) applyPreparedTargetGuardRefresh(snapshot network.Snapshot, state [2]string, settings AppSettings, rules []RouteRule) error {
-	apply, err := prepareHealthTargetGuards(a.engine.Store.Root, snapshot, rules, windowsTargetGuardOperator{})
+	apply, err := prepareHealthTargetGuards(a.engine.Store.Root, snapshot, rules, defaultTargetGuardOperator())
 	if err != nil {
 		return err
 	}
@@ -1563,7 +1545,7 @@ func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRu
 		if reconcile == nil && cleanup == nil {
 			// Refresh does not use transactional undo. Replace itself is an atomic
 			// WFP transaction, so no separate WFP rollback snapshot is needed.
-			apply, err = prepareHealthTargetGuards(a.engine.Store.Root, snapshot, rules, windowsTargetGuardOperator{})
+			apply, err = prepareHealthTargetGuards(a.engine.Store.Root, snapshot, rules, defaultTargetGuardOperator())
 			if err != nil {
 				return err
 			}
@@ -3766,8 +3748,8 @@ func (a *App) profileOptionsForScheme(scheme DesktopScheme, snapshot network.Sna
 	rules = applyDefaultRuleDNS(rules, companyDNS, snapshot)
 	return ProfileOptions{
 		Mode:       mode,
-		Wifi:       scheme.WifiName,
-		Wired:      scheme.WiredName,
+		Wifi:       proxyBindInterfaceName(scheme.WifiID, scheme.WifiName),
+		Wired:      proxyBindInterfaceName(scheme.WiredID, scheme.WiredName),
 		CompanyDNS: companyDNS,
 		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
 			return IsManagedProxyTunnelAdapter(a.engine.Store.Root, snapshot, settings, adapter)

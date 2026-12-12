@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run macOS unit tests
+        run: go test -count=1 ./internal/...
+
+      - name: Install MyGo CLI
+        run: go install github.com/egoist/mygo/cmd/mygo@v0.10.0
+
+      - name: Build macOS arm64 and amd64 bundles & DMGs
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -z "$VER" ] || [ "$VER" = "main" ]; then
+            VER=$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')
+          fi
+          mkdir -p release-artifacts
+          for ARCH in arm64 amd64; do
+            mygo build -platform "darwin/${ARCH}" -o "dist-${ARCH}"
+            APP_PATH="dist-${ARCH}/darwin-${ARCH}/Net Router.app"
+            ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "release-artifacts/net-router-${VER}-darwin-${ARCH}.zip"
+            DMG_SRC=$(find "dist-${ARCH}" -maxdepth 2 -name '*.dmg' | head -n 1)
+            if [ -n "$DMG_SRC" ]; then
+              cp "$DMG_SRC" "release-artifacts/net-router-${VER}-darwin-${ARCH}.dmg"
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: release-artifacts/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Generate Windows resources & run unit tests
+        shell: pwsh
+        run: |
+          go generate ./cmd/net-router
+          go test -count=1 ./internal/...
+
+      - name: Build Windows installer & portable binary
+        shell: pwsh
+        run: |
+          go install github.com/egoist/mygo/cmd/mygo@v0.10.0
+          $ver = (Get-Content mygo.json -Raw | ConvertFrom-Json).version
+          mygo build -platform windows/amd64 -o dist-win
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item "dist-win/windows-amd64/Net Router.exe" "release-artifacts/net-router-${ver}-windows-amd64.exe"
+          $setup = Get-ChildItem "dist-win/windows-amd64" -Filter "*-setup-*.exe" | Select-Object -First 1
+          if ($setup) {
+            Copy-Item $setup.FullName "release-artifacts/net-router-setup-${ver}-amd64.exe"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-artifacts/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: all-artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" all-artifacts/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" all-artifacts/* --generate-notes
+          fi

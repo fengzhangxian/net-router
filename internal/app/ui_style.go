@@ -546,20 +546,20 @@ func (a *App) switchPage(index int) {
 	a.pageScroll.Y = 0
 }
 
-// bindShortcuts 提供 Ctrl+1..9 切换页面与 F5 刷新，提升键盘操作效率。
+// bindShortcuts 提供 Cmd/Ctrl+1..9 切换页面、F5/Cmd+R 刷新与 Cmd/Ctrl+S 保存。
 func (a *App) bindShortcuts(c *ui.Context) {
 	for index, key := range navKeys {
 		if index >= len(pageTitles) {
 			break
 		}
-		if c.Shortcut(ui.Ctrl, key) {
+		if c.Shortcut(ui.Cmd, key) {
 			a.switchPage(index)
 		}
 	}
-	if c.Shortcut(0, ui.KeyF5) && !a.busy {
+	if (c.Shortcut(0, ui.KeyF5) || c.Shortcut(ui.Cmd, ui.KeyR)) && !a.busy {
 		a.refresh()
 	}
-	if c.Shortcut(ui.Ctrl, ui.KeyS) && !a.busy && a.page == pageSettings {
+	if c.Shortcut(ui.Cmd, ui.KeyS) && !a.busy && a.page == pageSettings {
 		a.saveAppSettings()
 	}
 	if c.Shortcut(0, ui.KeyEscape) {

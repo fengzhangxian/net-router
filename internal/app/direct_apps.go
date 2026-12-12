@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -398,7 +399,7 @@ func normalizeDirectProcesses(values []string) ([]string, error) {
 		if strings.ContainsAny(name, `/\:`+"\r\n,") {
 			return nil, fmt.Errorf("直连程序名不能包含路径或分隔符：%s", value)
 		}
-		if !strings.HasSuffix(strings.ToLower(name), ".exe") {
+		if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
 			return nil, fmt.Errorf("直连程序必须是 .exe 文件名：%s", value)
 		}
 		key := strings.ToLower(name)

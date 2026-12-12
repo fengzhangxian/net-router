@@ -311,7 +311,15 @@ func flClashPreferencesCandidates(proxyDataDir string) []string {
 		candidates = append(candidates, filepath.Join(dir, "shared_preferences.json"))
 	}
 	if configRoot, err := os.UserConfigDir(); err == nil {
-		candidates = append(candidates, filepath.Join(configRoot, filepath.FromSlash(flClashPreferencesRelativePath)))
+		candidates = append(candidates,
+			filepath.Join(configRoot, filepath.FromSlash(flClashPreferencesRelativePath)),
+			filepath.Join(configRoot, "com.follow.clash", "shared_preferences.json"),
+		)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(home, "Library", "Containers", "com.follow.clash", "Data", "Library", "Application Support", "com.follow.clash", "shared_preferences.json"),
+		)
 	}
 	return candidates
 }

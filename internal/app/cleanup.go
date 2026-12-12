@@ -23,7 +23,7 @@ type CleanupReport struct {
 }
 
 func CleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot) (CleanupReport, error) {
-	return cleanupNetworkState(dataRoot, executable, snapshot, windowsTargetGuardOperator{})
+	return cleanupNetworkState(dataRoot, executable, snapshot, defaultTargetGuardOperator())
 }
 
 func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot, guardOp targetGuardOperator) (CleanupReport, error) {
@@ -68,7 +68,7 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 			}
 		}()
 	}
-	if err := reconcileIPv6EgressGuard(dataRoot, false, nil, windowsIPv6EgressOps()); err != nil {
+	if err := reconcileIPv6EgressGuard(dataRoot, false, nil, platformIPv6EgressOps()); err != nil {
 		report.Errors = append(report.Errors, err.Error())
 		errs = append(errs, err)
 	} else {
@@ -98,8 +98,8 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 		report.MetricRestored = restored
 	}
 	if executable != "" {
-		startup := WindowsStartup{Executable: executable, DataDir: dataRoot}
-		owned, ownErr := startupTaskOwnedBy(startup)
+		startup := newPlatformStartup(executable, dataRoot)
+		owned, ownErr := platformStartupOwnedBy(executable, dataRoot)
 		if ownErr != nil {
 			report.Errors = append(report.Errors, ownErr.Error())
 			errs = append(errs, ownErr)
@@ -186,7 +186,7 @@ func restoreOriginalMetric(dataRoot string, snapshot network.Snapshot) (bool, er
 			logging.AppendRuntimeLog(dataRoot, "清理：网卡 "+adapter.Name+" 的跃点已被其他程序修改，未覆盖")
 			continue
 		}
-		if setErr := (network.WindowsNetwork{}).SetMetric(adapter, backup.Adapter.Metric, backup.Adapter.Automatic); setErr != nil {
+		if setErr := network.DefaultNetwork().SetMetric(adapter, backup.Adapter.Metric, backup.Adapter.Automatic); setErr != nil {
 			errs = append(errs, fmt.Errorf("恢复网卡 %s 跃点失败：%w", adapter.Name, setErr))
 			continue
 		}
@@ -214,7 +214,7 @@ func recoverOrphanedNetworkState(dataRoot string) {
 	if scheme != nil && scheme.Enabled {
 		return
 	}
-	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	snapshot, err := network.DefaultNetwork().Snapshot()
 	if err != nil || !snapshot.Elevated {
 		return
 	}

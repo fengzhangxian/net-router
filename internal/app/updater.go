@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -180,9 +181,36 @@ func isTrustedGitHubURL(raw string) bool {
 	return strings.HasSuffix(host, ".githubusercontent.com")
 }
 
+func platformOSDisplayName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "macOS"
+	case "windows":
+		return "Windows"
+	default:
+		return runtime.GOOS
+	}
+}
+
+func platformArchDisplayName() string {
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		return "Apple Silicon (arm64)"
+	}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
+		return "Intel (amd64)"
+	}
+	return runtime.GOARCH
+}
+
 func isInstalledApp(exePath string) bool {
 	if strings.TrimSpace(exePath) == "" {
 		return false
+	}
+	if runtime.GOOS == "darwin" {
+		clean := filepath.Clean(exePath)
+		return filepath.Base(filepath.Dir(clean)) == "MacOS" &&
+			filepath.Base(filepath.Dir(filepath.Dir(clean))) == "Contents" &&
+			strings.HasSuffix(strings.ToLower(filepath.Dir(filepath.Dir(filepath.Dir(clean)))), ".app")
 	}
 	dir := filepath.Dir(exePath)
 	for _, name := range []string{"uninstall.exe", "Uninstall.exe", "uninst.exe"} {
@@ -194,15 +222,26 @@ func isInstalledApp(exePath string) bool {
 }
 
 func selectWindowsReleaseAsset(assets []GitHubReleaseAsset, preferInstaller bool) (asset GitHubReleaseAsset, isInstaller bool, checksumURL string) {
+	return selectReleaseAsset(assets, "windows", "amd64", preferInstaller)
+}
+
+func selectReleaseAsset(assets []GitHubReleaseAsset, goos, goarch string, preferInstaller bool) (asset GitHubReleaseAsset, isInstaller bool, checksumURL string) {
+	for _, item := range assets {
+		if strings.EqualFold(strings.TrimSpace(item.Name), "sha256sums.txt") {
+			checksumURL = strings.TrimSpace(item.BrowserDownloadURL)
+			break
+		}
+	}
+	if goos == "darwin" {
+		return selectDarwinReleaseAsset(assets, goarch, preferInstaller, checksumURL)
+	}
 	var installer, portable GitHubReleaseAsset
 	for _, item := range assets {
 		lower := strings.ToLower(strings.TrimSpace(item.Name))
 		switch {
-		case lower == "sha256sums.txt":
-			checksumURL = strings.TrimSpace(item.BrowserDownloadURL)
-		case strings.HasSuffix(lower, ".exe") && strings.Contains(lower, "setup") && strings.Contains(lower, "amd64"):
+		case strings.HasSuffix(lower, ".exe") && strings.Contains(lower, "setup") && strings.Contains(lower, goarch):
 			installer = item
-		case strings.HasSuffix(lower, ".exe") && strings.Contains(lower, "windows") && strings.Contains(lower, "amd64") && !strings.Contains(lower, "setup"):
+		case strings.HasSuffix(lower, ".exe") && strings.Contains(lower, "windows") && strings.Contains(lower, goarch) && !strings.Contains(lower, "setup"):
 			portable = item
 		}
 	}
@@ -222,6 +261,72 @@ func selectWindowsReleaseAsset(assets []GitHubReleaseAsset, preferInstaller bool
 		return installer, true, checksumURL
 	}
 	return GitHubReleaseAsset{}, false, checksumURL
+}
+
+func selectDarwinReleaseAsset(assets []GitHubReleaseAsset, goarch string, preferAppZip bool, checksumURL string) (GitHubReleaseAsset, bool, string) {
+	var archZip, uniZip, archDMG, uniDMG GitHubReleaseAsset
+	otherArch := "amd64"
+	if goarch == "amd64" {
+		otherArch = "arm64"
+	}
+	for _, item := range assets {
+		lower := strings.ToLower(strings.TrimSpace(item.Name))
+		if strings.Contains(lower, "windows") || strings.Contains(lower, "linux") {
+			continue
+		}
+		isArch := strings.Contains(lower, goarch)
+		isOther := strings.Contains(lower, otherArch)
+		isUniversal := strings.Contains(lower, "universal") || (!isArch && !isOther)
+		switch {
+		case strings.HasSuffix(lower, ".zip") && (strings.Contains(lower, "darwin") || strings.Contains(lower, "macos")):
+			if isArch {
+				archZip = item
+			} else if isUniversal && uniZip.BrowserDownloadURL == "" {
+				uniZip = item
+			}
+		case strings.HasSuffix(lower, ".dmg"):
+			if isArch {
+				archDMG = item
+			} else if isUniversal && uniDMG.BrowserDownloadURL == "" {
+				uniDMG = item
+			}
+		}
+	}
+	pickZip := archZip
+	if pickZip.BrowserDownloadURL == "" {
+		pickZip = uniZip
+	}
+	pickDMG := archDMG
+	if pickDMG.BrowserDownloadURL == "" {
+		pickDMG = uniDMG
+	}
+	if preferAppZip {
+		if pickZip.BrowserDownloadURL != "" {
+			return pickZip, false, checksumURL
+		}
+		if pickDMG.BrowserDownloadURL != "" {
+			return pickDMG, true, checksumURL
+		}
+		return GitHubReleaseAsset{}, false, checksumURL
+	}
+	if pickDMG.BrowserDownloadURL != "" {
+		return pickDMG, true, checksumURL
+	}
+	if pickZip.BrowserDownloadURL != "" {
+		return pickZip, false, checksumURL
+	}
+	return GitHubReleaseAsset{}, false, checksumURL
+}
+
+func isAllowedUpdateAssetName(name, goos string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" || lower == "." || lower == ".." {
+		return false
+	}
+	if goos == "darwin" {
+		return strings.HasSuffix(lower, ".dmg") || strings.HasSuffix(lower, ".zip")
+	}
+	return strings.HasSuffix(lower, ".exe")
 }
 
 func formatReleaseDate(raw string) string {
@@ -332,7 +437,7 @@ func checkGitHubUpdate(ctx context.Context, client *http.Client, apiURL, current
 		return UpdateCheckResult{}, errors.New("GitHub 发行版本缺少版本号标签")
 	}
 	latestVer := strings.TrimPrefix(strings.TrimPrefix(tag, "v"), "V")
-	asset, isInstaller, checksumURL := selectWindowsReleaseAsset(rel.Assets, preferInstaller)
+	asset, isInstaller, checksumURL := selectReleaseAsset(rel.Assets, runtime.GOOS, runtime.GOARCH, preferInstaller)
 
 	notes := strings.TrimSpace(rel.Body)
 	if len(notes) > maxReleaseBodyChars {
@@ -412,13 +517,13 @@ func fetchExpectedSHA256(ctx context.Context, client *http.Client, checksumsURL,
 
 func downloadUpdateAsset(ctx context.Context, client *http.Client, updatesDir string, assetName, assetURL, checksumsURL string, allowLocal bool, onProgress func(downloaded, total int64)) (string, error) {
 	if strings.TrimSpace(assetURL) == "" || strings.TrimSpace(assetName) == "" {
-		return "", errors.New("当前发行版未提供 Windows amd64 安装或执行文件")
+		return "", fmt.Errorf("当前发行版未提供 %s %s 安装或执行文件", platformOSDisplayName(), runtime.GOARCH)
 	}
 	if !allowLocal && !isTrustedGitHubURL(assetURL) {
 		return "", errors.New("更新文件下载地址不受信任")
 	}
 	safeName := filepath.Base(strings.TrimSpace(assetName))
-	if safeName == "" || safeName == "." || safeName == ".." || !strings.HasSuffix(strings.ToLower(safeName), ".exe") {
+	if !isAllowedUpdateAssetName(safeName, runtime.GOOS) {
 		return "", fmt.Errorf("不支持的更新文件名：%s", assetName)
 	}
 	if client == nil {
@@ -524,6 +629,15 @@ func downloadUpdateAsset(ctx context.Context, client *http.Client, updatesDir st
 		return "", fmt.Errorf("保存更新文件失败：%w", err)
 	}
 	return targetPath, nil
+}
+
+func buildNSISSilentCmdLine(installerPath, installDir string) string {
+	// NSIS requires /D=<dir> to be the final argument and unquoted even when
+	// installDir contains spaces (e.g. D:\software\Net Router).
+	if strings.TrimSpace(installDir) == "" {
+		return fmt.Sprintf(`"%s" /S`, installerPath)
+	}
+	return fmt.Sprintf(`"%s" /S /D=%s`, installerPath, installDir)
 }
 
 func formatByteSize(bytes int64) string {

@@ -11,6 +11,9 @@ import (
 
 type WindowsNetwork struct{}
 
+// DefaultNetwork returns the native OS Network implementation.
+func DefaultNetwork() Network { return WindowsNetwork{} }
+
 func (WindowsNetwork) Snapshot() (Snapshot, error) {
 	s := Snapshot{Elevated: windows.GetCurrentProcessToken().IsElevated()}
 	list, err := winipcfg.GetAdaptersAddresses(windows.AF_INET, winipcfg.GAAFlagIncludeAllInterfaces)
@@ -177,22 +180,6 @@ func snapshotRoutes(rows []winipcfg.MibIPforwardRow2, byLUID map[winipcfg.LUID]A
 	return routes
 }
 
-func sortRoutes(routes []Route) {
-	sort.Slice(routes, func(i, j int) bool {
-		a, b := &routes[i], &routes[j]
-		if a.InterfaceID != b.InterfaceID {
-			return a.InterfaceID < b.InterfaceID
-		}
-		if a.Prefix != b.Prefix {
-			return a.Prefix < b.Prefix
-		}
-		if a.NextHop != b.NextHop {
-			return a.NextHop < b.NextHop
-		}
-		return a.Metric < b.Metric
-	})
-}
-
 func ResolveLUID(id string) (winipcfg.LUID, error) {
 	guid, err := windows.GUIDFromString(id)
 	if err != nil {
@@ -222,10 +209,6 @@ func (WindowsNetwork) SetMetric(a Adapter, metric uint32, automatic bool) error 
 	return row.Set()
 }
 
-// ErrIPv6InterfaceNotFound 表示网卡已不存在，或网卡上没有 IPv6 接口
-// （例如解绑了 IPv6 协议）。调用方据此区分“无从设置”和真正的写入失败。
-var ErrIPv6InterfaceNotFound = errors.New("网卡不存在或未启用 IPv6")
-
 func ipv6InterfaceRow(id string) (*winipcfg.MibIPInterfaceRow, error) {
 	guid, err := windows.GUIDFromString(id)
 	if err != nil {
@@ -245,13 +228,6 @@ func ipv6InterfaceRow(id string) (*winipcfg.MibIPInterfaceRow, error) {
 	}
 	return row, err
 }
-
-// IPv6 路由发现行为（RFC 2461 / NL_ROUTER_DISCOVERY_BEHAVIOR）。
-const (
-	IPv6RouterDiscoveryDisabled = 0
-	IPv6RouterDiscoveryEnabled  = 1
-	IPv6RouterDiscoveryDHCP     = 2
-)
 
 // IPv6RouterDiscovery 读取网卡的 IPv6 路由发现设置。
 func (WindowsNetwork) IPv6RouterDiscovery(id string) (int, error) {

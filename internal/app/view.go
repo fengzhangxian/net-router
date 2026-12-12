@@ -53,7 +53,15 @@ func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
 			ui.RadialGradient{Stops: []ui.GradientStop{{Color: teal.Alpha(0.08), At: 0}, {Color: ui.Transparent, At: 1}}}, 0)
 	})
 	side.Children(func() {
-		ui.Row(c).Height(barHeight).Shrink(0).Padding(0, 16, 0, 16+bar.Left).Gap(11).
+		topChromeH := float32(barHeight)
+		if bar.Left > 0 {
+			// On macOS, reserve a dedicated draggable strip above the brand row
+			// so the red/yellow/green traffic lights never crowd the logo.
+			trafficStripH := max(bar.Height, float32(34))
+			ui.Box(c).FillWidth().Height(trafficStripH).Shrink(0).DragWindow()
+			topChromeH += trafficStripH
+		}
+		ui.Row(c).Height(barHeight).Shrink(0).Padding(0, 16).Gap(11).
 			AlignItems(ui.Center).DragWindow().Children(func() {
 			ui.Box(c).Size(32, 32).Radius(10).Center().
 				LinearGradient(ui.LinearGradient{Angle: 135, From: teal, To: blue}).
@@ -66,7 +74,7 @@ func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("侧边栏滚动区").Children(func() {
 			// Fill the viewport on tall windows, and let the natural content
 			// height overflow this single scroller on short windows.
-			ui.Column(c).FillWidth().MinHeight(max(0, height-barHeight)).Children(func() {
+			ui.Column(c).FillWidth().MinHeight(max(0, height-topChromeH)).Children(func() {
 				ui.Column(c).Shrink(0).Padding(14, 12, 10).Gap(3).Children(func() {
 					for index, title := range pageTitles {
 						index, title := index, title
@@ -395,14 +403,14 @@ func (a *App) overview(c *ui.Context) {
 				secondMetric()
 			})
 			ui.Row(c).FillWidth().Gap(10).Children(func() {
-				metric(c, "活动路由", fmt.Sprintf("%d", len(a.snapshot.Routes)), "Windows IPv4", blue)
+				metric(c, "活动路由", fmt.Sprintf("%d", len(a.snapshot.Routes)), platformOSDisplayName()+" IPv4", blue)
 				fourthMetric()
 			})
 		} else {
 			ui.Row(c).FillWidth().Gap(10).Children(func() {
 				metric(c, a.displayWiredName(), connectionText(upWired), a.wired, statusColor(upWired))
 				secondMetric()
-				metric(c, "活动路由", fmt.Sprintf("%d", len(a.snapshot.Routes)), "Windows IPv4", blue)
+				metric(c, "活动路由", fmt.Sprintf("%d", len(a.snapshot.Routes)), platformOSDisplayName()+" IPv4", blue)
 				fourthMetric()
 			})
 		}
@@ -728,9 +736,9 @@ func (a *App) diagnostics(c *ui.Context) {
 					if a.hasSecondaryWifi() {
 						metric(c, "无线线路", a.displayWifiName(), a.wifi, blue)
 					}
-					egressDetail := "代理内核 / Windows"
+					egressDetail := "代理内核 / 系统路由"
 					if a.proxyCoreDisabled {
-						egressDetail = "Windows 路由"
+						egressDetail = "系统路由"
 					}
 					metric(c, "当前出口", a.effectiveModeLabel(), egressDetail, warning)
 				})
@@ -883,7 +891,7 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 
 func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconPower, "启动与线路", "", func() {
-		if ui.Checkbox(c, &a.startupEnabled, "开机自启（登录 Windows 后自动启动）").
+		if ui.Checkbox(c, &a.startupEnabled, "开机自启（登录系统后自动启动）").
 			Disabled(a.busy || a.startup == nil).Changed() {
 			a.setStartup(a.startupEnabled)
 		}

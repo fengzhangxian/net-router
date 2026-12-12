@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/egoist/mygo/ui"
@@ -23,27 +24,55 @@ type fontPreset struct {
 
 // uiFonts 是设置页「外观 → 字体」的可选字体预设。
 // 所有等宽字体均带中文字体回退，保证中文与 IP/CIDR/代码混排清晰对齐。
-var uiFonts = []fontPreset{
-	{
-		ID:     "system",
-		Name:   "系统默认",
-		Family: "Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI, sans-serif",
-	},
-	{
-		ID:     "mono",
-		Name:   "内置等宽",
-		Family: builtinMonoFontFamily + ", Microsoft YaHei UI, monospace",
-	},
-	{
-		ID:     "yahei",
-		Name:   "微软雅黑",
-		Family: "Microsoft YaHei UI, Segoe UI, sans-serif",
-	},
-	{
-		ID:     "cascadia",
-		Name:   "系统等宽",
-		Family: "Cascadia Mono, Consolas, " + builtinMonoFontFamily + ", Microsoft YaHei UI, monospace",
-	},
+var uiFonts = platformFontPresets()
+
+func platformFontPresets() []fontPreset {
+	if runtime.GOOS == "darwin" {
+		return []fontPreset{
+			{
+				ID:     "system",
+				Name:   "系统默认",
+				Family: "-apple-system, SF Pro Text, PingFang SC, Hiragino Sans GB, sans-serif",
+			},
+			{
+				ID:     "mono",
+				Name:   "内置等宽",
+				Family: builtinMonoFontFamily + ", PingFang SC, Menlo, monospace",
+			},
+			{
+				ID:     "yahei",
+				Name:   "苹方黑体",
+				Family: "PingFang SC, Hiragino Sans GB, -apple-system, sans-serif",
+			},
+			{
+				ID:     "cascadia",
+				Name:   "系统等宽",
+				Family: "SF Mono, Menlo, " + builtinMonoFontFamily + ", PingFang SC, monospace",
+			},
+		}
+	}
+	return []fontPreset{
+		{
+			ID:     "system",
+			Name:   "系统默认",
+			Family: "Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI, sans-serif",
+		},
+		{
+			ID:     "mono",
+			Name:   "内置等宽",
+			Family: builtinMonoFontFamily + ", Microsoft YaHei UI, monospace",
+		},
+		{
+			ID:     "yahei",
+			Name:   "微软雅黑",
+			Family: "Microsoft YaHei UI, Segoe UI, sans-serif",
+		},
+		{
+			ID:     "cascadia",
+			Name:   "系统等宽",
+			Family: "Cascadia Mono, Consolas, " + builtinMonoFontFamily + ", Microsoft YaHei UI, monospace",
+		},
+	}
 }
 
 var (
@@ -101,5 +130,8 @@ func activeFontStack() string {
 
 // activeMonoFontStack 返回用于代码片段、内联代码及 Markdown 代码块的等宽字体栈。
 func activeMonoFontStack() string {
+	if runtime.GOOS == "darwin" {
+		return builtinMonoFontFamily + ", SF Mono, Menlo, PingFang SC, monospace"
+	}
 	return builtinMonoFontFamily + ", Cascadia Mono, Consolas, Microsoft YaHei UI, monospace"
 }

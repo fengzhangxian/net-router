@@ -10,12 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-type WindowProgram struct {
-	Title   string
-	Process string
-	Path    string
-}
-
 var (
 	user32DLL               = windows.NewLazySystemDLL("user32.dll")
 	procGetForegroundWindow = user32DLL.NewProc("GetForegroundWindow")

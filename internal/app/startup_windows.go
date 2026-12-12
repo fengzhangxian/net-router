@@ -16,11 +16,12 @@ import (
 
 const startupTaskName = "NetRouter-AutoApply"
 
-var ErrElevationRequired = errors.New("配置最高权限开机任务需要管理员授权")
+func newPlatformStartup(executable, dataDir string) Startup {
+	return WindowsStartup{Executable: executable, DataDir: dataDir}
+}
 
-type Startup interface {
-	Enabled() (bool, error)
-	SetEnabled(bool) error
+func platformStartupOwnedBy(executable, dataDir string) (bool, error) {
+	return startupTaskOwnedBy(WindowsStartup{Executable: executable, DataDir: dataDir})
 }
 
 type WindowsStartup struct {

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 	"net-router/internal/logging"
 	"net-router/internal/network"
 )
@@ -403,7 +402,7 @@ func managedDNSPrepared(snapshot network.Snapshot, state managedDNSPublicationSt
 }
 
 func PublishManagedDNSAddresses(ctx context.Context, dataRoot string, snapshot network.Snapshot, rules []RouteRule, domain string, addresses []netip.Addr, settings AppSettings) error {
-	return publishManagedDNSAddressesWithOperators(ctx, dataRoot, snapshot, rules, domain, addresses, settings, windowsManagedRouteOperator{}, windowsTargetGuardOperator{}, (network.WindowsNetwork{}).Snapshot)
+	return publishManagedDNSAddressesWithOperators(ctx, dataRoot, snapshot, rules, domain, addresses, settings, windowsManagedRouteOperator{}, defaultTargetGuardOperator(), network.DefaultNetwork().Snapshot)
 }
 
 // 单答案发布被跳过时没有可保护的内容：返回错误让监听器按 fail-closed 应答
@@ -422,33 +421,6 @@ func publishManagedDNSAddressesWithOperators(ctx context.Context, root string, s
 		return fmt.Errorf("%w: %s", errManagedDNSTargetUnavailable, normalizeManagedDNSDomain(domain))
 	}
 	return nil
-}
-
-// managedDNSAdapterIdentity 点查台账记录的出口是否仍是同一接口实例：
-// 用 ResolveLUID 直接解析适配器 ID，再读 OperStatus，不枚举任何列表。
-// 接口已消失或读取失败都按“不一致”处理，由慢路径重新规划或失败关闭。
-var managedDNSAdapterIdentity = func(id string, wantLUID uint64) (bool, error) {
-	luid, err := network.ResolveLUID(id)
-	if err != nil {
-		return false, err
-	}
-	if uint64(luid) != wantLUID {
-		return false, nil
-	}
-	row, err := luid.Interface()
-	if err != nil {
-		return false, err
-	}
-	return row.OperStatus == winipcfg.IfOperStatusUp, nil
-}
-
-var managedDNSAdapterOnline = func(id string) bool {
-	luid, err := network.ResolveLUID(id)
-	if err != nil {
-		return false
-	}
-	row, err := luid.Interface()
-	return err == nil && row.OperStatus == winipcfg.IfOperStatusUp
 }
 
 // 快速路径未命中会转入慢路径，慢路径的快照、保护替换与路由对账可能耗尽
@@ -927,25 +899,6 @@ func targetGuardFiltersEqual(a, b []targetGuardFilter) bool {
 		}
 	}
 	return true
-}
-
-// managedDNSRouteInstalledInKernel performs a single-entry GetIpForwardEntry2
-// lookup (~0.02ms) to confirm a renewed route was not dropped externally by
-// DHCP or link flap before extending its publication TTL.
-var managedDNSRouteInstalledInKernel = func(luid uint64, route ManagedNetworkRoute) bool {
-	if luid == 0 {
-		return false
-	}
-	prefix, err := netip.ParsePrefix(route.Prefix)
-	if err != nil {
-		return false
-	}
-	hop, err := netip.ParseAddr(route.NextHop)
-	if err != nil {
-		return false
-	}
-	_, err = winipcfg.LUID(luid).Route(prefix, hop)
-	return err == nil
 }
 
 // tryFastRenewManagedDNSPublications extends ExpiresAt for already-prepared,

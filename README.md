@@ -2,9 +2,9 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-teal.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/fengzhangxian/net-router?color=0ea5e9)](https://github.com/fengzhangxian/net-router/releases)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20amd64-blue.svg)](#安装与更新)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-blue.svg)](#安装与更新)
 
-Windows 智能网络路由管理工具，基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建。支持单网卡与双网卡自动识别、多 VPN 隧道共存、可选兼容 Clash/Mihomo 代理内核联动、独立 DNS 与防火墙防泄漏保护，以及内置 GitHub 一键更新。
+跨平台智能网络路由管理工具（支持 **Windows amd64** 与 **macOS Apple Silicon / Intel**），基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建。支持单网卡与双网卡自动识别、可视化网络拓扑与拖拽分流、多 VPN 隧道共存、可选兼容 Clash/Mihomo 代理内核联动、独立 DNS 与出口保护，以及内置 GitHub 一键更新。
 
 ## 核心特性
 
@@ -18,36 +18,41 @@ Windows 智能网络路由管理工具，基于 Go 与 [MyGo](https://github.com
 
 ## 安装与更新
 
-前往 [GitHub Releases](https://github.com/fengzhangxian/net-router/releases) 下载最新 Windows amd64 发行包：
+前往 [GitHub Releases](https://github.com/fengzhangxian/net-router/releases) 下载对应平台的最新发行包：
 
-- `net-router-setup-<version>-amd64.exe`：Windows 安装程序（推荐）
-- `Net-Router-<version>-windows-amd64.exe`：免安装便携版
+- **Windows (amd64)**
+  - `net-router-setup-<version>-amd64.exe`：Windows 安装程序（推荐）
+  - `net-router-<version>-windows-amd64.exe`：免安装便携版
+- **macOS (Apple Silicon / Intel)**
+  - `net-router-<version>-darwin-arm64.dmg` / `net-router-<version>-darwin-arm64.zip`：Apple Silicon（M1–M4）
+  - `net-router-<version>-darwin-amd64.dmg` / `net-router-<version>-darwin-amd64.zip`：Intel Mac
 - `SHA256SUMS.txt`：SHA-256 校验清单
 
 安装后可在软件左侧 **「关于」** 页面随时检查更新并一键升级。
 
-> 程序通过可执行文件清单声明 `requireAdministrator`，启动、安装与卸载时会请求管理员权限以维护 Windows 路由表、网卡跃点与防火墙保护规则。
+> - **Windows**：程序声明 `requireAdministrator`，启动、安装与卸载时会请求管理员权限以维护路由表、网卡跃点与 WFP 防火墙保护规则。
+> - **macOS**：首次运行未公证构建时，若 Gatekeeper 提示无法打开，可在「系统设置 → 隐私与安全性」中点击「仍要打开」或执行 `xattr -dr com.apple.quarantine "/Applications/Net Router.app"`；修改系统路由或网卡服务顺序时会通过系统弹窗请求管理员授权。
 
 ## 数据与备份
 
-- 安装版默认配置目录：`%APPDATA%\Net Router`
-- 源码开发目录直接运行时使用工程下的 `data/` 目录（`build/release-*` 发行产物始终读取 `%APPDATA%\Net Router`）
+- **Windows**：`%APPDATA%\Net Router`
+- **macOS**：`~/Library/Application Support/Net Router`
+- 源码开发目录直接运行时使用工程下的 `data/` 目录（`build/release-*` 发行产物始终读取用户配置目录）
 - 仓库仅包含源码与图标资源，不包含任何用户配置、订阅地址或本机日志
 
 ## 本地构建与测试
 
-环境要求：Go `1.27+`、MyGo `v0.10.0`、Windows amd64。
+环境要求：Go `1.27+`、MyGo `v0.10.0`（纯 Go 无 cgo，可在任意平台交叉编译目标可执行文件与 `.app` 包；macOS 签名与 `.dmg` 镜像制作需在 macOS 上执行）。
 
-```powershell
-# 生成 Windows 图标、版本信息与管理员清单资源
+```bash
+# Windows（生成 .syso 图标与清单并构建安装包）
 go generate ./cmd/net-router
+go test -count=1 ./internal/...
+go run github.com/egoist/mygo/cmd/mygo@v0.10.0 build -platform windows/amd64
 
-# 运行静态检查与单元测试
-go vet ./...
-go test -count=1 ./...
-
-# 构建应用可执行文件与 NSIS 安装包
-go run github.com/egoist/mygo/cmd/mygo@v0.10.0 build
+# macOS（Apple Silicon 与 Intel）
+go test -count=1 ./internal/...
+go run github.com/egoist/mygo/cmd/mygo@v0.10.0 build -platform darwin/arm64,darwin/amd64
 ```
 
 ## 工程结构

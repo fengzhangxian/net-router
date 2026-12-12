@@ -1,14 +1,12 @@
 package app
 
 import (
-	"encoding/binary"
 	"encoding/json"
 	"net-router/internal/network"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"unicode/utf16"
 )
 
 func TestSchemeRoundTripAndBackupListing(t *testing.T) {
@@ -117,34 +115,5 @@ func TestPriorityApplyIsIdempotent(t *testing.T) {
 	}
 	if fake.Sets != 1 {
 		t.Fatalf("idempotent apply mutated metric again: %d", fake.Sets)
-	}
-}
-
-func TestScheduledTaskXMLContainsAutoApplyAndHighestPrivilege(t *testing.T) {
-	startup := WindowsStartup{Executable: `D:\test apps\Net Router.exe`, DataDir: t.TempDir()}
-	path, err := startup.writeTaskXML()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(path)
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(raw) < 2 || binary.LittleEndian.Uint16(raw[:2]) != 0xFEFF {
-		t.Fatal("task XML has no UTF-16 BOM")
-	}
-	units := make([]uint16, (len(raw)-2)/2)
-	for i := range units {
-		units[i] = binary.LittleEndian.Uint16(raw[2+i*2:])
-	}
-	text := string(utf16.Decode(units))
-	for _, expected := range []string{"<Command>" + startup.Executable + "</Command>", "<Arguments>--tray --data-dir ", "<RunLevel>HighestAvailable</RunLevel>", "<Delay>PT20S</Delay>"} {
-		if !strings.Contains(text, expected) {
-			t.Fatalf("task XML missing %q", expected)
-		}
-	}
-	if strings.Contains(text, "<Arguments>\""+startup.Executable+"\"") {
-		t.Fatal("task arguments repeat the executable path")
 	}
 }

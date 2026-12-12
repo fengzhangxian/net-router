@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -174,6 +175,14 @@ func providerPathCandidates(path, dataRoot, providerDir string) []string {
 		parts := append([]string{}, legacyProviderDataDir...)
 		parts = append(parts, path)
 		add(filepath.Join(append([]string{appData}, parts...)...))
+	}
+	if runtime.GOOS == "darwin" {
+		if configRoot, err := os.UserConfigDir(); err == nil && configRoot != "" {
+			parts := append([]string{}, legacyProviderDataDir...)
+			parts = append(parts, path)
+			add(filepath.Join(append([]string{configRoot}, parts...)...))
+			add(filepath.Join(configRoot, "com.follow.clash", path))
+		}
 	}
 	return candidates
 }

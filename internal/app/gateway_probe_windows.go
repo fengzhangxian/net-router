@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -16,68 +15,10 @@ import (
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
-type gatewayProbeResult uint8
-
 const (
-	gatewayProbeUnknown gatewayProbeResult = iota
-	gatewayProbeReachable
-	gatewayProbeUnreachable
-)
-
-const (
-	gatewayProbeTimeout      = 6 * time.Second
-	gatewayProbeMaxInFlight  = 4
-	gatewayNeighborPermanent = 6 // NL_NEIGHBOR_STATE.NlnsPermanent
-	upstreamProbeTimeout     = 2500 * time.Millisecond
+	gatewayNeighborPermanent = 6  // NL_NEIGHBOR_STATE.NlnsPermanent
 	ipUnicastIF              = 31 // IP_UNICAST_IF from ws2ipdef.h
 )
-
-// defaultLineProbeTargets are overridable fallback IPv4 endpoints for verifying
-// upstream reachability on a physical interface. Callers can replace them via
-// AppSettings.LineProbeTargets or disable probing via LineProbeDisabled.
-var defaultLineProbeTargets = []string{
-	"223.5.5.5:443",
-	"1.12.12.12:443",
-}
-
-func effectiveLineProbeTargets(settings AppSettings) []string {
-	if settings.LineProbeDisabled {
-		return nil
-	}
-	if len(settings.LineProbeTargets) > 0 {
-		return append([]string(nil), settings.LineProbeTargets...)
-	}
-	return append([]string(nil), defaultLineProbeTargets...)
-}
-
-// lineProbeExclusionPrefixes returns /32 CIDRs for the active IPv4 probe targets
-// so FlClash TUN route-exclude-address always bypasses them and never fakes TCP
-// handshakes or diverts upstream reachability probes.
-func lineProbeExclusionPrefixes(settings AppSettings) []string {
-	targets := effectiveLineProbeTargets(settings)
-	if len(targets) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(targets))
-	out := make([]string, 0, len(targets))
-	for _, target := range targets {
-		host, _, err := net.SplitHostPort(target)
-		if err != nil {
-			continue
-		}
-		addr, err := netip.ParseAddr(host)
-		if err != nil || !addr.Is4() {
-			continue
-		}
-		prefix := netip.PrefixFrom(addr.Unmap(), 32).String()
-		if _, dup := seen[prefix]; dup {
-			continue
-		}
-		seen[prefix] = struct{}{}
-		out = append(out, prefix)
-	}
-	return out
-}
 
 // MIB_IPNET_ROW2 from netioapi.h. SOCKADDR_INET is 28 bytes, followed by the
 // 4-byte interface index so the 8-byte LUID starts at offset 32 on all targets.
@@ -93,18 +34,11 @@ type gatewayNeighborRow struct {
 	ReachabilityTime      uint32
 }
 
-type gatewayProbeLimiter struct {
-	mu       sync.Mutex
-	inFlight map[uint32]struct{}
-}
-
 var (
 	gatewayProbeDLL             = windows.NewLazySystemDLL("iphlpapi.dll")
 	gatewayProbeGetNeighbor     = gatewayProbeDLL.NewProc("GetIpNetEntry2")
 	gatewayProbeResolveNeighbor = gatewayProbeDLL.NewProc("ResolveIpNetEntry2")
 	gatewayProbeGetBestRoute2   = gatewayProbeDLL.NewProc("GetBestRoute2")
-	gatewayProbes               gatewayProbeLimiter
-	upstreamProbes              gatewayProbeLimiter
 )
 
 // probeIPv4Gateway checks only adjacency to the gateway, not internet access.
@@ -120,38 +54,6 @@ func probeIPv4Gateway(interfaceIndex int, gateway netip.Addr) gatewayProbeResult
 	return gatewayProbes.run(index, deadline, func() gatewayProbeResult {
 		return resolveIPv4Gateway(index, gateway, deadline)
 	})
-}
-
-func (p *gatewayProbeLimiter) run(index uint32, deadline time.Time, probe func() gatewayProbeResult) gatewayProbeResult {
-	p.mu.Lock()
-	if _, busy := p.inFlight[index]; busy || len(p.inFlight) >= gatewayProbeMaxInFlight {
-		p.mu.Unlock()
-		return gatewayProbeUnknown
-	}
-	if p.inFlight == nil {
-		p.inFlight = make(map[uint32]struct{})
-	}
-	p.inFlight[index] = struct{}{}
-	p.mu.Unlock()
-
-	// IP Helper does not expose cancellation. Keep its slot until the actual
-	// call returns, even if its caller has already stopped waiting.
-	done := make(chan gatewayProbeResult, 1)
-	go func() {
-		result := probe()
-		p.mu.Lock()
-		delete(p.inFlight, index)
-		p.mu.Unlock()
-		done <- result
-	}()
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
-	select {
-	case result := <-done:
-		return result
-	case <-timer.C:
-		return gatewayProbeUnknown
-	}
 }
 
 func resolveIPv4Gateway(index uint32, gateway netip.Addr, deadline time.Time) gatewayProbeResult {

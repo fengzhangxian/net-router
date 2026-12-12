@@ -610,7 +610,7 @@ func addManagedRoute(snapshot network.Snapshot, route ManagedNetworkRoute) error
 	if err != nil {
 		return err
 	}
-	return (network.WindowsNetwork{}).AddRoute(network.Route{
+	return network.DefaultNetwork().AddRoute(network.Route{
 		InterfaceID: adapter.ID,
 		Prefix:      route.Prefix,
 		NextHop:     route.NextHop,
@@ -630,7 +630,7 @@ func forceDeleteManagedRoute(snapshot network.Snapshot, route ManagedNetworkRout
 	if err != nil {
 		return err
 	}
-	return (network.WindowsNetwork{}).DeleteRoute(network.Route{
+	return network.DefaultNetwork().DeleteRoute(network.Route{
 		InterfaceID: adapter.ID,
 		Prefix:      route.Prefix,
 		NextHop:     route.NextHop,

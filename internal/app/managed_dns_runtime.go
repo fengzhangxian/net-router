@@ -1,5 +1,3 @@
-//go:build windows
-
 package app
 
 import (
@@ -588,7 +586,7 @@ func (r *managedDNSRuntime) snapshotOrDefault() func() (network.Snapshot, error)
 	if r.snapshot != nil {
 		return r.snapshot
 	}
-	return (network.WindowsNetwork{}).Snapshot
+	return network.DefaultNetwork().Snapshot
 }
 
 func (r *managedDNSRuntime) prepareRoots(_ network.Snapshot) error {
@@ -683,7 +681,7 @@ collect:
 	if r.publishBatch != nil {
 		batchResult, err = r.publishBatch(publishCtx, rules, answers, settings)
 	} else {
-		batchResult, err = publishManagedDNSBatchWithOperators(publishCtx, r.root, network.Snapshot{}, rules, answers, settings, windowsManagedRouteOperator{}, windowsTargetGuardOperator{}, r.snapshotOrDefault())
+		batchResult, err = publishManagedDNSBatchWithOperators(publishCtx, r.root, network.Snapshot{}, rules, answers, settings, windowsManagedRouteOperator{}, defaultTargetGuardOperator(), r.snapshotOrDefault())
 	}
 	if err != nil {
 		r.logFailure("<roots>", "prepare-root", err)

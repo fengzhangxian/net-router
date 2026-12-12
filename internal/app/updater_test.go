@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -76,12 +77,18 @@ func TestCheckGitHubUpdateAndDownloadWithSHA256Verification(t *testing.T) {
 				Assets: []GitHubReleaseAsset{
 					{Name: "net-router-setup-0.12.0-amd64.exe", Size: int64(len(payload)), BrowserDownloadURL: srvURL + "/download/setup.exe"},
 					{Name: "Net-Router-0.12.0-windows-amd64.exe", Size: int64(len(payload)), BrowserDownloadURL: srvURL + "/download/portable.exe"},
-					{Name: "SHA256SUMS.txt", Size: 120, BrowserDownloadURL: srvURL + "/download/SHA256SUMS.txt"},
+					{Name: "net-router-0.12.0-darwin-arm64.zip", Size: int64(len(payload)), BrowserDownloadURL: srvURL + "/download/darwin-arm64.zip"},
+					{Name: "net-router-0.12.0-darwin-arm64.dmg", Size: int64(len(payload)), BrowserDownloadURL: srvURL + "/download/darwin-arm64.dmg"},
+					{Name: "net-router-0.12.0-darwin-amd64.zip", Size: int64(len(payload)), BrowserDownloadURL: srvURL + "/download/darwin-amd64.zip"},
+					{Name: "net-router-0.12.0-darwin-amd64.dmg", Size: int64(len(payload)), BrowserDownloadURL: srvURL + "/download/darwin-amd64.dmg"},
+					{Name: "SHA256SUMS.txt", Size: 240, BrowserDownloadURL: srvURL + "/download/SHA256SUMS.txt"},
 				},
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(rel)
-		case "/download/setup.exe", "/download/portable.exe":
+		case "/download/setup.exe", "/download/portable.exe",
+			"/download/darwin-arm64.zip", "/download/darwin-arm64.dmg",
+			"/download/darwin-amd64.zip", "/download/darwin-amd64.dmg":
 			w.Header().Set("Content-Type", "application/octet-stream")
 			if tamper {
 				_, _ = w.Write([]byte("tampered-content"))
@@ -89,7 +96,14 @@ func TestCheckGitHubUpdateAndDownloadWithSHA256Verification(t *testing.T) {
 			}
 			_, _ = w.Write(payload)
 		case "/download/SHA256SUMS.txt":
-			_, _ = w.Write([]byte(goodHash + "  net-router-setup-0.12.0-amd64.exe\n" + goodHash + "  Net-Router-0.12.0-windows-amd64.exe\n"))
+			_, _ = w.Write([]byte(
+				goodHash + "  net-router-setup-0.12.0-amd64.exe\n" +
+					goodHash + "  Net-Router-0.12.0-windows-amd64.exe\n" +
+					goodHash + "  net-router-0.12.0-darwin-arm64.zip\n" +
+					goodHash + "  net-router-0.12.0-darwin-arm64.dmg\n" +
+					goodHash + "  net-router-0.12.0-darwin-amd64.zip\n" +
+					goodHash + "  net-router-0.12.0-darwin-amd64.dmg\n",
+			))
 		default:
 			http.NotFound(w, r)
 		}
@@ -97,22 +111,33 @@ func TestCheckGitHubUpdateAndDownloadWithSHA256Verification(t *testing.T) {
 	defer server.Close()
 	srvURL = server.URL
 
-	// 1. Installed mode selects setup exe.
+	wantInstalledName := "net-router-setup-0.12.0-amd64.exe"
+	wantInstalledFlag := true
+	wantAltName := "Net-Router-0.12.0-windows-amd64.exe"
+	wantAltFlag := false
+	if runtime.GOOS == "darwin" {
+		wantInstalledName = "net-router-0.12.0-darwin-" + runtime.GOARCH + ".zip"
+		wantInstalledFlag = false
+		wantAltName = "net-router-0.12.0-darwin-" + runtime.GOARCH + ".dmg"
+		wantAltFlag = true
+	}
+
+	// 1. Installed / bundle mode selects primary update asset for current OS.
 	res, err := checkGitHubUpdate(context.Background(), server.Client(), srvURL+"/releases/latest", "0.11.0", true)
 	if err != nil {
 		t.Fatalf("checkGitHubUpdate: %v", err)
 	}
-	if !res.Available || res.LatestVersion != "0.12.0" || !res.IsInstaller || res.AssetName != "net-router-setup-0.12.0-amd64.exe" {
-		t.Fatalf("unexpected installer update result: %+v", res)
+	if !res.Available || res.LatestVersion != "0.12.0" || res.IsInstaller != wantInstalledFlag || res.AssetName != wantInstalledName {
+		t.Fatalf("unexpected installer update result: %+v (want name=%q inst=%t)", res, wantInstalledName, wantInstalledFlag)
 	}
 
-	// 2. Portable mode selects portable exe.
+	// 2. Alternate mode selects portable exe on Windows or dmg on macOS.
 	resPort, err := checkGitHubUpdate(context.Background(), server.Client(), srvURL+"/releases/latest", "0.11.0", false)
 	if err != nil {
 		t.Fatalf("checkGitHubUpdate portable: %v", err)
 	}
-	if !resPort.Available || resPort.IsInstaller || resPort.AssetName != "Net-Router-0.12.0-windows-amd64.exe" {
-		t.Fatalf("unexpected portable update result: %+v", resPort)
+	if !resPort.Available || resPort.IsInstaller != wantAltFlag || resPort.AssetName != wantAltName {
+		t.Fatalf("unexpected portable update result: %+v (want name=%q inst=%t)", resPort, wantAltName, wantAltFlag)
 	}
 
 	// 3. Up-to-date version reports Available=false.

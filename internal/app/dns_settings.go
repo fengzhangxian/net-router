@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -484,24 +485,45 @@ func settingsProfileOverrides(s AppSettings, scheme DesktopScheme, snapshot netw
 	return string(raw), err
 }
 
+// proxyBindInterfaceName returns the interface identifier expected by
+// Mihomo/Clash `interface-name`: BSD device name (`en0`, `en5`) on macOS,
+// and Windows friendly adapter name (`以太网`, `WLAN`) on Windows.
+func proxyBindInterfaceName(id, name string) string {
+	return proxyBindInterfaceNameForOS(runtime.GOOS, id, name)
+}
+
+func proxyBindInterfaceNameForOS(goos, id, name string) string {
+	if goos == "darwin" {
+		if v := strings.TrimSpace(id); v != "" {
+			return v
+		}
+	}
+	return strings.TrimSpace(name)
+}
+
 func profileOptionsForMode(settings AppSettings, scheme DesktopScheme, snapshot network.Snapshot, base ProfileOptions, mode string) (ProfileOptions, error) {
 	scheme = resolveSchemeAdapters(scheme, snapshot)
 	scheme.Mode = mode
 	base.Mode = mode
 	if mode == "split" {
-		_, proxyName, _ := splitProxyAdapter(scheme, snapshot)
-		if strings.TrimSpace(scheme.WiredName) != "" {
-			base.Wired = scheme.WiredName
+		proxyID, proxyName, _ := splitProxyAdapter(scheme, snapshot)
+		proxyBind := proxyBindInterfaceName(proxyID, proxyName)
+		if wiredBind := proxyBindInterfaceName(scheme.WiredID, scheme.WiredName); wiredBind != "" {
+			base.Wired = wiredBind
 		} else {
-			base.Wired = proxyName
+			base.Wired = proxyBind
 		}
-		// On single-NIC machines proxyName equals base.Wired, binding both
+		// On single-NIC machines proxyBind equals base.Wired, binding both
 		// direct and proxy egress to the sole active adapter.
-		base.Wifi = proxyName
-	} else if mode == "wired" && strings.TrimSpace(scheme.WiredName) != "" {
-		base.Wired = scheme.WiredName
-	} else if mode == "wifi" && strings.TrimSpace(scheme.WifiName) != "" {
-		base.Wifi = scheme.WifiName
+		base.Wifi = proxyBind
+	} else if mode == "wired" {
+		if wiredBind := proxyBindInterfaceName(scheme.WiredID, scheme.WiredName); wiredBind != "" {
+			base.Wired = wiredBind
+		}
+	} else if mode == "wifi" {
+		if wifiBind := proxyBindInterfaceName(scheme.WifiID, scheme.WifiName); wifiBind != "" {
+			base.Wifi = wifiBind
+		}
 	}
 	if mode == "wifi" {
 		// 外出或有线异常时办公室有线 DNS 不可达，nameserver-policy 的回退 DNS 必须来自 Wi-Fi。

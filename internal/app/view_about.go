@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -132,7 +133,7 @@ func (a *App) startOneClickUpdate() {
 		return
 	}
 	if strings.TrimSpace(a.updateState.AssetURL) == "" {
-		a.updateState.ErrorText = "该发行版未提供可自动下载的 Windows amd64 文件，请前往 GitHub Releases 手动下载"
+		a.updateState.ErrorText = fmt.Sprintf("该发行版未提供可自动下载的 %s %s 文件，请前往 GitHub Releases 手动下载", platformOSDisplayName(), runtime.GOARCH)
 		a.status = a.updateState.ErrorText
 		return
 	}
@@ -333,7 +334,13 @@ func (a *App) aboutUpdateCard(c *ui.Context) {
 			}
 			if st.AssetName != "" {
 				modeLabel := "便携版替换"
-				if st.IsInstaller {
+				if runtime.GOOS == "darwin" {
+					if st.IsInstaller || strings.HasSuffix(strings.ToLower(st.AssetName), ".dmg") {
+						modeLabel = "磁盘镜像安装"
+					} else {
+						modeLabel = "应用包静默覆盖"
+					}
+				} else if st.IsInstaller {
 					modeLabel = "安装程序覆盖"
 				}
 				metaParts = append(metaParts, "更新方式："+modeLabel)
@@ -386,7 +393,13 @@ func cachedRuntimeExecutableInfo() (string, bool) {
 func (a *App) aboutRuntimeCard(c *ui.Context) {
 	exePath, installed := cachedRuntimeExecutableInfo()
 	installMode := "便携版"
-	if installed {
+	if runtime.GOOS == "darwin" {
+		if installed {
+			installMode = "应用包"
+		} else {
+			installMode = "独立执行文件"
+		}
+	} else if installed {
 		installMode = "安装版"
 	}
 	cardIcon(c, iconInfo, "运行信息", "", func() {
@@ -396,7 +409,7 @@ func (a *App) aboutRuntimeCard(c *ui.Context) {
 				ui.Text(c, value).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Selectable().Tooltip(value)
 			})
 		}
-		kvRow("运行形态", installMode+" · Windows amd64")
+		kvRow("运行形态", fmt.Sprintf("%s · %s %s", installMode, platformOSDisplayName(), platformArchDisplayName()))
 		kvRow("开源协议", OpenSourceLicense)
 		kvRow("数据目录", a.engine.Store.Root)
 		if exePath != "" {

@@ -190,7 +190,7 @@ func (c applyRollbackContext) restore() error {
 	if err := saveProxyRouteState(path, pending); err != nil {
 		return fmt.Errorf("保存待回滚路由所有权失败：%w", err)
 	}
-	snapshot, err := (network.WindowsNetwork{}).Snapshot()
+	snapshot, err := network.DefaultNetwork().Snapshot()
 	if err != nil {
 		return err
 	}
@@ -261,7 +261,7 @@ func (c applyRollbackContext) restoreForwardingWith(snapshot network.Snapshot, a
 }
 
 func (c applyRollbackContext) restoreIPv6(snapshot network.Snapshot) error {
-	return c.restoreIPv6With(windowsIPv6EgressOps())
+	return c.restoreIPv6With(platformIPv6EgressOps())
 }
 
 func (c applyRollbackContext) restoreIPv6With(ops ipv6EgressGuardOps) error {

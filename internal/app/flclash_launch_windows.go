@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,7 +17,6 @@ import (
 
 	"net-router/internal/logging"
 	"net-router/internal/network"
-	"net-router/internal/storage"
 )
 
 const flClashLaunchTimeout = 45 * time.Second
@@ -197,64 +195,6 @@ func matchingProcessIDs(path string) (pids []uint32, known bool) {
 	}
 }
 
-const flClashLaunchRecordName = "flclash-launch.json"
-
-// flClashLaunchRecord remembers the instance this program started, so a stuck
-// instance of its own can be restarted without touching one the user started.
-type flClashLaunchRecord struct {
-	Version   int    `json:"version"`
-	Path      string `json:"path"`
-	PID       uint32 `json:"pid"`
-	StartedAt int64  `json:"startedAtUnixNano"`
-}
-
-func saveFlClashLaunchRecord(dataRoot, path string, pid uint32) {
-	if strings.TrimSpace(dataRoot) == "" || pid == 0 {
-		return
-	}
-	record := flClashLaunchRecord{Version: 1, Path: path, PID: pid, StartedAt: time.Now().UnixNano()}
-	raw, err := json.MarshalIndent(record, "", "  ")
-	if err != nil {
-		return
-	}
-	_ = storage.WritePrivateFileAtomic(filepath.Join(dataRoot, flClashLaunchRecordName), raw)
-}
-
-func loadFlClashLaunchRecord(dataRoot string) (flClashLaunchRecord, bool) {
-	raw, err := os.ReadFile(filepath.Join(dataRoot, flClashLaunchRecordName))
-	if err != nil {
-		return flClashLaunchRecord{}, false
-	}
-	var record flClashLaunchRecord
-	if json.Unmarshal(raw, &record) != nil || record.Version != 1 || record.PID == 0 {
-		return flClashLaunchRecord{}, false
-	}
-	return record, true
-}
-
-// ownedFlClashPID returns the running pid this program started, matched by pid
-// and process start time so a recycled pid is never mistaken for it.
-func ownedFlClashPID(dataRoot string, pids []uint32) (uint32, bool) {
-	record, ok := loadFlClashLaunchRecord(dataRoot)
-	if !ok {
-		return 0, false
-	}
-	for _, pid := range pids {
-		if pid != record.PID {
-			continue
-		}
-		started, ok := processStartTime(pid)
-		if !ok {
-			continue
-		}
-		if started.UnixNano() >= record.StartedAt-int64(5*time.Second) &&
-			started.UnixNano() <= record.StartedAt+int64(time.Minute) {
-			return pid, true
-		}
-	}
-	return 0, false
-}
-
 func processStartTime(pid uint32) (time.Time, bool) {
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
@@ -366,12 +306,4 @@ func ensureFlClashRunning(dataRoot string, timeout time.Duration) (string, error
 		return path, errors.New("FlClash 已启动，但控制器仍未就绪")
 	}
 	return path, fmt.Errorf("代理程序已在运行（PID %s）但控制器无法访问；请结束该进程或检查控制器地址、端口与密钥设置", joinProcessIDs(pids))
-}
-
-func joinProcessIDs(pids []uint32) string {
-	values := make([]string, 0, len(pids))
-	for _, pid := range pids {
-		values = append(values, strconv.FormatUint(uint64(pid), 10))
-	}
-	return strings.Join(values, "、")
 }

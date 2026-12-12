@@ -1,5 +1,3 @@
-//go:build windows
-
 package app
 
 import (
@@ -48,7 +46,7 @@ func managedDNSGuardSnapshot(ctx context.Context, op targetGuardOperator) ([]tar
 			return nil, err
 		}
 	}
-	if _, ok := op.(windowsTargetGuardOperator); !ok {
+	if !isNativeTargetGuardOperator(op) {
 		return op.Snapshot()
 	}
 	return cachedTargetGuardSnapshot(ctx, op)

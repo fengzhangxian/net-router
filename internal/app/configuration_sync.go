@@ -320,8 +320,8 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 	ctx.Policy = policy
 	ctx.Options = ProfileOptions{
 		Mode:       effectiveMode,
-		Wifi:       scheme.WifiName,
-		Wired:      scheme.WiredName,
+		Wifi:       proxyBindInterfaceName(scheme.WifiID, scheme.WifiName),
+		Wired:      proxyBindInterfaceName(scheme.WiredID, scheme.WiredName),
 		CompanyDNS: companyDNS,
 		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
 			return IsManagedProxyTunnelAdapter(dataRoot, snapshot, settings, adapter)
@@ -463,7 +463,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	if effectiveManagedDNSSettings.ManagedDNS.Enabled {
 		// Only re-snapshot when preflight actually modified published routes/guards.
 		if pubChanged {
-			fresh, snapshotErr := (network.WindowsNetwork{}).Snapshot()
+			fresh, snapshotErr := network.DefaultNetwork().Snapshot()
 			if snapshotErr != nil {
 				return result, snapshotErr
 			}

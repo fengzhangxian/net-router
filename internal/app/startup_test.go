@@ -1,30 +1,17 @@
+//go:build windows
+
 package app
 
 import (
-	"errors"
+	"encoding/binary"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
-
-type fakeStartup struct {
-	enabled bool
-	calls   int
-	fail    bool
-}
-
-func (s *fakeStartup) Enabled() (bool, error) { return s.enabled, nil }
-func (s *fakeStartup) SetEnabled(value bool) error {
-	s.calls++
-	if s.fail {
-		return errors.New("simulated registry failure")
-	}
-	s.enabled = value
-	return nil
-}
 
 func TestStartupCommandPreservesSpacedPaths(t *testing.T) {
 	s := WindowsStartup{Executable: `D:\test apps\Net Router.exe`, DataDir: `D:\test data\网络备份`}
@@ -79,20 +66,20 @@ func TestStartupControlAndFailureReadback(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("开机自启（登录 Windows 后自动启动）"); err != nil {
+	if err := tester.Click("开机自启（登录系统后自动启动）"); err != nil {
 		t.Fatal(err)
 	}
 	if !startup.enabled || startup.calls != 1 || !a.startupEnabled {
 		t.Fatal("startup enable switch not connected")
 	}
-	if err := tester.Click("开机自启（登录 Windows 后自动启动）"); err != nil {
+	if err := tester.Click("开机自启（登录系统后自动启动）"); err != nil {
 		t.Fatal(err)
 	}
 	if startup.enabled || startup.calls != 2 || a.startupEnabled {
 		t.Fatal("startup disable switch not connected")
 	}
 	startup.fail = true
-	if err := tester.Click("开机自启（登录 Windows 后自动启动）"); err != nil {
+	if err := tester.Click("开机自启（登录系统后自动启动）"); err != nil {
 		t.Fatal(err)
 	}
 	if a.startupEnabled || !strings.Contains(a.status, "失败") {
@@ -120,5 +107,34 @@ func TestTrayStartupUsesActualStateAndRefreshesMenu(t *testing.T) {
 	a.startupItem.Click(a.startupItem, nil)
 	if !a.startupItem.IsChecked() || !strings.Contains(a.status, "失败") {
 		t.Fatal("failed tray action did not restore actual checked state")
+	}
+}
+
+func TestScheduledTaskXMLContainsAutoApplyAndHighestPrivilege(t *testing.T) {
+	startup := WindowsStartup{Executable: `D:\test apps\Net Router.exe`, DataDir: t.TempDir()}
+	path, err := startup.writeTaskXML()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 2 || binary.LittleEndian.Uint16(raw[:2]) != 0xFEFF {
+		t.Fatal("task XML has no UTF-16 BOM")
+	}
+	units := make([]uint16, (len(raw)-2)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(raw[2+i*2:])
+	}
+	text := string(utf16.Decode(units))
+	for _, expected := range []string{"<Command>" + startup.Executable + "</Command>", "<Arguments>--tray --data-dir ", "<RunLevel>HighestAvailable</RunLevel>", "<Delay>PT20S</Delay>"} {
+		if !strings.Contains(text, expected) {
+			t.Fatalf("task XML missing %q", expected)
+		}
+	}
+	if strings.Contains(text, "<Arguments>\""+startup.Executable+"\"") {
+		t.Fatal("task arguments repeat the executable path")
 	}
 }

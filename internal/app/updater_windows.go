@@ -152,15 +152,6 @@ func waitForPIDExit(pid int, timeout time.Duration) {
 	_, _ = windows.WaitForSingleObject(h, ms)
 }
 
-func buildNSISSilentCmdLine(installerPath, installDir string) string {
-	// NSIS requires /D=<dir> to be the final argument and unquoted even when
-	// installDir contains spaces (e.g. D:\software\Net Router).
-	if strings.TrimSpace(installDir) == "" {
-		return fmt.Sprintf(`"%s" /S`, installerPath)
-	}
-	return fmt.Sprintf(`"%s" /S /D=%s`, installerPath, installDir)
-}
-
 func runApplyUpdateHelper(parentPID int, downloadedPath, targetExe string, isInstaller bool) {
 	updatesDir := filepath.Dir(downloadedPath)
 	appendUpdateLog(updatesDir, fmt.Sprintf("update helper started: parentPID=%d installer=%t file=%s target=%s", parentPID, isInstaller, downloadedPath, targetExe))

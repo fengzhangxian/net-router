@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.14.0
+
+- **跨平台支持：正式新增 macOS 版本（Apple Silicon `arm64` 与 Intel `amd64`）**：
+  - 抽取跨平台核心架构（网卡/路由抽象、POSIX 原子文件写入、统一配置/拓扑/分流/代理联动/受管 DNS 引擎），Windows 与 macOS 共享同一套核心逻辑，Windows 现有功能与测试 100% 零回归。
+  - 实现 macOS 原生网络与系统后端：支持 `networksetup`/`scutil --dns`/`netstat -rn`/`route -n` 读取与管理网卡优先级和 IPv4/IPv6 路由，`route -n monitor` 实时监听网络变化，`netstat -ibn` 驱动拓扑流量脉动光点，`IP_BOUND_IF` 绑定网卡上游探活，`ping -D` 探测路径 MTU，`dscacheutil`/`mDNSResponder` 刷新 DNS 缓存。
+  - 实现 macOS 桌面集成：用户级 `LaunchAgents` 开机自启（无需 root）、系统授权弹窗按需提权、`flock` 单实例与资源锁、`/Applications/FlClash.app` 自动发现、`.app` 应用选择与 `codesign` 签名校验。
+  - 全面适配 macOS 兼容性：代理内核 `interface-name` 在 macOS 自动绑定 BSD 设备名（如 `en0`/`en5`）而 Windows 保持友好网卡名；侧边栏顶部为 macOS 红绿灯按钮预留拖拽安全区；自动切换原生 `VibrancySidebar` 材质、`SF Pro Text / PingFang SC / SF Mono` 字体栈与 `⌘` 快捷键。
+  - 跨平台 GitHub 一键更新与自动发布流：按平台自动匹配 macOS `arm64`/`amd64` `.zip`（支持 `.app` 静默覆盖重启）或 `.dmg` 及 Windows 安装包，新增 GitHub Actions 自动构建发布工作流。
+
 ## 0.13.1
 
 - **精简顶栏状态区**：已以管理员权限运行时不再在右上角顶栏显示冗余的「管理员」徽章，保持顶栏更清爽（仅在未提权时保留提权入口按钮）。

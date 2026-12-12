@@ -405,7 +405,7 @@ func (a *App) adapterBoardRoutesSection(c *ui.Context, group adapterBoardGroup) 
 	if open {
 		icon = iconUp
 	}
-	ui.Button(c, "").Label("展开或收起系统 / VPN 路由").Tooltip("由 Windows 或 VPN 客户端维护，只读").Height(26).OnClick(func() {
+	ui.Button(c, "").Label("展开或收起系统 / VPN 路由").Tooltip("由系统或 VPN 客户端维护，只读").Height(26).OnClick(func() {
 		b.RoutesOpen[key] = !open
 		if !open {
 			b.RoutePages[key] = 0

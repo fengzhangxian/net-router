@@ -7,7 +7,35 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
 )
+
+// ErrIPv6InterfaceNotFound 表示网卡已不存在，或网卡上没有 IPv6 接口
+// （例如解绑了 IPv6 协议）。调用方据此区分“无从设置”和真正的写入失败。
+var ErrIPv6InterfaceNotFound = errors.New("网卡不存在或未启用 IPv6")
+
+// IPv6 路由发现行为（RFC 2461 / NL_ROUTER_DISCOVERY_BEHAVIOR）。
+const (
+	IPv6RouterDiscoveryDisabled = 0
+	IPv6RouterDiscoveryEnabled  = 1
+	IPv6RouterDiscoveryDHCP     = 2
+)
+
+func sortRoutes(routes []Route) {
+	sort.Slice(routes, func(i, j int) bool {
+		a, b := &routes[i], &routes[j]
+		if a.InterfaceID != b.InterfaceID {
+			return a.InterfaceID < b.InterfaceID
+		}
+		if a.Prefix != b.Prefix {
+			return a.Prefix < b.Prefix
+		}
+		if a.NextHop != b.NextHop {
+			return a.NextHop < b.NextHop
+		}
+		return a.Metric < b.Metric
+	})
+}
 
 type Adapter struct {
 	ID          string
