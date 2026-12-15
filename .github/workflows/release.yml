@@ -80,27 +80,70 @@ jobs:
           name: windows-artifacts
           path: release-artifacts/*
 
-  publish:
+  publish-windows:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos, build-windows]
+    needs: [build-windows]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish-${{ github.ref_name }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: all-artifacts
-          merge-multiple: true
+          name: windows-artifacts
+          path: artifacts
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: all-artifacts
-        run: sha256sum * > SHA256SUMS.txt
-
-      - name: Upload assets to GitHub Release
+      - name: Upload Windows assets & update SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum * > ../new-sums.txt
           if gh release view "${GITHUB_REF_NAME}" --repo "${GH_REPO}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" all-artifacts/* --repo "${GH_REPO}" --clobber
+            if gh release download "${GITHUB_REF_NAME}" --repo "${GH_REPO}" -p "SHA256SUMS.txt" -O ../existing-sums.txt 2>/dev/null; then
+              awk 'NR==FNR{seen[$2]=1; next} !($2 in seen)' ../new-sums.txt ../existing-sums.txt > ../kept-sums.txt
+              cat ../kept-sums.txt ../new-sums.txt | sort -k2 > SHA256SUMS.txt
+            else
+              sort -k2 ../new-sums.txt > SHA256SUMS.txt
+            fi
+            gh release upload "${GITHUB_REF_NAME}" * --repo "${GH_REPO}" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" all-artifacts/* --repo "${GH_REPO}" --title "Net Router ${GITHUB_REF_NAME}" --generate-notes
+            sort -k2 ../new-sums.txt > SHA256SUMS.txt
+            gh release create "${GITHUB_REF_NAME}" * --repo "${GH_REPO}" --title "Net Router ${GITHUB_REF_NAME}" --generate-notes
+          fi
+
+  publish-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-artifacts
+          path: artifacts
+
+      - name: Upload macOS assets & merge SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum * > ../new-sums.txt
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            if gh release download "${GITHUB_REF_NAME}" --repo "${GH_REPO}" -p "SHA256SUMS.txt" -O ../existing-sums.txt 2>/dev/null; then
+              awk 'NR==FNR{seen[$2]=1; next} !($2 in seen)' ../new-sums.txt ../existing-sums.txt > ../kept-sums.txt
+              cat ../kept-sums.txt ../new-sums.txt | sort -k2 > SHA256SUMS.txt
+            else
+              sort -k2 ../new-sums.txt > SHA256SUMS.txt
+            fi
+            gh release upload "${GITHUB_REF_NAME}" * --repo "${GH_REPO}" --clobber
+          else
+            sort -k2 ../new-sums.txt > SHA256SUMS.txt
+            gh release create "${GITHUB_REF_NAME}" * --repo "${GH_REPO}" --title "Net Router ${GITHUB_REF_NAME}" --generate-notes
           fi
