@@ -21,8 +21,8 @@ func TestAuditOnboardingAutoOpensOnFreshInstall(t *testing.T) {
 	root := t.TempDir()
 	a := newApp(Engine{Net: f, Store: Store{Root: root}})
 	a.refresh()
-	deadline := time.Now().Add(3 * time.Second)
-	for a.lastRefresh == "" && time.Now().Before(deadline) {
+	deadline := time.Now().Add(5 * time.Second)
+	for (a.busy || a.lastRefresh == "") && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !a.onboarding.Open {
@@ -492,6 +492,10 @@ func TestAuditEngineApplyAdapterMetricMarksFailedAndOnboardingSwitchPage(t *test
 	a.activePage.Store(int32(pageSettings))
 	a.openOnboardingWizard(true)
 	a.completeOnboardingWizard()
+	deadline := time.Now().Add(3 * time.Second)
+	for a.busy && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if a.page != pageTopology || a.activePage.Load() != int32(pageTopology) {
 		t.Fatalf("onboarding completion left page=%d activePage=%d, want both %d", a.page, a.activePage.Load(), pageTopology)
 	}

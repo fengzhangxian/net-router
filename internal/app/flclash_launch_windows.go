@@ -26,7 +26,33 @@ const defaultProxyExecutableName = "FlClash.exe"
 // Explicit paths win; process images and Windows installation metadata supply
 // discovery paths without assuming an installation drive or directory.
 func detectFlClashExecutable(settings AppSettings) string {
-	return discoverProxyExecutable(settings, runningProxyExecutable, installedProxyExecutable)
+	for _, path := range []string{settings.ProxyExecutablePath, settings.FlClashExePath} {
+		if path = strings.TrimSpace(path); isExecutableFile(path) {
+			return path
+		}
+	}
+	if name := strings.TrimSpace(settings.ProxyExecutableName); name != "" {
+		return discoverProxyExecutable(settings, runningProxyExecutable, installedProxyExecutable)
+	}
+	names := defaultProxyCandidateExeNames(settings)
+	if path := runningProxyExecutableAny(names); path != "" {
+		return path
+	}
+	return installedProxyExecutableAny(names)
+}
+
+func defaultProxyCandidateExeNames(settings AppSettings) []string {
+	var names []string
+	if spec, ok := proxyClientByID(settings.ProxyClientID); ok {
+		names = append(names, spec.WindowsExeNames...)
+	} else {
+		for _, spec := range OpenSourceProxyCatalog {
+			if spec.SupportsController {
+				names = append(names, spec.WindowsExeNames...)
+			}
+		}
+	}
+	return names
 }
 
 func discoverProxyExecutable(settings AppSettings, running, installed func(string) string) string {
@@ -46,16 +72,7 @@ func discoverProxyExecutable(settings AppSettings, running, installed func(strin
 		}
 		return ""
 	}
-	var names []string
-	if spec, ok := proxyClientByID(settings.ProxyClientID); ok {
-		names = append(names, spec.WindowsExeNames...)
-	} else {
-		for _, spec := range OpenSourceProxyCatalog {
-			if spec.SupportsController {
-				names = append(names, spec.WindowsExeNames...)
-			}
-		}
-	}
+	names := defaultProxyCandidateExeNames(settings)
 	for _, discover := range []func(string) string{running, installed} {
 		for _, name := range names {
 			if path := discover(name); isExecutableFile(path) && strings.EqualFold(filepath.Base(path), name) {
@@ -67,14 +84,34 @@ func discoverProxyExecutable(settings AppSettings, running, installed func(strin
 }
 
 func runningProxyExecutable(name string) string {
+	return runningProxyExecutableAny([]string{name})
+}
+
+func runningProxyExecutableAny(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return ""
 	}
 	defer windows.CloseHandle(snapshot)
+	bestRank := len(names)
+	bestPath := ""
 	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), name) {
+		exe := windows.UTF16ToString(entry.ExeFile[:])
+		rank := -1
+		for i, want := range names {
+			if i >= bestRank {
+				break
+			}
+			if strings.EqualFold(exe, want) {
+				rank = i
+				break
+			}
+		}
+		if rank < 0 {
 			continue
 		}
 		handle, openErr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
@@ -88,30 +125,52 @@ func runningProxyExecutable(name string) string {
 		if queryErr == nil {
 			path := windows.UTF16ToString(buffer[:size])
 			if isExecutableFile(path) {
-				return path
+				bestRank = rank
+				bestPath = path
+				if bestRank == 0 {
+					return bestPath
+				}
 			}
 		}
 	}
-	return ""
+	return bestPath
 }
 
 func installedProxyExecutable(name string) string {
+	return installedProxyExecutableAny([]string{name})
+}
+
+func installedProxyExecutableAny(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	bestRank := len(names)
+	bestPath := ""
 	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
 		for _, view := range []uint32{registry.WOW64_64KEY, registry.WOW64_32KEY} {
-			key, err := registry.OpenKey(root, `Software\Microsoft\Windows\CurrentVersion\App Paths\`+name, registry.READ|view)
-			if err == nil {
-				value, _, _ := key.GetStringValue("")
-				key.Close()
-				if path := proxyRegistryExecutable(value, name); path != "" {
-					return path
+			for i, name := range names {
+				if i >= bestRank {
+					break
+				}
+				key, err := registry.OpenKey(root, `Software\Microsoft\Windows\CurrentVersion\App Paths\`+name, registry.READ|view)
+				if err == nil {
+					value, _, _ := key.GetStringValue("")
+					key.Close()
+					if path := proxyRegistryExecutable(value, name); path != "" {
+						bestRank = i
+						bestPath = path
+						if bestRank == 0 {
+							return bestPath
+						}
+					}
 				}
 			}
-			key, err = registry.OpenKey(root, `Software\Microsoft\Windows\CurrentVersion\Uninstall`, registry.READ|view)
+			key, err := registry.OpenKey(root, `Software\Microsoft\Windows\CurrentVersion\Uninstall`, registry.READ|view)
 			if err != nil {
 				continue
 			}
-			names, _ := key.ReadSubKeyNames(-1)
-			for _, sub := range names {
+			subNames, _ := key.ReadSubKeyNames(-1)
+			for _, sub := range subNames {
 				item, openErr := registry.OpenKey(key, sub, registry.READ|view)
 				if openErr != nil {
 					continue
@@ -119,17 +178,28 @@ func installedProxyExecutable(name string) string {
 				location, _, _ := item.GetStringValue("InstallLocation")
 				icon, _, _ := item.GetStringValue("DisplayIcon")
 				item.Close()
-				for _, value := range []string{filepath.Join(expandProxyRegistryPath(location), name), icon} {
-					if path := proxyRegistryExecutable(value, name); path != "" {
-						key.Close()
-						return path
+				expandedLoc := expandProxyRegistryPath(location)
+				for i, name := range names {
+					if i >= bestRank {
+						break
+					}
+					for _, value := range []string{filepath.Join(expandedLoc, name), icon} {
+						if path := proxyRegistryExecutable(value, name); path != "" {
+							bestRank = i
+							bestPath = path
+							if bestRank == 0 {
+								key.Close()
+								return bestPath
+							}
+							break
+						}
 					}
 				}
 			}
 			key.Close()
 		}
 	}
-	return ""
+	return bestPath
 }
 
 func expandProxyRegistryPath(value string) string {

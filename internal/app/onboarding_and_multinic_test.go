@@ -827,6 +827,10 @@ func TestPureRoutingAuditSweepRegressions(t *testing.T) {
 	a.topo.QuickRuleInput = "intra.example.org"
 	a.topo.QuickRuleMode = "直连"
 	a.addQuickTopologyRule(graph)
+	deadline := time.Now().Add(3 * time.Second)
+	for a.busy && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if len(a.domainRules) != 0 {
 		t.Fatalf("pure-routing quick domain rule should not create Clash DomainRule, got %+v", a.domainRules)
 	}
