@@ -365,7 +365,7 @@ func topologyLegend(c *ui.Context, count, page, pages int) {
 }
 
 var navIcons = []*ui.SVG{
-	iconLines, iconPulse, iconGear, iconInfo,
+	iconLines, iconMonitor, iconPulse, iconGear, iconInfo,
 }
 
 // defaultOverlayOpacity 是内容区覆盖层的默认不透明度：略低于 1，
@@ -549,15 +549,15 @@ func (a *App) skinChips(c *ui.Context) {
 	})
 }
 
-var navKeys = []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4}
+var navKeys = []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5}
 
 // pageTitles 是左侧导航与页面标题的唯一来源。
-var pageTitles = []string{"网络拓扑", "诊断与日志", "设置", "关于"}
+var pageTitles = []string{"网络拓扑", "网络监控", "诊断与日志", "设置", "关于"}
 
 // navCaptions 给侧栏分组加小标题，只在组的首项前显示。
 var navCaptions = map[int]string{
 	0: "工作台",
-	2: "应用",
+	3: "应用",
 }
 
 // pageSubtitle is intentionally empty to keep headers crisp without explanatory clutter.

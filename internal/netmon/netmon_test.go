@@ -1,0 +1,289 @@
+package netmon
+
+import (
+	"encoding/binary"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+type fakeBackend struct {
+	supported     bool
+	sniEnabled    bool
+	running       bool
+	procs         map[uint32][2]string
+	preloadedHost map[netip.Addr]string
+}
+
+func (f *fakeBackend) Start(_ *Monitor, enableSNI bool) error {
+	f.running = true
+	f.sniEnabled = enableSNI
+	return nil
+}
+func (f *fakeBackend) Stop() { f.running = false }
+func (f *fakeBackend) SetSNIEnabled(enabled bool) error {
+	f.sniEnabled = enabled
+	return nil
+}
+func (f *fakeBackend) QueryProcess(pid uint32) (string, string) {
+	if p, ok := f.procs[pid]; ok {
+		return p[0], p[1]
+	}
+	return "", ""
+}
+func (f *fakeBackend) PreloadSystemState(m *Monitor) int {
+	if len(f.preloadedHost) > 0 {
+		m.ObserveHosts(f.preloadedHost)
+		return len(f.preloadedHost)
+	}
+	return 0
+}
+func (f *fakeBackend) Supported() bool { return f.supported }
+
+func buildTestTLSClientHello(sni string) []byte {
+	nameBytes := []byte(sni)
+	// SNI extension body: list_len(2) + type(1)=0 + name_len(2) + name
+	sniExtBody := make([]byte, 2+1+2+len(nameBytes))
+	binary.BigEndian.PutUint16(sniExtBody[0:2], uint16(1+2+len(nameBytes)))
+	sniExtBody[2] = 0x00
+	binary.BigEndian.PutUint16(sniExtBody[3:5], uint16(len(nameBytes)))
+	copy(sniExtBody[5:], nameBytes)
+
+	// Extension header: type(2)=0x0000 + len(2) + body
+	exts := make([]byte, 4+len(sniExtBody))
+	binary.BigEndian.PutUint16(exts[0:2], 0x0000)
+	binary.BigEndian.PutUint16(exts[2:4], uint16(len(sniExtBody)))
+	copy(exts[4:], sniExtBody)
+
+	// Handshake ClientHello body:
+	// version(2) + random(32) + sessLen(1)=0 + cipherLen(2)=2 + cipher(2) + compLen(1)=1 + comp(1)=0 + extTotalLen(2) + exts
+	body := make([]byte, 2+32+1+2+2+1+1+2+len(exts))
+	body[0], body[1] = 0x03, 0x03
+	pos := 34
+	body[pos] = 0 // sessLen
+	pos++
+	binary.BigEndian.PutUint16(body[pos:pos+2], 2)
+	pos += 2
+	body[pos], body[pos+1] = 0x13, 0x01
+	pos += 2
+	body[pos] = 1
+	pos++
+	body[pos] = 0
+	pos++
+	binary.BigEndian.PutUint16(body[pos:pos+2], uint16(len(exts)))
+	pos += 2
+	copy(body[pos:], exts)
+
+	// Handshake header(4): type(1)=0x01 + len(3)
+	hs := make([]byte, 4+len(body))
+	hs[0] = 0x01
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	// TLS record header(5): 0x16 0x03 0x01 + len(2)
+	rec := make([]byte, 5+len(hs))
+	rec[0], rec[1], rec[2] = 0x16, 0x03, 0x01
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(hs)))
+	copy(rec[5:], hs)
+	return rec
+}
+
+func buildTestDNSResponse(domain string, ip [4]byte) []byte {
+	var buf []byte
+	// Header: ID(2), Flags(2)=0x8180, QD(2)=1, AN(2)=1, NS(2)=0, AR(2)=0
+	buf = append(buf, 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0)
+	// Question name
+	for _, label := range splitDot(domain) {
+		buf = append(buf, byte(len(label)))
+		buf = append(buf, []byte(label)...)
+	}
+	buf = append(buf, 0x00) // root
+	buf = append(buf, 0, 1, 0, 1) // QTYPE=A, QCLASS=IN
+	// Answer: pointer to offset 12 (0xC00C), TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4, RDATA
+	buf = append(buf, 0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
+	buf = append(buf, ip[:]...)
+	return buf
+}
+
+func splitDot(s string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '.' {
+			out = append(out, s[start:i])
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		out = append(out, s[start:])
+	}
+	return out
+}
+
+func TestParsersSNIHTTPDNS(t *testing.T) {
+	ch := buildTestTLSClientHello("Api.Example.COM")
+	if got := parseTLSSNI(ch); got != "api.example.com" {
+		t.Fatalf("parseTLSSNI = %q, want api.example.com", got)
+	}
+
+	httpReq := []byte("GET /health HTTP/1.1\r\nHost: Portal.Example.ORG:8080\r\nUser-Agent: test\r\n\r\n")
+	if got := parseHTTPHost(httpReq); got != "portal.example.org" {
+		t.Fatalf("parseHTTPHost = %q, want portal.example.org", got)
+	}
+
+	dnsResp := buildTestDNSResponse("svc.example.net", [4]byte{203, 0, 113, 10})
+	dom, ips := parseDNSResponse(dnsResp)
+	if dom != "svc.example.net" || len(ips) != 1 || ips[0].String() != "203.0.113.10" {
+		t.Fatalf("parseDNSResponse = (%q, %v)", dom, ips)
+	}
+
+	parsed := extractIPsFromDNSResult("type: 5 cdn.example.net;::ffff:198.51.100.2;203.0.113.9;")
+	if len(parsed) != 2 || parsed[0].String() != "198.51.100.2" || parsed[1].String() != "203.0.113.9" {
+		t.Fatalf("extractIPsFromDNSResult = %v", parsed)
+	}
+
+	hosts := parseHostsContent("# comment\n127.0.0.1 localhost\n203.0.113.55 intra.example.local # corp\n")
+	if got := hosts[netip.MustParseAddr("203.0.113.55")]; got != "intra.example.local" {
+		t.Fatalf("parseHostsContent = %q", got)
+	}
+
+	displayDNS := `
+    www.example.com
+    ----------------------------------------
+    Record Name . . . . . : www.example.com
+    Record Type . . . . . : 5
+    CNAME Record  . . . . : edge.cdn.example.net
+
+    Record Name . . . . . : edge.cdn.example.net
+    Record Type . . . . . : 1
+    A (Host) Record . . . : 203.0.113.88
+
+    1.0.0.127.in-addr.arpa.
+    ----------------------------------------
+    PTR Record  . . . . . : localhost
+`
+	cached := parseDisplayDNSOutput(displayDNS)
+	if ips := cached["www.example.com"]; len(ips) != 1 || ips[0].String() != "203.0.113.88" {
+		t.Fatalf("parseDisplayDNSOutput = %+v", cached)
+	}
+}
+
+func TestMonitorCorrelationSNIOverrideAndShortLivedProcess(t *testing.T) {
+	dir := t.TempDir()
+	fb := &fakeBackend{supported: true}
+	mon := newWithBackend(Config{
+		DataDir:         dir,
+		RetentionDays:   7,
+		MaxLiveEvents:   100,
+		EnablePacketSNI: true,
+		FlushInterval:   time.Hour,
+	}, fb)
+
+	if err := mon.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mon.Stop()
+
+	now := time.Now()
+	// 1. Short-lived process registered via ProcessStart before exiting (QueryProcess returns empty).
+	mon.ObserveProcess(4242, "curl.exe", `C:\Windows\System32\curl.exe`, now)
+
+	// 2. Shared CDN IP resolved via DNS-ETW for domain A.
+	cdnIP := netip.MustParseAddr("203.0.113.50")
+	srcIP := netip.MustParseAddr("192.0.2.10")
+	mon.ObserveDNS(4242, "a.cdn.example", []netip.Addr{cdnIP}, SourceDNSETW, now)
+
+	// 3. Connection 1 connects to cdnIP:443 -> initially tagged with a.cdn.example via DNS.
+	mon.ObserveConnection(4242, "TCP", srcIP, 50001, cdnIP, 443, now)
+	// Repeated TCP Send on same 5-tuple must not duplicate live events or inflate count.
+	mon.ObserveConnection(4242, "TCP", srcIP, 50001, cdnIP, 443, now.Add(10*time.Millisecond))
+
+	// 4. Connection 2 connects to SAME cdnIP:443 with a different ephemeral port,
+	//    then SNI arrives revealing it actually visited b.cdn.example (bypassing DNS).
+	mon.ObserveConnection(4242, "TCP", srcIP, 50002, cdnIP, 443, now.Add(20*time.Millisecond))
+	mon.ObservePacketHost("TCP", srcIP, 50002, cdnIP, 443, "b.cdn.example", SourceSNI, now.Add(25*time.Millisecond))
+
+	snap := mon.LiveSnapshot(Filter{})
+	if len(snap.Events) != 2 {
+		t.Fatalf("expected 2 deduplicated TCP events, got %d: %+v", len(snap.Events), snap.Events)
+	}
+	if snap.Events[0].Process != "curl.exe" || snap.Events[0].ProcessPath != `C:\Windows\System32\curl.exe` {
+		t.Fatalf("short-lived process lost name/path: %+v", snap.Events[0])
+	}
+	if snap.Events[0].Domain != "b.cdn.example" || snap.Events[0].DomainSource != SourceSNI {
+		t.Fatalf("expected SNI override on flow 2, got %+v", snap.Events[0])
+	}
+	if snap.Events[1].Domain != "a.cdn.example" || snap.Events[1].DomainSource != SourceDNSETW {
+		t.Fatalf("expected DNS domain on flow 1, got %+v", snap.Events[1])
+	}
+
+	if len(snap.Programs) != 1 || snap.Programs[0].UniqueDomains != 2 || snap.Programs[0].RequestCount != 2 {
+		t.Fatalf("unexpected program summary: %+v", snap.Programs)
+	}
+
+	// Verify persistence to disk and history loading.
+	hist, err := mon.HistorySnapshot(7, Filter{Query: "b.cdn"})
+	if err != nil {
+		t.Fatalf("HistorySnapshot: %v", err)
+	}
+	if len(hist.Records) != 1 || hist.Records[0].Domain != "b.cdn.example" || hist.Records[0].Count != 1 {
+		t.Fatalf("unexpected filtered history: %+v", hist.Records)
+	}
+}
+
+func TestHistoryStoreRetentionAndClear(t *testing.T) {
+	dir := t.TempDir()
+	store := NewHistoryStore(dir)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.Local)
+
+	oldDay := now.AddDate(0, 0, -10).Format(dateLayout)
+	recentDay := now.AddDate(0, 0, -2).Format(dateLayout)
+	today := now.Format(dateLayout)
+
+	for _, day := range []string{oldDay, recentDay, today} {
+		err := store.MergeDay(day, []AggregatedRecord{{
+			Process:      "app.exe",
+			Protocol:     "TCP",
+			Domain:       day + ".example.com",
+			DstIP:        "198.51.100.1",
+			DstPort:      443,
+			DomainSource: SourceSNI,
+			Count:        3,
+			FirstSeen:    now,
+			LastSeen:     now,
+		}})
+		if err != nil {
+			t.Fatalf("MergeDay(%s): %v", day, err)
+		}
+	}
+
+	if err := store.Prune(now, 7); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, oldDay+".json")); !os.IsNotExist(err) {
+		t.Fatalf("expected old file %s.json to be pruned", oldDay)
+	}
+
+	snap, err := store.Load(now, 7, Filter{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(snap.Dates) != 2 || len(snap.Records) != 2 {
+		t.Fatalf("expected 2 recent days and records, got dates=%v records=%d", snap.Dates, len(snap.Records))
+	}
+
+	if err := store.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	snapAfter, err := store.Load(now, 7, Filter{})
+	if err != nil {
+		t.Fatalf("Load after Clear: %v", err)
+	}
+	if len(snapAfter.Records) != 0 {
+		t.Fatalf("expected empty history after Clear, got %d", len(snapAfter.Records))
+	}
+}

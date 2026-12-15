@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net-router/internal/logging"
+	"net-router/internal/netmon"
 	"net-router/internal/storage"
 	"net/url"
 	"os"
@@ -18,7 +19,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 11
+const appSettingsVersion = 12
 
 const defaultConfigurationHistoryLimit = 50
 
@@ -108,6 +109,12 @@ type AppSettings struct {
 	SilentStart bool
 	// SetupCompleted 标记用户已完成（或跳过）首次安装引导向导。
 	SetupCompleted bool
+	// NetMonitorAutoStart 为 true 时启动程序后自动开启本地程序网络请求监控。
+	NetMonitorAutoStart bool
+	// NetMonitorSNIEnabled 为 true 时启用 Windows 内置旁路 SNI/HTTP 深度域名识别。
+	NetMonitorSNIEnabled bool
+	// NetMonitorRetentionDays 控制本地网络请求监控历史记录的保留天数（1–90）。
+	NetMonitorRetentionDays int
 	// 窗口最后的位置和大小（DIP）；全部为零表示首次启动，由显示器工作区决定。
 	WindowX      int
 	WindowY      int
@@ -140,6 +147,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 			TableDensity:                defaultTableDensity,
 			AutoApplyOnStart:            true,
 			SetupCompleted:              false,
+			NetMonitorAutoStart:         true,
+			NetMonitorSNIEnabled:        true,
+			NetMonitorRetentionDays:     netmon.DefaultRetentionDays,
 		}, nil
 	}
 	if err != nil {
@@ -186,6 +196,11 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 		// app and preserve their prior proxy linkage setting without forcing
 		// the fresh-install onboarding wizard.
 		settings.SetupCompleted = true
+	}
+	if settings.Version < 12 {
+		settings.NetMonitorAutoStart = true
+		settings.NetMonitorSNIEnabled = true
+		settings.NetMonitorRetentionDays = netmon.DefaultRetentionDays
 	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
@@ -326,6 +341,11 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	case tableDensityCompact, tableDensityComfortable:
 	default:
 		settings.TableDensity = defaultTableDensity
+	}
+	if settings.NetMonitorRetentionDays < netmon.MinRetentionDays {
+		settings.NetMonitorRetentionDays = netmon.DefaultRetentionDays
+	} else if settings.NetMonitorRetentionDays > netmon.MaxRetentionDays {
+		settings.NetMonitorRetentionDays = netmon.MaxRetentionDays
 	}
 	// Count characters, not UTF-8 bytes: the settings form validates user-facing
 	// names by rune count, so a Chinese label that fits on screen must not make

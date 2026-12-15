@@ -166,13 +166,15 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 }
 
 func fixedListPage(page int) bool {
-	return page == pageTopology || page == pageDiagnostics
+	return page == pageTopology || page == pageMonitor || page == pageDiagnostics
 }
 
 func (a *App) pageBody(c *ui.Context, settingsIssues []settingsIssue) {
 	switch a.page {
 	case pageTopology:
 		a.topologyWorkbenchPage(c)
+	case pageMonitor:
+		a.netMonitorPage(c)
 	case pageDiagnostics:
 		a.unifiedDiagnosticsPage(c)
 	case pageSettings:

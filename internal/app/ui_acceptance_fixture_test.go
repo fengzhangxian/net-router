@@ -44,10 +44,12 @@ func acceptancePages() []acceptancePageCase {
 		pages[i] = acceptancePageCase{Page: i, Title: title, Subtitle: pageSubtitle(i), MinCards: 1}
 	}
 	pages[pageTopology].PrimaryTexts = []string{"智能分流"}
+	pages[pageMonitor].PrimaryTexts = []string{"开始监控", "暂停监控"}
 	pages[pageDiagnostics].PrimaryTexts = []string{"运行诊断"}
 	pages[pageSettings].PrimaryTexts = []string{"保存设置"}
 	pages[pageAbout].PrimaryTexts = []string{"检查更新"}
 	pages[pageTopology].MinCards = 1
+	pages[pageMonitor].MinCards = 1
 	pages[pageDiagnostics].MinCards = 3
 	pages[pageSettings].MinCards = 2
 	pages[pageAbout].MinCards = 3

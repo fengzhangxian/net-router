@@ -245,7 +245,7 @@ func TestCompactChromeAndSettingsCardBounds(t *testing.T) {
 	for _, width := range []int{800, 1179, 1180, 1440} {
 		a := newAcceptanceApp(t)
 		a.status = strings.Repeat("较长的网络状态提示", 30)
-		for _, page := range []int{pageTopology, pageDiagnostics, pageSettings, pageAbout} {
+		for _, page := range []int{pageTopology, pageMonitor, pageDiagnostics, pageSettings, pageAbout} {
 			a.page = page
 			tester := ui.NewTester(a.view, width, 820)
 			for _, label := range []string{"关闭状态提示", "刷新 · F5", "更新 " + a.lastRefresh} {

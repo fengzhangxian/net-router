@@ -476,6 +476,7 @@ func Run() {
 		}
 		app.startInstanceSignalMonitor()
 		app.startTrafficMonitor()
+		app.startNetMonitor()
 		app.startRouteWatch()
 		app.refresh()
 		// The login task is only one way to open the application. A manual

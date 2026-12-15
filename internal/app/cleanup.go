@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net-router/internal/logging"
+	"net-router/internal/netmon"
 	"net-router/internal/network"
 	"net-router/internal/storage"
 	"os"
@@ -40,6 +41,7 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 	defer release()
 	// Stop any active in-process managed DNS listener first so live queries
 	// cannot republish guards or routes while cleanup tears them down.
+	netmon.StopOrphanSession()
 	if stopErr := stopManagedDNSRuntime(dataRoot); stopErr != nil {
 		report.Errors = append(report.Errors, "停止受管 DNS 监听失败："+stopErr.Error())
 		errs = append(errs, stopErr)

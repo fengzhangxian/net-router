@@ -96,6 +96,7 @@ func TestAcceptanceEveryPageRendersOwnContent(t *testing.T) {
 		marker string
 	}{
 		{pageTopology, "默认全部流量"},
+		{pageMonitor, "实时监控"},
 		{pageDiagnostics, "网络诊断"},
 		{pageSettings, "启动与线路"},
 		{pageAbout, "软件更新"},

@@ -20,6 +20,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"net-router/internal/logging"
+	"net-router/internal/netmon"
 	"net-router/internal/network"
 )
 
@@ -284,10 +285,13 @@ type App struct {
 	aboutReleaseNotesRaw    string
 	aboutReleaseNotesNorm   string
 	aboutMarkdownOpts       markdown.Options
+	netMonitor              *netmon.Monitor
+	netMonUI                netMonitorUIState
 }
 
 const (
 	pageTopology = iota
+	pageMonitor
 	pageDiagnostics
 	pageSettings
 	pageAbout
@@ -319,6 +323,7 @@ func newApp(e Engine) *App {
 		uiOpacity:      defaultOverlayOpacity,
 		uiTheme:        defaultSkinID,
 		uiFont:         defaultFontID,
+		netMonUI:       defaultNetMonitorUIState(),
 	}
 	settings, err := a.appSettingsStore.Load()
 	if err == nil {
@@ -911,6 +916,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.autoApplyOnStart = settings.AutoApplyOnStart
 	a.silentStart = settings.SilentStart
+	a.applyNetMonitorSettings(settings)
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
 	a.wifiAutoConnectSSID = settings.WifiAutoConnectSSID
@@ -1594,6 +1600,7 @@ func (a *App) stopBackground() {
 			close(a.stopCh)
 		}
 	})
+	a.stopNetMonitor()
 	if a.networkRunner != nil {
 		a.networkRunner.Close()
 	}
