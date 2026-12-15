@@ -711,7 +711,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		targetText := "系统直连"
 		if mode == "proxy" && proxyActiveFlow {
 			targetNode = topoNodeProxy
-			targetText = "代理内核 (FlClash)"
+			targetText = "代理内核"
 		} else if mode == "proxy" && proxyEnabled {
 			targetText = "系统直连（代理待生效）"
 		}
@@ -740,7 +740,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		targetText := "系统直连"
 		if mode == "proxy" && proxyActiveFlow {
 			targetNode = topoNodeProxy
-			targetText = "代理内核 (FlClash)"
+			targetText = "代理内核"
 		} else if mode == "proxy" && proxyEnabled {
 			targetText = "系统直连（代理待生效）"
 		}

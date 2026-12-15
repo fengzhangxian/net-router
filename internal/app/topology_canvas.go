@@ -469,7 +469,7 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 	noteText := ""
 	if proxyActive {
 		accent = topoFlowColor("proxy")
-		targetText = "FlClash 代理"
+		targetText = a.activeProxyNodeTitle()
 	} else if graph.ProxyEnabled && !graph.ProxyOnline && graph.EffectiveMode != "wired" {
 		noteText = "待开启代理 TUN"
 	}
@@ -754,7 +754,7 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 			}
 		}
 		if graph.ProxyEnabled {
-			cardBox.Drag(topoDragPayload{Kind: topoDragProxy, ID: topoNodeProxy, Label: "FlClash 代理内核"})
+			cardBox.Drag(topoDragPayload{Kind: topoDragProxy, ID: topoNodeProxy, Label: a.activeProxyNodeTitle()})
 		}
 	}
 
@@ -774,7 +774,7 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 	cardBox.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			glassIconWell(c, iconBolt, accent, 24)
-			ui.Text(c, "代理内核 (FlClash)").FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
+			ui.Text(c, a.activeProxyNodeTitle()).FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
 			if graph.ProxyEnabled {
 				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
 			}

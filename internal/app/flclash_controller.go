@@ -39,7 +39,7 @@ const (
 // answers rule domains with fake or unusable addresses. Callers must treat this
 // as fatal instead of a warning: retrying it every inspection tick would reload
 // the core and drop connections forever without ever backing off.
-var errFlClashDNSVerification = errors.New("FlClash DNS 核验未通过")
+var errFlClashDNSVerification = errors.New("代理内核 DNS 核验未通过")
 
 type flClashController struct {
 	baseURL string
@@ -326,37 +326,76 @@ func flClashPreferencesCandidates(proxyDataDir string) []string {
 
 func discoverFlClashController(proxyDataDir string) (flClashController, error) {
 	candidates := flClashPreferencesCandidates(proxyDataDir)
-	if len(candidates) == 0 {
-		return flClashController{}, errors.New("读取用户配置目录失败")
-	}
-	var raw []byte
-	var err error
 	for _, path := range candidates {
-		if raw, err = os.ReadFile(path); err == nil {
-			break
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var preferences flClashPreferences
+		if json.Unmarshal(raw, &preferences) != nil {
+			continue
+		}
+		var config flClashFlutterConfig
+		if json.Unmarshal([]byte(preferences.FlutterConfig), &config) != nil {
+			continue
+		}
+		if baseURL, normErr := normalizeLoopbackController(config.PatchClashConfig.ExternalController); normErr == nil {
+			return flClashController{
+				baseURL: baseURL,
+				secret:  strings.TrimSpace(config.PatchClashConfig.Secret),
+			}, nil
 		}
 	}
-	if err != nil {
-		return flClashController{}, fmt.Errorf("读取代理程序设置失败：%w", err)
+	if ctrl, ok := discoverOpenSourceYAMLController(proxyDataDir); ok {
+		return ctrl, nil
 	}
+	return flClashController{}, errors.New("未自动检测到开源代理控制器配置，可在高级设置中手动填写控制器地址")
+}
 
-	var preferences flClashPreferences
-	if err = json.Unmarshal(raw, &preferences); err != nil {
-		return flClashController{}, errors.New("FlClash 设置格式无法识别")
-	}
-	var config flClashFlutterConfig
-	if err = json.Unmarshal([]byte(preferences.FlutterConfig), &config); err != nil {
-		return flClashController{}, errors.New("FlClash 控制器设置无法识别")
-	}
+type openSourceControllerYAML struct {
+	ExternalController string `yaml:"external-controller"`
+	Secret             string `yaml:"secret"`
+}
 
-	baseURL, err := normalizeLoopbackController(config.PatchClashConfig.ExternalController)
-	if err != nil {
-		return flClashController{}, err
+func openSourceYAMLControllerCandidates(proxyDataDir string) []string {
+	var out []string
+	if dir := strings.TrimSpace(proxyDataDir); dir != "" {
+		out = append(out,
+			filepath.Join(dir, "clash-verge.yaml"),
+			filepath.Join(dir, "clash-config.yaml"),
+			filepath.Join(dir, "config.yaml"),
+		)
 	}
-	return flClashController{
-		baseURL: baseURL,
-		secret:  strings.TrimSpace(config.PatchClashConfig.Secret),
-	}, nil
+	if configRoot, err := os.UserConfigDir(); err == nil && configRoot != "" {
+		out = append(out,
+			filepath.Join(configRoot, "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml"),
+			filepath.Join(configRoot, "clash-party", "work", "config.yaml"),
+			filepath.Join(configRoot, "mihomo-party", "work", "config.yaml"),
+			filepath.Join(configRoot, "clash-nyanpasu", "clash-config.yaml"),
+			filepath.Join(configRoot, "clash-nyanpasu", "config.yaml"),
+		)
+	}
+	return out
+}
+
+func discoverOpenSourceYAMLController(proxyDataDir string) (flClashController, bool) {
+	for _, path := range openSourceYAMLControllerCandidates(proxyDataDir) {
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var cfg openSourceControllerYAML
+		if yaml.Unmarshal(raw, &cfg) != nil || strings.TrimSpace(cfg.ExternalController) == "" {
+			continue
+		}
+		if baseURL, normErr := normalizeLoopbackController(cfg.ExternalController); normErr == nil {
+			return flClashController{
+				baseURL: baseURL,
+				secret:  strings.TrimSpace(cfg.Secret),
+			}, true
+		}
+	}
+	return flClashController{}, false
 }
 
 // discoverFlClashActiveProfile locates the active local profile YAML of an

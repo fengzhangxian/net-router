@@ -156,7 +156,7 @@ func simulateProcess(result *SimulationResult, dataRoot, input string) {
 		result.Line = "直连"
 		result.Adapter = "主线路"
 		if program.Mode == "proxy" {
-			result.Line = "FlClash 代理"
+			result.Line = "代理内核"
 			result.ProxyGroup = program.ProxyGroup
 			result.Adapter = "无线线路"
 			if !runtimeHasProxyGroup(dataRoot, program.ProxyGroup) {
@@ -190,7 +190,7 @@ func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopSch
 			result.Matched = "DOMAIN-SUFFIX," + rule.Target
 			result.Line = "直连"
 			if rule.Mode == "proxy" {
-				result.Line = "FlClash 代理"
+				result.Line = "代理内核"
 				result.ProxyGroup = rule.ProxyGroup
 				if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
 					result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
@@ -247,7 +247,7 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 			result.Matched = "IP-CIDR," + rule.Target
 			result.Line = "直连"
 			if rule.Mode == "proxy" {
-				result.Line = "FlClash 代理"
+				result.Line = "代理内核"
 				result.ProxyGroup = rule.ProxyGroup
 				if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
 					result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"

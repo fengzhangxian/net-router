@@ -214,7 +214,7 @@ func TestPureRoutingUIHidesProxyClutterAndAllowsOptIn(t *testing.T) {
 	if !strings.Contains(topoTexts, "通用网络路由") {
 		t.Fatalf("pure routing mode missing 通用网络路由 badge:\n%s", topoTexts)
 	}
-	if strings.Contains(topoTexts, "代理内核 (FlClash)") {
+	if strings.Contains(topoTexts, "代理内核 (FlClash)") || strings.Contains(topoTexts, "FlClash 代理") {
 		t.Fatalf("pure routing mode must hide proxy core card:\n%s", topoTexts)
 	}
 	if strings.Contains(topoTexts, "智能分流") {

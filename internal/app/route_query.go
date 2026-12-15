@@ -90,7 +90,7 @@ func decideAddress(snapshot network.Snapshot, target string, address netip.Addr,
 	if domainMatched != nil {
 		decision.MatchedRule = domainMatched.Target
 		if domainMatched.Mode == "proxy" {
-			decision.Line = "FlClash 代理"
+			decision.Line = "代理内核"
 			if domainMatched.ProxyGroup != "" {
 				decision.Line += " → " + domainMatched.ProxyGroup
 			}

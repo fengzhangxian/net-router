@@ -58,3 +58,21 @@ func TestLaunchDiscoveryRejectsInvalidName(t *testing.T) {
 		}
 	}
 }
+
+func TestLaunchDiscoveryDetectsOtherOpenSourceClientsWithoutFlClash(t *testing.T) {
+	dir := t.TempDir()
+	vergePath := filepath.Join(dir, "clash-verge.exe")
+	if err := os.WriteFile(vergePath, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	running := func(name string) string {
+		if name == "clash-verge.exe" {
+			return vergePath
+		}
+		return ""
+	}
+	installed := func(string) string { return "" }
+	if got := discoverProxyExecutable(AppSettings{}, running, installed); got != vergePath {
+		t.Fatalf("expected auto-discovery to find clash-verge.exe without FlClash, got %q", got)
+	}
+}

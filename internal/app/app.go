@@ -287,6 +287,7 @@ type App struct {
 	aboutMarkdownOpts       markdown.Options
 	netMonitor              *netmon.Monitor
 	netMonUI                netMonitorUIState
+	proxyCatalog            proxyCatalogUIState
 }
 
 const (
@@ -324,6 +325,7 @@ func newApp(e Engine) *App {
 		uiTheme:        defaultSkinID,
 		uiFont:         defaultFontID,
 		netMonUI:       defaultNetMonitorUIState(),
+		proxyCatalog:   defaultProxyCatalogUIState(),
 	}
 	settings, err := a.appSettingsStore.Load()
 	if err == nil {
@@ -916,6 +918,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.autoApplyOnStart = settings.AutoApplyOnStart
 	a.silentStart = settings.SilentStart
+	a.proxyCatalog.MirrorInput = settings.GitHubMirrorPrefix
 	a.applyNetMonitorSettings(settings)
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
@@ -1595,6 +1598,7 @@ func (a *App) stopBackground() {
 	a.settingsWriteMu.Unlock()
 	a.topo.stopTraceTimer()
 	a.cancelUpdateDownload()
+	a.cancelAllProxyDownloads()
 	a.stopOnce.Do(func() {
 		if a.stopCh != nil {
 			close(a.stopCh)

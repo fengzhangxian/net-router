@@ -41,38 +41,53 @@ func detectFlClashExecutable(settings AppSettings) string {
 			return explicit
 		}
 	}
+	home, _ := os.UserHomeDir()
 	rawName := strings.TrimSpace(settings.ProxyExecutableName)
-	name := rawName
-	if name == "" {
-		name = defaultProxyExecutableName
+	if rawName != "" {
+		name := rawName
+		if strings.EqualFold(filepath.Ext(name), ".exe") {
+			name = name[:len(name)-len(".exe")]
+		}
+		baseApp := name
+		if !strings.HasSuffix(strings.ToLower(baseApp), ".app") {
+			baseApp += ".app"
+		}
+		var candidates []string
+		candidates = append(candidates, filepath.Join("/Applications", baseApp))
+		if home != "" {
+			candidates = append(candidates, filepath.Join(home, "Applications", baseApp))
+		}
+		for _, candidate := range candidates {
+			if isDarwinExecutableOrApp(candidate) {
+				return candidate
+			}
+		}
+		if found, err := exec.LookPath(name); err == nil && isDarwinExecutableOrApp(found) {
+			return found
+		}
+		return ""
 	}
-	if strings.EqualFold(filepath.Ext(name), ".exe") {
-		name = name[:len(name)-len(".exe")]
-	}
-	baseApp := name
-	if !strings.HasSuffix(strings.ToLower(baseApp), ".app") {
-		baseApp += ".app"
-	}
-	defaultApp := defaultProxyExecutableName + ".app"
-	defaultFallback := rawName == "" || strings.EqualFold(strings.TrimSuffix(strings.ToLower(baseApp), ".app"), defaultProxyExecutableName)
-	var candidates []string
-	candidates = append(candidates, filepath.Join("/Applications", baseApp))
-	if defaultFallback && baseApp != defaultApp {
-		candidates = append(candidates, filepath.Join("/Applications", defaultApp))
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, filepath.Join(home, "Applications", baseApp))
-		if defaultFallback && baseApp != defaultApp {
-			candidates = append(candidates, filepath.Join(home, "Applications", defaultApp))
+
+	var appNames []string
+	if spec, ok := proxyClientByID(settings.ProxyClientID); ok {
+		appNames = append(appNames, spec.DarwinAppNames...)
+	} else {
+		for _, spec := range OpenSourceProxyCatalog {
+			if spec.SupportsController {
+				appNames = append(appNames, spec.DarwinAppNames...)
+			}
 		}
 	}
-	for _, candidate := range candidates {
-		if isDarwinExecutableOrApp(candidate) {
-			return candidate
+	for _, appName := range appNames {
+		candidates := []string{filepath.Join("/Applications", appName)}
+		if home != "" {
+			candidates = append(candidates, filepath.Join(home, "Applications", appName))
 		}
-	}
-	if found, err := exec.LookPath(name); err == nil && isDarwinExecutableOrApp(found) {
-		return found
+		for _, candidate := range candidates {
+			if isDarwinExecutableOrApp(candidate) {
+				return candidate
+			}
+		}
 	}
 	return ""
 }

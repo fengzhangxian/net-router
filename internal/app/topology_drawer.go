@@ -70,7 +70,7 @@ func (a *App) topoDrawerTitle(graph FlowGraph, nodeID string) string {
 	case topoNodeRules:
 		return fmt.Sprintf("域名与网段 (%d)", graph.TotalRules)
 	case topoNodeProxy:
-		return "代理内核 (FlClash)"
+		return a.activeProxyNodeTitle()
 	case topoNodeDirect:
 		return "系统直连"
 	}
@@ -400,9 +400,22 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 	if a.topo.Draft.ProxyCoreDisabled != nil {
 		enabled = !*a.topo.Draft.ProxyCoreDisabled
 	}
-	if ui.Checkbox(c, &enabled, "启用代理内核联动（FlClash / Mihomo）").Disabled(a.busy).Changed() {
+	if ui.Checkbox(c, &enabled, "启用代理内核联动（兼容开源 Mihomo 内核）").Disabled(a.busy).Changed() {
 		a.topo.Draft.SetProxyCoreDisabled(!enabled)
 	}
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		activeName := resolveActiveProxyDisplayName(a.appSettings, a.envProbe.ExecutablePath)
+		hint := "未选定开源代理客户端"
+		if activeName != "" {
+			hint = "当前识别：" + activeName
+		}
+		ui.Text(c, hint).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
+		ui.Button(c, "开源代理管理").Height(26).Padding(0, 10).Radius(7).Shrink(0).OnClick(func() {
+			a.topo.DrawerOpen = false
+			a.settingsTab = settingsTabProxy
+			a.switchPage(pageSettings)
+		})
+	})
 
 	drawerSectionLabel(c, "代理出站网卡")
 	ui.Column(c).FillWidth().Gap(6).Children(func() {

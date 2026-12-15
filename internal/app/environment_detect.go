@@ -384,7 +384,8 @@ var proxyEnvProbeCache = struct {
 // controller endpoint is listening. Must be called off the UI thread.
 func ProbeProxyEnvironment(dataRoot string, settings AppSettings) ProxyEnvironmentProbe {
 	now := time.Now()
-	exeKey := strings.TrimSpace(settings.ProxyExecutablePath) + "|" +
+	exeKey := strings.TrimSpace(settings.ProxyClientID) + "|" +
+		strings.TrimSpace(settings.ProxyExecutablePath) + "|" +
 		strings.TrimSpace(settings.FlClashExePath) + "|" +
 		strings.TrimSpace(settings.ProxyExecutableName)
 

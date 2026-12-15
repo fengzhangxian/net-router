@@ -19,7 +19,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 12
+const appSettingsVersion = 13
 
 const defaultConfigurationHistoryLimit = 50
 
@@ -62,8 +62,13 @@ type AppSettings struct {
 	// 系统应用路径发现，找不到时给出提示。
 	ProxyExecutablePath string
 	// ProxyExecutableName 是发现代理程序时使用的可执行文件名（只写文件名），
-	// 留空使用内置默认值，用于在系统应用路径中查找。
+	// 留空时按开源代理目录自动发现本机已安装或运行中的兼容代理程序。
 	ProxyExecutableName string
+	// ProxyClientID 是用户在「开源代理管理」中选定的兼容代理客户端 ID（如 flclash、clash-verge），
+	// 留空表示自动发现。
+	ProxyClientID string
+	// GitHubMirrorPrefix 是可选的自定义 GitHub 下载加速前缀（留空直连 GitHub 官方，不内置第三方镜像）。
+	GitHubMirrorPrefix string
 	// ProxyDataDirectory 是代理程序自身的数据目录；订阅里的 proxy-providers
 	// 写相对路径时先在这里查文件。留空时只查本程序数据目录与内置兼容目录。
 	ProxyDataDirectory string
@@ -202,6 +207,9 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 		settings.NetMonitorSNIEnabled = true
 		settings.NetMonitorRetentionDays = netmon.DefaultRetentionDays
 	}
+	if settings.Version < 13 {
+		// ProxyClientID and GitHubMirrorPrefix default to empty (auto-detect & direct GitHub).
+	}
 	settings.Version = appSettingsVersion
 	settings, err = normalizeAppSettings(settings)
 	if err != nil {
@@ -332,6 +340,17 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	settings.DefaultProxyGroup = strings.TrimSpace(settings.DefaultProxyGroup)
 	settings.ProfileOverrides = strings.TrimSpace(settings.ProfileOverrides)
 	settings.FlClashExePath = strings.TrimSpace(settings.FlClashExePath)
+	settings.ProxyClientID = strings.ToLower(strings.TrimSpace(settings.ProxyClientID))
+	if settings.ProxyClientID != "" {
+		if _, ok := proxyClientByID(settings.ProxyClientID); !ok {
+			settings.ProxyClientID = ""
+		}
+	}
+	mirrorPrefix, err := normalizeGitHubMirrorPrefix(settings.GitHubMirrorPrefix)
+	if err != nil {
+		return AppSettings{}, err
+	}
+	settings.GitHubMirrorPrefix = mirrorPrefix
 	settings.WifiAutoConnectSSID = strings.TrimSpace(settings.WifiAutoConnectSSID)
 	if skinByID(settings.UITheme).ID != settings.UITheme {
 		settings.UITheme = defaultSkinID
@@ -366,7 +385,7 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 		return AppSettings{}, err
 	}
 	if utf8.RuneCountInString(settings.FlClashExePath) > 1024 {
-		return AppSettings{}, errors.New("FlClash 程序路径过长")
+		return AppSettings{}, errors.New("代理程序路径过长")
 	}
 	if utf8.RuneCountInString(settings.WifiAutoConnectSSID) > 80 {
 		return AppSettings{}, errors.New("无线网络名称过长")

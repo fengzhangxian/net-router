@@ -35,16 +35,32 @@ func discoverProxyExecutable(settings AppSettings, running, installed func(strin
 			return path
 		}
 	}
-	name := strings.TrimSpace(settings.ProxyExecutableName)
-	if name == "" {
-		name = defaultProxyExecutableName
-	}
-	if filepath.Base(name) != name || strings.ContainsAny(name, `/\:`) || !strings.EqualFold(filepath.Ext(name), ".exe") {
+	if name := strings.TrimSpace(settings.ProxyExecutableName); name != "" {
+		if filepath.Base(name) != name || strings.ContainsAny(name, `/\:`) || !strings.EqualFold(filepath.Ext(name), ".exe") {
+			return ""
+		}
+		for _, discover := range []func(string) string{running, installed} {
+			if path := discover(name); isExecutableFile(path) && strings.EqualFold(filepath.Base(path), name) {
+				return path
+			}
+		}
 		return ""
 	}
+	var names []string
+	if spec, ok := proxyClientByID(settings.ProxyClientID); ok {
+		names = append(names, spec.WindowsExeNames...)
+	} else {
+		for _, spec := range OpenSourceProxyCatalog {
+			if spec.SupportsController {
+				names = append(names, spec.WindowsExeNames...)
+			}
+		}
+	}
 	for _, discover := range []func(string) string{running, installed} {
-		if path := discover(name); isExecutableFile(path) && strings.EqualFold(filepath.Base(path), name) {
-			return path
+		for _, name := range names {
+			if path := discover(name); isExecutableFile(path) && strings.EqualFold(filepath.Base(path), name) {
+				return path
+			}
 		}
 	}
 	return ""

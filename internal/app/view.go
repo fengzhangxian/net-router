@@ -1046,6 +1046,7 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 				a.subscriptionCard(c)
 				a.settingsSubscriptionCard(c, issues)
 			}
+			a.settingsOpenSourceProxyCard(c)
 		case settingsTabNetwork:
 			if twoCol {
 				ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Stretch).Children(func() {
@@ -1371,15 +1372,20 @@ func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 	cardIcon(c, iconPlug, "代理内核联动", "可选扩展 · 不开启也能完整使用多网卡主备、规则分流、VPN 共存与 DNS 等全部路由能力", func() {
 		enabled := !a.proxyCoreDisabled
-		if ui.Checkbox(c, &enabled, "启用本地代理内核联动（FlClash / Mihomo）").Changed() {
+		if ui.Checkbox(c, &enabled, "启用本地代理内核联动（兼容开源 Mihomo 内核）").Changed() {
 			a.proxyCoreDisabled = !enabled
 		}
 		if a.proxyCoreDisabled {
 			if a.envProbe.ExecutablePath != "" || a.envProbe.ControllerOK {
+				detectedName := resolveActiveProxyDisplayName(a.appSettings, a.envProbe.ExecutablePath)
+				hint := "检测到本机已安装代理程序，可一键开启联动，接管订阅与程序/域名分流。"
+				if detectedName != "" {
+					hint = fmt.Sprintf("检测到本机已安装代理程序（%s），可一键开启联动，接管订阅与程序/域名分流。", detectedName)
+				}
 				ui.Row(c).FillWidth().Wrap().Padding(10, 12).Gap(10).Radius(9).
 					Background(blue.Alpha(0.08)).Border(1, blue.Alpha(0.28)).AlignItems(ui.Center).Children(func() {
 					statusLed(c, blue, 6)
-					ui.Text(c, "检测到本机已安装代理程序，可一键开启联动，接管订阅与程序/域名分流。").
+					ui.Text(c, hint).
 						FontSize(fontSmall).TextColor(blue).Grow(1).MinWidth(180)
 					ui.Button(c, "开启联动").Height(28).Radius(8).Shrink(0).
 						Background(blue.Alpha(0.14)).Border(1, blue.Alpha(0.42)).TextColor(blue).

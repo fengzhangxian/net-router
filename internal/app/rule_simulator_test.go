@@ -30,7 +30,7 @@ func simulatorFixture(t *testing.T) (string, DesktopScheme, string) {
 func TestSimulateProcessPathRule(t *testing.T) {
 	root, scheme, demoPath := simulatorFixture(t)
 	result := SimulateRouting(root, scheme, fixture(), demoPath, "程序")
-	if result.Matched == "" || result.Line != "FlClash 代理" || result.ProxyGroup != "PROXY" {
+	if result.Matched == "" || result.Line != "代理内核" || result.ProxyGroup != "PROXY" {
 		t.Fatalf("result = %+v", result)
 	}
 	// Split mode binds proxy nodes to the wireless adapter.
@@ -59,7 +59,7 @@ func TestSimulateDomainAndIPRules(t *testing.T) {
 		t.Fatalf("domain result = %+v", domain)
 	}
 	ip := SimulateRouting(root, scheme, fixture(), "10.20.1.9", "IP")
-	if ip.Line != "FlClash 代理" || ip.ProxyGroup != "PROXY" || ip.Adapter != "WLAN" {
+	if ip.Line != "代理内核" || ip.ProxyGroup != "PROXY" || ip.Adapter != "WLAN" {
 		t.Fatalf("ip result = %+v", ip)
 	}
 	defaultResult := SimulateRouting(root, scheme, fixture(), "example.org", "域名")
