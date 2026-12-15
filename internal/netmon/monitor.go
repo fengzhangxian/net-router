@@ -375,11 +375,18 @@ func (m *Monitor) LiveSnapshot(filter Filter) LiveSnapshot {
 	}
 	records := make([]AggregatedRecord, 0, len(m.liveAgg))
 	for _, r := range m.liveAgg {
-		if matchesFilter(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort, filter) {
-			records = append(records, *r)
-		}
+		records = append(records, *r)
 	}
 	m.mu.RUnlock()
+
+	records = consolidateEmptyDomainRecords(records)
+	filteredRecords := make([]AggregatedRecord, 0, len(records))
+	for _, r := range records {
+		if matchesFilter(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort, filter) {
+			filteredRecords = append(filteredRecords, r)
+		}
+	}
+	records = filteredRecords
 
 	sort.Slice(records, func(i, j int) bool {
 		if !records[i].LastSeen.Equal(records[j].LastSeen) {
@@ -471,6 +478,16 @@ func (m *Monitor) ObserveDNS(pid uint32, domain string, ips []netip.Addr, source
 		if cur, ok := m.globalDNS[ip]; !ok || sourcePriority(source) >= sourcePriority(cur.Source) || at.Sub(cur.At) > 2*time.Second {
 			m.globalDNS[ip] = dnsEntry{Domain: dom, Source: source, At: at}
 		}
+		// Backfill recent domainless flows for the same process (or same IP if global)
+		// that opened moments before DNS refreshed (common with UDP/QUIC).
+		ipStr := ip.String()
+		for _, fb := range m.flowBind {
+			if fb.Domain == "" && fb.DstIP == ipStr && at.Sub(fb.LastSeen) <= 30*time.Second {
+				if pid == 0 || fb.PID == pid {
+					m.upgradeFlowDomainLocked(fb, dom, source, at)
+				}
+			}
+		}
 	}
 }
 
@@ -516,7 +533,7 @@ func (m *Monitor) ObserveConnection(pid uint32, proto string, srcIP netip.Addr, 
 	}
 	srcIP = srcIP.Unmap()
 	dstIP = dstIP.Unmap()
-	if !dstIP.IsValid() || dstIP.IsLoopback() || dstIP.IsUnspecified() || dstIP.IsMulticast() || dstPort == 0 {
+	if !dstIP.IsValid() || dstIP.IsLoopback() || dstIP.IsUnspecified() || dstIP.IsMulticast() || dstIP == netip.AddrFrom4([4]byte{255, 255, 255, 255}) || dstPort == 0 {
 		return
 	}
 	if at.IsZero() {
@@ -634,6 +651,20 @@ func (m *Monitor) ObservePacketHost(proto string, srcIP netip.Addr, srcPort uint
 	if fb, ok := m.flowBind[fk]; ok {
 		if sourcePriority(source) > sourcePriority(fb.DomainSource) || (fb.Domain == "" && dom != "") {
 			m.upgradeFlowDomainLocked(fb, dom, source, at)
+		}
+		// Seed per-process fallback so sibling/pre-existing sockets of the same
+		// process to the same IP inherit the domain unless they have their own SNI/DNS.
+		if fb.PID > 0 {
+			k := pidIPKey{PID: fb.PID, IP: dstIP}
+			if _, exists := m.pidDNS[k]; !exists {
+				m.pidDNS[k] = dnsEntry{Domain: dom, Source: source, At: at}
+			}
+			dstStr := dstIP.String()
+			for _, other := range m.flowBind {
+				if other != fb && other.PID == fb.PID && other.DstIP == dstStr && other.Domain == "" && at.Sub(other.LastSeen) <= 30*time.Second {
+					m.upgradeFlowDomainLocked(other, dom, source, at)
+				}
+			}
 		}
 	}
 }

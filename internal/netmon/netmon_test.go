@@ -287,3 +287,47 @@ func TestHistoryStoreRetentionAndClear(t *testing.T) {
 		t.Fatalf("expected empty history after Clear, got %d", len(snapAfter.Records))
 	}
 }
+
+func TestPortFilterAndEmptyDomainConsolidation(t *testing.T) {
+	dir := t.TempDir()
+	store := NewHistoryStore(dir)
+	now := time.Now()
+	day := now.Format(dateLayout)
+
+	// Unambiguous IP (one empty + one named) should fold into one row (count 5).
+	// Shared CDN IP (one empty + two distinct domains) must NOT fold blindly.
+	err := store.MergeDay(day, []AggregatedRecord{
+		{Process: "app.exe", Protocol: "TCP", Domain: "", DstIP: "203.0.113.10", DstPort: 443, Count: 2, FirstSeen: now.Add(-time.Minute), LastSeen: now},
+		{Process: "app.exe", Protocol: "TCP", Domain: "api.example.com", DstIP: "203.0.113.10", DstPort: 443, DomainSource: SourceSNI, Count: 3, FirstSeen: now, LastSeen: now},
+		{Process: "app.exe", Protocol: "TCP", Domain: "", DstIP: "203.0.113.20", DstPort: 5055, Count: 1, FirstSeen: now, LastSeen: now},
+		{Process: "app.exe", Protocol: "TCP", Domain: "a.cdn.example", DstIP: "203.0.113.20", DstPort: 5055, DomainSource: SourceSNI, Count: 1, FirstSeen: now, LastSeen: now},
+		{Process: "app.exe", Protocol: "TCP", Domain: "b.cdn.example", DstIP: "203.0.113.20", DstPort: 5055, DomainSource: SourceSNI, Count: 1, FirstSeen: now, LastSeen: now},
+	})
+	if err != nil {
+		t.Fatalf("MergeDay: %v", err)
+	}
+
+	snap, err := store.Load(now, 7, Filter{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(snap.Records) != 4 {
+		t.Fatalf("expected 4 records (1 folded + 3 shared-CDN), got %d: %+v", len(snap.Records), snap.Records)
+	}
+	for _, r := range snap.Records {
+		if r.DstIP == "203.0.113.10" {
+			if r.Domain != "api.example.com" || r.Count != 5 {
+				t.Fatalf("expected folded count=5 for api.example.com, got %+v", r)
+			}
+		}
+	}
+
+	// Port filter must match ":5055" and "5055".
+	portSnap, err := store.Load(now, 7, Filter{Query: "5055"})
+	if err != nil {
+		t.Fatalf("Load port filter: %v", err)
+	}
+	if len(portSnap.Records) != 3 {
+		t.Fatalf("expected 3 records matching port 5055, got %d", len(portSnap.Records))
+	}
+}

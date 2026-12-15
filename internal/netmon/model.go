@@ -137,13 +137,91 @@ func matchesFilter(process, processPath, proto, domain, dstIP string, dstPort ui
 	if q == "" {
 		return true
 	}
+	target := dstIP
+	if dstPort > 0 {
+		target = dstIP + ":" + uint16String(dstPort)
+	}
 	if strings.Contains(strings.ToLower(process), q) ||
 		strings.Contains(strings.ToLower(processPath), q) ||
 		strings.Contains(strings.ToLower(domain), q) ||
-		strings.Contains(strings.ToLower(dstIP), q) {
+		strings.Contains(strings.ToLower(target), q) {
 		return true
 	}
 	return false
+}
+
+// consolidateEmptyDomainRecords merges a domainless ("仅 IP") row into a named
+// domain row when the same (process, protocol, dstIP, dstPort) tuple has
+// exactly one unambiguous domain. Multi-domain shared CDN IPs are left untouched.
+func consolidateEmptyDomainRecords(records []AggregatedRecord) []AggregatedRecord {
+	if len(records) <= 1 {
+		return records
+	}
+	type targetKey struct {
+		proc  string
+		proto string
+		ip    string
+		port  uint16
+	}
+	namedIdx := make(map[targetKey]int, len(records))
+	namedCount := make(map[targetKey]int, len(records))
+	for i, r := range records {
+		if strings.TrimSpace(r.Domain) == "" {
+			continue
+		}
+		k := targetKey{
+			proc:  strings.ToLower(r.Process),
+			proto: r.Protocol,
+			ip:    r.DstIP,
+			port:  r.DstPort,
+		}
+		namedCount[k]++
+		namedIdx[k] = i
+	}
+
+	out := make([]AggregatedRecord, len(records))
+	copy(out, records)
+	dropped := make([]bool, len(out))
+	anyDropped := false
+
+	for i, r := range out {
+		if strings.TrimSpace(r.Domain) != "" {
+			continue
+		}
+		k := targetKey{
+			proc:  strings.ToLower(r.Process),
+			proto: r.Protocol,
+			ip:    r.DstIP,
+			port:  r.DstPort,
+		}
+		if namedCount[k] != 1 {
+			continue
+		}
+		dstIdx := namedIdx[k]
+		out[dstIdx].Count += r.Count
+		if out[dstIdx].ProcessPath == "" && r.ProcessPath != "" {
+			out[dstIdx].ProcessPath = r.ProcessPath
+		}
+		if !r.FirstSeen.IsZero() && (out[dstIdx].FirstSeen.IsZero() || r.FirstSeen.Before(out[dstIdx].FirstSeen)) {
+			out[dstIdx].FirstSeen = r.FirstSeen
+		}
+		if r.LastSeen.After(out[dstIdx].LastSeen) {
+			out[dstIdx].LastSeen = r.LastSeen
+		}
+		dropped[i] = true
+		anyDropped = true
+	}
+
+	if !anyDropped {
+		return out
+	}
+	filtered := make([]AggregatedRecord, 0, len(out))
+	for i, r := range out {
+		if !dropped[i] {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered
 }
 
 // sourcePriority ranks domain evidence so direct per-connection SNI/HTTP beats

@@ -9,9 +9,12 @@ import (
 )
 
 const (
-	netMonMaxLiveRows    = 250
-	netMonMaxHistoryRows = 300
-	netMonMaxProgItems   = 200
+	netMonMaxLiveRows     = 250
+	netMonMaxHistoryRows  = 300
+	netMonMaxProgItems    = 200
+	netMonScrollRightPad  = 14
+	netMonCopyBtnWidth    = 58
+	netMonProgPanelWidth  = 268
 )
 
 func (a *App) netMonitorPage(c *ui.Context) {
@@ -165,11 +168,11 @@ func (a *App) netMonitorFilterBar(c *ui.Context, isHistory bool, progCount, rowC
 			}
 		})
 
-		inputW := float32(220)
+		inputW := float32(236)
 		if compact {
 			inputW = 160
 		}
-		if ui.TextInput(c, &a.netMonUI.Filter).Placeholder("筛选程序、域名或 IP…").Label("筛选监控记录").Width(inputW).Changed() && isHistory {
+		if ui.TextInput(c, &a.netMonUI.Filter).Placeholder("筛选程序、域名、IP 或端口…").Label("筛选监控记录").Width(inputW).Changed() && isHistory {
 			a.reloadNetMonHistory(true)
 		}
 
@@ -248,7 +251,7 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 			})
 			ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.7))
 			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("监控程序滚动列表").Children(func() {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
+				ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Gap(4).Children(func() {
 					for i, p := range programs {
 						p := p
 						active := i == selectedIdx
@@ -267,8 +270,12 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 						row.OnClick(func() {
 							a.netMonUI.SelectedProgram = p.Process
 						})
+						lastText := p.LastSeen.Format("15:04:05")
+						if !isLive {
+							lastText = p.LastSeen.Format("01-02 15:04")
+						}
 						row.Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 								nameColor := ink
 								if active {
 									nameColor = teal
@@ -279,7 +286,7 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 								ui.Text(c, fmt.Sprintf("%d 域名 · %d IP", p.UniqueDomains, p.UniqueIPs)).
 									FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-								ui.Text(c, p.LastSeen.Format("15:04:05")).FontSize(fontCaption).TextColor(muted.Alpha(0.8)).Shrink(0).SingleLine()
+								ui.Text(c, lastText).FontSize(fontCaption).TextColor(muted.Alpha(0.8)).Shrink(0).SingleLine()
 							})
 						})
 					}
@@ -289,6 +296,10 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 	}
 
 	renderDetail := func() {
+		timeW := float32(64)
+		if !isLive {
+			timeW = 86
+		}
 		ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).FillHeight().Radius(14).
 			Background(panel).Border(1, line).Padding(12, 14).Gap(8).Label("程序访问目标面板").Children(func() {
 			ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Gap(8).Children(func() {
@@ -300,24 +311,24 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 				}
 				if selected.ProcessPath != "" {
 					pathCopy := selected.ProcessPath
-					ui.Button(c, "复制路径").Height(24).Radius(6).Shrink(0).OnClick(func() {
+					ui.Button(c, "复制路径").Height(26).Padding(0, 10).Radius(6).Shrink(0).OnClick(func() {
 						a.copyNetMonValue("程序路径", pathCopy)
 					})
 				}
 			})
 			ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.7))
 
-			// Column header
-			ui.Row(c).FillWidth().Shrink(0).Padding(2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
+			// Column header (aligned with scroll body's right scrollbar clearance)
+			ui.Row(c).FillWidth().Shrink(0).Padding(2, 6+netMonScrollRightPad, 2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-				ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(154).Shrink(0).SingleLine()
+				ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(156).Shrink(0).SingleLine()
 				if !compact {
-					ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(36).Shrink(0).SingleLine()
-					ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(52).Shrink(0).SingleLine()
+					ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(38).Shrink(0).SingleLine()
+					ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(54).Shrink(0).SingleLine()
 				}
-				ui.Text(c, "次数").FontSize(fontCaption).TextColor(muted).Width(42).Shrink(0).SingleLine()
-				ui.Text(c, "最近访问").FontSize(fontCaption).TextColor(muted).Width(64).Shrink(0).SingleLine()
-				ui.Box(c).Width(46).Shrink(0)
+				ui.Text(c, "次数").FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
+				ui.Text(c, "最近访问").FontSize(fontCaption).TextColor(muted).Width(timeW).Shrink(0).SingleLine()
+				ui.Box(c).Width(netMonCopyBtnWidth).Shrink(0)
 			})
 			ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.5))
 
@@ -326,10 +337,10 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 				items = items[:netMonMaxProgItems]
 			}
 			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("程序访问明细滚动区").Children(func() {
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
+				ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Gap(2).Children(func() {
 					for idx, item := range items {
 						item := item
-						a.netMonitorAggRow(c, item, compact, false)
+						a.netMonitorAggRow(c, item, compact, false, isLive)
 						if idx < len(items)-1 {
 							ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.35))
 						}
@@ -341,12 +352,12 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 
 	if compact {
 		ui.Column(c).FillWidth().Grow(1).MinHeight(0).Gap(10).Children(func() {
-			renderList(0, 150)
+			renderList(0, 156)
 			renderDetail()
 		})
 	} else {
 		ui.Row(c).FillWidth().Grow(1).MinHeight(0).Gap(12).AlignItems(ui.Stretch).Children(func() {
-			renderList(240, 0)
+			renderList(netMonProgPanelWidth, 0)
 			renderDetail()
 		})
 	}
@@ -361,29 +372,30 @@ func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, co
 		events = events[:netMonMaxLiveRows]
 	}
 
+	rowPadY := a.netMonitorRowPadY()
 	ui.Column(c).FillWidth().Grow(1).MinHeight(0).Radius(14).
 		Background(panel).Border(1, line).Padding(12, 14).Gap(8).Label("实时请求明细面板").Children(func() {
-		ui.Row(c).FillWidth().Shrink(0).Padding(2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).Padding(2, 6+netMonScrollRightPad, 2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "时间").FontSize(fontCaption).TextColor(muted).Width(62).Shrink(0).SingleLine()
-			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(132).Shrink(0).SingleLine()
+			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(136).Shrink(0).SingleLine()
 			ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(154).Shrink(0).SingleLine()
+			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(156).Shrink(0).SingleLine()
 			if !compact {
-				ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(36).Shrink(0).SingleLine()
-				ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(52).Shrink(0).SingleLine()
+				ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(38).Shrink(0).SingleLine()
+				ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(54).Shrink(0).SingleLine()
 			}
-			ui.Box(c).Width(46).Shrink(0)
+			ui.Box(c).Width(netMonCopyBtnWidth).Shrink(0)
 		})
 		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.6))
 
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("实时请求滚动列表").Children(func() {
-			ui.Column(c).FillWidth().Gap(2).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Gap(2).Children(func() {
 				for i, ev := range events {
 					ev := ev
 					domainText := ev.Domain
 					domainCol := ink
 					if domainText == "" {
-						domainText = "（仅 IP）"
+						domainText = "仅 IP"
 						domainCol = muted
 					}
 					target := fmt.Sprintf("%s:%d", ev.DstIP, ev.DstPort)
@@ -393,20 +405,20 @@ func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, co
 						copyVal = ev.DstIP
 						copyLabel = "IP"
 					}
-					ui.Row(c).FillWidth().Shrink(0).Padding(5, 6).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).FillWidth().Shrink(0).Padding(rowPadY, 6).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, ev.Timestamp.Format("15:04:05")).FontSize(fontCaption).TextColor(muted).Width(62).Shrink(0).SingleLine()
 						procTip := ev.Process
 						if ev.ProcessPath != "" {
 							procTip = ev.ProcessPath
 						}
-						ui.Text(c, ev.Process).FontSize(fontSmall).Bold().TextColor(ink).Width(132).Shrink(0).SingleLine().Tooltip(procTip)
+						ui.Text(c, ev.Process).FontSize(fontSmall).Bold().TextColor(ink).Width(136).Shrink(0).SingleLine().Tooltip(procTip)
 						ui.Text(c, domainText).FontSize(fontSmall).TextColor(domainCol).Grow(1).MinWidth(0).SingleLine().Tooltip(domainText).Selectable()
-						ui.Text(c, target).FontSize(fontSmall).TextColor(muted).Width(154).Shrink(0).SingleLine().Tooltip(target).Selectable()
+						ui.Text(c, target).FontSize(fontSmall).TextColor(muted).Width(156).Shrink(0).SingleLine().Tooltip(target).Selectable()
 						if !compact {
-							ui.Text(c, ev.Protocol).FontSize(fontCaption).TextColor(protoColor(ev.Protocol)).Width(36).Shrink(0).SingleLine()
-							ui.Text(c, sourceLabel(ev.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(ev.DomainSource)).Width(52).Shrink(0).SingleLine()
+							ui.Text(c, ev.Protocol).FontSize(fontCaption).TextColor(protoColor(ev.Protocol)).Width(38).Shrink(0).SingleLine()
+							ui.Text(c, sourceLabel(ev.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(ev.DomainSource)).Width(54).Shrink(0).SingleLine()
 						}
-						ui.Button(c, "复制").Height(24).Width(46).Radius(6).Shrink(0).
+						ui.Button(c, "复制").Height(26).Width(netMonCopyBtnWidth).Padding(0, 8).Radius(6).Shrink(0).
 							Tooltip("复制" + copyLabel + "：" + copyVal).
 							OnClick(func() { a.copyNetMonValue(copyLabel, copyVal) })
 					})
@@ -430,25 +442,25 @@ func (a *App) netMonitorHistoryDetailPanel(c *ui.Context, records []netmon.Aggre
 
 	ui.Column(c).FillWidth().Grow(1).MinHeight(0).Radius(14).
 		Background(panel).Border(1, line).Padding(12, 14).Gap(8).Label("历史请求明细面板").Children(func() {
-		ui.Row(c).FillWidth().Shrink(0).Padding(2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(124).Shrink(0).SingleLine()
+		ui.Row(c).FillWidth().Shrink(0).Padding(2, 6+netMonScrollRightPad, 2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(132).Shrink(0).SingleLine()
 			ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(154).Shrink(0).SingleLine()
+			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(156).Shrink(0).SingleLine()
 			if !compact {
-				ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(36).Shrink(0).SingleLine()
-				ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(52).Shrink(0).SingleLine()
+				ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(38).Shrink(0).SingleLine()
+				ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(54).Shrink(0).SingleLine()
 			}
-			ui.Text(c, "次数").FontSize(fontCaption).TextColor(muted).Width(42).Shrink(0).SingleLine()
+			ui.Text(c, "次数").FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
 			ui.Text(c, "最近访问").FontSize(fontCaption).TextColor(muted).Width(86).Shrink(0).SingleLine()
-			ui.Box(c).Width(46).Shrink(0)
+			ui.Box(c).Width(netMonCopyBtnWidth).Shrink(0)
 		})
 		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.6))
 
 		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("历史请求滚动列表").Children(func() {
-			ui.Column(c).FillWidth().Gap(2).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Gap(2).Children(func() {
 				for i, rec := range records {
 					rec := rec
-					a.netMonitorAggRow(c, rec, compact, true)
+					a.netMonitorAggRow(c, rec, compact, true, false)
 					if i < len(records)-1 {
 						ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.35))
 					}
@@ -458,11 +470,18 @@ func (a *App) netMonitorHistoryDetailPanel(c *ui.Context, records []netmon.Aggre
 	})
 }
 
-func (a *App) netMonitorAggRow(c *ui.Context, item netmon.AggregatedRecord, compact bool, showProcess bool) {
+func (a *App) netMonitorRowPadY() float32 {
+	if a.tableDensity == tableDensityCompact {
+		return 3
+	}
+	return 5
+}
+
+func (a *App) netMonitorAggRow(c *ui.Context, item netmon.AggregatedRecord, compact bool, showProcess bool, isLive bool) {
 	domainText := item.Domain
 	domainCol := ink
 	if domainText == "" {
-		domainText = "（仅 IP）"
+		domainText = "仅 IP"
 		domainCol = muted
 	}
 	target := fmt.Sprintf("%s:%d", item.DstIP, item.DstPort)
@@ -474,29 +493,29 @@ func (a *App) netMonitorAggRow(c *ui.Context, item netmon.AggregatedRecord, comp
 	}
 	timeText := item.LastSeen.Format("15:04:05")
 	timeW := float32(64)
-	if showProcess {
+	if !isLive {
 		timeText = item.LastSeen.Format("01-02 15:04")
 		timeW = 86
 	}
 
-	ui.Row(c).FillWidth().Shrink(0).Padding(5, 6).Gap(8).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Shrink(0).Padding(a.netMonitorRowPadY(), 6).Gap(8).AlignItems(ui.Center).Children(func() {
 		if showProcess {
 			tip := item.Process
 			if item.ProcessPath != "" {
 				tip = item.ProcessPath
 			}
-			ui.Text(c, item.Process).FontSize(fontSmall).Bold().TextColor(ink).Width(124).Shrink(0).SingleLine().Tooltip(tip)
+			ui.Text(c, item.Process).FontSize(fontSmall).Bold().TextColor(ink).Width(132).Shrink(0).SingleLine().Tooltip(tip)
 		}
 		ui.Text(c, domainText).FontSize(fontSmall).TextColor(domainCol).Grow(1).MinWidth(0).SingleLine().Tooltip(domainText).Selectable()
-		ui.Text(c, target).FontSize(fontSmall).TextColor(muted).Width(154).Shrink(0).SingleLine().Tooltip(target).Selectable()
+		ui.Text(c, target).FontSize(fontSmall).TextColor(muted).Width(156).Shrink(0).SingleLine().Tooltip(target).Selectable()
 		if !compact {
-			ui.Text(c, item.Protocol).FontSize(fontCaption).TextColor(protoColor(item.Protocol)).Width(36).Shrink(0).SingleLine()
-			ui.Text(c, sourceLabel(item.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(item.DomainSource)).Width(52).Shrink(0).SingleLine()
+			ui.Text(c, item.Protocol).FontSize(fontCaption).TextColor(protoColor(item.Protocol)).Width(38).Shrink(0).SingleLine()
+			ui.Text(c, sourceLabel(item.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(item.DomainSource)).Width(54).Shrink(0).SingleLine()
 		}
-		ui.Text(c, fmt.Sprintf("%d", item.Count)).FontSize(fontCaption).TextColor(muted).Width(42).Shrink(0).SingleLine()
+		ui.Text(c, fmt.Sprintf("%d", item.Count)).FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
 		ui.Text(c, timeText).FontSize(fontCaption).TextColor(muted).Width(timeW).Shrink(0).SingleLine().
 			Tooltip("首次：" + item.FirstSeen.Format("2006-01-02 15:04:05") + "\n最近：" + item.LastSeen.Format("2006-01-02 15:04:05"))
-		ui.Button(c, "复制").Height(24).Width(46).Radius(6).Shrink(0).
+		ui.Button(c, "复制").Height(26).Width(netMonCopyBtnWidth).Padding(0, 8).Radius(6).Shrink(0).
 			Tooltip("复制" + copyLabel + "：" + copyVal).
 			OnClick(func() { a.copyNetMonValue(copyLabel, copyVal) })
 	})

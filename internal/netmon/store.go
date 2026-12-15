@@ -101,6 +101,7 @@ func (s *HistoryStore) MergeDay(date string, delta []AggregatedRecord) error {
 	for _, r := range merged {
 		list = append(list, r)
 	}
+	list = consolidateEmptyDomainRecords(list)
 	sort.Slice(list, func(i, j int) bool {
 		if !list[i].LastSeen.Equal(list[j].LastSeen) {
 			return list[i].LastSeen.After(list[j].LastSeen)
@@ -224,9 +225,6 @@ func (s *HistoryStore) Load(now time.Time, days int, filter Filter) (HistorySnap
 			continue
 		}
 		for _, r := range recs {
-			if !matchesFilter(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort, filter) {
-				continue
-			}
 			k := recordKey(r)
 			if cur, ok := merged[k]; ok {
 				cur.Count += r.Count
@@ -250,9 +248,16 @@ func (s *HistoryStore) Load(now time.Time, days int, filter Filter) (HistorySnap
 	}
 	s.mu.Unlock()
 
-	records := make([]AggregatedRecord, 0, len(merged))
+	allRecords := make([]AggregatedRecord, 0, len(merged))
 	for _, r := range merged {
-		records = append(records, r)
+		allRecords = append(allRecords, r)
+	}
+	allRecords = consolidateEmptyDomainRecords(allRecords)
+	records := make([]AggregatedRecord, 0, len(allRecords))
+	for _, r := range allRecords {
+		if matchesFilter(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort, filter) {
+			records = append(records, r)
+		}
 	}
 	sort.Slice(records, func(i, j int) bool {
 		if !records[i].LastSeen.Equal(records[j].LastSeen) {

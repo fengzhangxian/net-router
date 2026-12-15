@@ -38,6 +38,7 @@ type netMonitorUIState struct {
 
 	HistoryLoaded   bool
 	HistoryLoading  bool
+	HistoryDirty    bool
 	HistoryError    string
 	HistorySnap     netmon.HistorySnapshot
 	HistoryLoadedAt time.Time
@@ -289,9 +290,11 @@ func (a *App) reloadNetMonHistory(force bool) {
 		return
 	}
 	if a.netMonUI.HistoryLoading {
+		a.netMonUI.HistoryDirty = true
 		return
 	}
 	a.netMonUI.HistoryLoading = true
+	a.netMonUI.HistoryDirty = false
 	a.netMonUI.LastHistoryKey = key
 	mon := a.ensureNetMonitor()
 	go func() {
@@ -305,6 +308,10 @@ func (a *App) reloadNetMonHistory(force bool) {
 			} else {
 				a.netMonUI.HistoryError = ""
 				a.netMonUI.HistorySnap = snap
+			}
+			if a.netMonUI.HistoryDirty {
+				a.netMonUI.HistoryDirty = false
+				a.reloadNetMonHistory(true)
 			}
 		})
 	}()
