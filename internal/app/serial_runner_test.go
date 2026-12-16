@@ -76,26 +76,6 @@ func TestSerialRunnerCloseStopsAndRejectsNewCommands(t *testing.T) {
 	}
 }
 
-func TestCircuitBreakerOpensAndRecovers(t *testing.T) {
-	breaker := newCircuitBreaker(2, 50*time.Millisecond)
-	if err := breaker.allow(); err != nil {
-		t.Fatal(err)
-	}
-	breaker.failure(errors.New("one"))
-	breaker.failure(errors.New("two"))
-	if err := breaker.allow(); err == nil {
-		t.Fatal("breaker stayed closed after the threshold")
-	}
-	time.Sleep(60 * time.Millisecond)
-	if err := breaker.allow(); err != nil {
-		t.Fatalf("breaker did not recover: %v", err)
-	}
-	breaker.success()
-	if breaker.failures != 0 || !breaker.openedUntil.IsZero() {
-		t.Fatal("success did not reset the breaker")
-	}
-}
-
 func TestRetryPolicyRetriesTransientErrors(t *testing.T) {
 	attempts := 0
 	policy := retryPolicy{Attempts: 3, Base: time.Millisecond, Max: 2 * time.Millisecond}

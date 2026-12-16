@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"net-router/internal/gateway"
 	"strings"
 	"testing"
 
@@ -441,5 +442,119 @@ func assertIconButtonsNamed(t *testing.T, nodes []layoutNode) {
 	}
 	if unnamed > 0 {
 		t.Fatalf("%d of %d icon buttons have neither a label nor a tooltip", unnamed, icons)
+	}
+}
+
+// TestPagesLayoutAndTopologyAll4GatewayStates renders Topology (with and without
+// right drawer) and all Settings tabs across all 4 transparent-gateway states at
+// compact (800x560) and desktop (1180x800) sizes, verifying zero horizontal
+// overflow, truthful strategy/status labels, and zero leftover FlClash/subscription copy.
+func TestPagesLayoutAndTopologyAll4GatewayStates(t *testing.T) {
+	type stateCase struct {
+		name              string
+		proxyCoreDisabled bool
+		gatewayEnabled    bool
+		stats             gateway.Stats
+		wantTexts         []string
+		wantStrategySub   string
+	}
+	cases := []stateCase{
+		{
+			name:              "StateA_GatewayOFF",
+			proxyCoreDisabled: true,
+			gatewayEnabled:    false,
+			stats:             gateway.Stats{},
+			wantTexts:         []string{"系统直连", "通用网络路由"},
+			wantStrategySub:   "系统路由",
+		},
+		{
+			name:              "StateB_GatewayON_NoUpstream",
+			proxyCoreDisabled: false,
+			gatewayEnabled:    true,
+			stats:             gateway.Stats{Running: true, AdapterName: "NetRouter", TunnelIP: "198.19.0.1", UpstreamProxy: ""},
+			wantTexts:         []string{"代理内核", "未检测到上游代理"},
+			wantStrategySub:   "系统路由",
+		},
+		{
+			name:              "StateC_GatewayON_Tier1_SOCKS5",
+			proxyCoreDisabled: false,
+			gatewayEnabled:    true,
+			stats:             gateway.Stats{Running: true, AdapterName: "NetRouter", TunnelIP: "198.19.0.1", NRPTActive: true, UpstreamProxy: "127.0.0.1:7890"},
+			wantTexts:         []string{"代理内核", "透明网关接管", "127.0.0.1:7890"},
+			wantStrategySub:   "智能分流",
+		},
+		{
+			name:              "StateD_GatewayON_Tier2_ProxyTUN",
+			proxyCoreDisabled: false,
+			gatewayEnabled:    true,
+			stats:             gateway.Stats{Running: true, AdapterName: "NetRouter", TunnelIP: "198.19.0.1", NRPTActive: true, UpstreamProxy: "TUN:MetaTUN"},
+			wantTexts:         []string{"代理内核", "透明网关接管", "MetaTUN"},
+			wantStrategySub:   "智能分流",
+		},
+	}
+
+	forbidden := []string{"flclash", "clash", "mihomo", "订阅源", "订阅更新"}
+	sizes := []struct{ W, H int }{{800, 560}, {1180, 800}}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			prevHook := activeGatewayStatsTestHook
+			activeGatewayStatsTestHook = func(string) (gateway.Stats, bool) {
+				return tc.stats, true
+			}
+			defer func() { activeGatewayStatsTestHook = prevHook }()
+
+			a := acceptanceLayoutApp(t)
+			a.proxyCoreDisabled = tc.proxyCoreDisabled
+			a.gatewayEnabled = tc.gatewayEnabled
+			a.appSettings.ProxyCoreDisabled = tc.proxyCoreDisabled
+			a.appSettings.GatewayEnabled = tc.gatewayEnabled
+			a.topo.cachedGraphValid = false
+
+			g := a.BuildFlowGraph()
+			if !strings.Contains(g.Environment.StrategyTitle, tc.wantStrategySub) {
+				t.Fatalf("StrategyTitle = %q, want substring %q", g.Environment.StrategyTitle, tc.wantStrategySub)
+			}
+
+			for _, sz := range sizes {
+				// 1. Topology view + Proxy drawer open
+				a.page = pageTopology
+				a.topo.DrawerOpen = !tc.proxyCoreDisabled
+				a.topo.SelectedNodeID = topoNodeProxy
+				tester := ui.NewTester(a.view, sz.W, sz.H)
+				nodes := readLayoutNodes(t, tester)
+				assertNoHorizontalOverflow(t, nodes, sz.W)
+				joined := strings.Join(tester.Texts(), "\n")
+				lower := strings.ToLower(joined)
+				for _, bad := range forbidden {
+					if strings.Contains(lower, bad) {
+						t.Fatalf("topology %dx%d rendered forbidden legacy text %q:\n%s", sz.W, sz.H, bad, joined)
+					}
+				}
+				if sz.W >= 1180 {
+					for _, want := range tc.wantTexts {
+						if !strings.Contains(joined, want) {
+							t.Fatalf("topology %dx%d missing expected text %q:\n%s", sz.W, sz.H, want, joined)
+						}
+					}
+				}
+
+				// 2. All 3 Settings tabs
+				a.page = pageSettings
+				for tab := range settingsTabTitles {
+					a.settingsTab = tab
+					tester.Frame()
+					sNodes := readLayoutNodes(t, tester)
+					assertNoHorizontalOverflow(t, sNodes, sz.W)
+					sLower := strings.ToLower(strings.Join(tester.Texts(), "\n"))
+					for _, bad := range forbidden {
+						if strings.Contains(sLower, bad) {
+							t.Fatalf("settings tab %d (%dx%d) rendered forbidden legacy text %q", tab, sz.W, sz.H, bad)
+						}
+					}
+				}
+			}
+		})
 	}
 }

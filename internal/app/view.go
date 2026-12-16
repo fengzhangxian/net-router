@@ -1125,7 +1125,7 @@ func settingsIssueTab(key string) int {
 	switch key {
 	case "wiredName", "wifiName", "wifiSSID":
 		return settingsTabGeneral
-	case "gatewayUpstreamProxy", "proxyDiscovery":
+	case "gatewayUpstreamProxy", "proxyTunnelInterface", "proxyExecutableName":
 		return settingsTabProxy
 	default:
 		return settingsTabNetwork
@@ -1284,7 +1284,9 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) ui.Elem
 				}
 			}
 			if a.customWifiInput || (curSSID != "" && !inSaved) {
-				settingsInput(c, &a.wifiAutoConnectSSID, "无线网络名称", "输入已保存的 Wi-Fi 名称", 0, settingsIssueFor(issues, "wifiSSID"))
+				if inp := settingsInput(c, &a.wifiAutoConnectSSID, "无线网络名称", "输入已保存的 Wi-Fi 名称", 0, settingsIssueFor(issues, "wifiSSID")); inp.Changed() || inp.Focused() {
+					a.customWifiInput = true
+				}
 			}
 			if strings.TrimSpace(a.wifiAutoConnectSSID) != "" && !a.wifiLocationAllowed {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1594,11 +1596,13 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 			}
 		}
 		if a.customUpstreamInput || (curUpstream != "" && matchedUpstreamLabel == "") {
-			settingsInput(c, &a.gatewayUpstreamProxy, "自定义上游地址", "127.0.0.1:7890 / socks5://... / http://...", 0, settingsIssueFor(issues, "gatewayUpstreamProxy"))
+			if inp := settingsInput(c, &a.gatewayUpstreamProxy, "自定义上游地址", "127.0.0.1:7890 / socks5://... / http://...", 0, settingsIssueFor(issues, "gatewayUpstreamProxy")); inp.Changed() || inp.Focused() {
+				a.customUpstreamInput = true
+			}
 		}
 
 		// 2. Tier-2 Default Proxy TUN adapter selector (directly visible; handles multiple proxy apps cleanly).
-		candidates := listGatewayProxyTUNCandidates(a.engine.Store.Root, a.snapshot, a.appSettings)
+		candidates := a.cachedProxyTUNCandidates()
 		onlineCount := 0
 		firstOnlineName := ""
 		for _, ad := range candidates {
@@ -1645,7 +1649,7 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 		if matchedTUNLabel != "" {
 			tunSel = matchedTUNLabel
 		}
-		if settingsSelect(c, &tunSel, "默认代理 TUN 网卡", tunOpts, 0, settingsIssueFor(issues, "proxyDiscovery")).Changed() {
+		if settingsSelect(c, &tunSel, "默认代理 TUN 网卡", tunOpts, 0, settingsIssueFor(issues, "proxyTunnelInterface")).Changed() {
 			if tunSel == autoProxyTUNLabel {
 				a.proxyTunnelInterface = ""
 			} else if val, ok := tunOptValue[tunSel]; ok {
@@ -1679,7 +1683,7 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 			case matchedExe != "":
 				exeSel = matchedExe
 			}
-			if settingsSelect(c, &exeSel, "额外防回环代理进程", exeOpts, 0, "").Changed() {
+			if settingsSelect(c, &exeSel, "额外防回环代理进程", exeOpts, 0, settingsIssueFor(issues, "proxyExecutableName")).Changed() {
 				switch exeSel {
 				case autoExeLabel:
 					a.customProxyExeInput = false
@@ -1692,7 +1696,9 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 				}
 			}
 			if a.customProxyExeInput || (curExe != "" && matchedExe == "") {
-				settingsInput(c, &a.proxyExecutableName, "自定义进程名", "如 proxy.exe", 0, "")
+				if inp := settingsInput(c, &a.proxyExecutableName, "自定义进程名", "如 proxy.exe", 0, settingsIssueFor(issues, "proxyExecutableName")); inp.Changed() || inp.Focused() {
+					a.customProxyExeInput = true
+				}
 			}
 		})
 	})
@@ -1703,7 +1709,7 @@ func (a *App) settingsGatewayDNSCard(c *ui.Context) {
 		a.dnsPage(c)
 		ui.Row(c).FillWidth().Children(func() {
 			ui.Box(c).Grow(1)
-			primaryButton(c, "保存并应用 DNS").Disabled(a.busy).OnClick(a.saveDNSSettings)
+			primaryButtonState(c, "保存并应用 DNS", a.busy).OnClick(a.saveDNSSettings)
 		})
 	})
 }
@@ -2206,9 +2212,6 @@ func (a *App) ruleSimulatorCard(c *ui.Context) {
 func (a *App) speedProbeCard(c *ui.Context) {
 	cardIcon(c, iconBolt, "路径测速", "", func() {
 		speedPlaceholder := "留空使用默认测速地址"
-		if !a.proxyCoreDisabled {
-			speedPlaceholder = "留空使用默认节点测速"
-		}
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
 			url := formInput(c, &a.speedURL, "测速地址", speedPlaceholder, 0)
 			ui.Button(c, "开始测速").Width(84).Height(34).Radius(9).Shrink(0).Disabled(a.diagnosticRunning).OnClick(a.runSpeedProbe)
@@ -2295,15 +2298,17 @@ func renderPresetSelectOrInput(c *ui.Context, value *string, customFlag *bool, l
 		}
 	}
 	if *customFlag || (cur != "" && matchedLabel == "") {
-		settingsInput(c, value, "自定义"+label, customPlaceholder, 0, issue)
+		if inp := settingsInput(c, value, "自定义"+label, customPlaceholder, 0, issue); inp.Changed() || inp.Focused() {
+			*customFlag = true
+		}
 	}
 }
 
 func (a *App) settingsAdvancedNetworkCard(c *ui.Context, issues []settingsIssue) ui.Element {
 	return cardIcon(c, iconSliders, "网络诊断目标", "", func() {
 		ui.Column(c).FillWidth().Gap(10).Children(func() {
-			renderPresetSelectOrInput(c, &a.diagnosticsDNSHost, &a.customDiagHostInput, "解析诊断域名", "如 example.com", diagDNSHostPresets, settingsIssueFor(issues, "diagnosticsTargets"))
-			renderPresetSelectOrInput(c, &a.diagnosticsDelayURL, &a.customDiagDelayInput, "延迟测试地址", "如 https://cp.cloudflare.com/generate_204", diagDelayURLPresets, "")
+			renderPresetSelectOrInput(c, &a.diagnosticsDNSHost, &a.customDiagHostInput, "解析诊断域名", "如 example.com", diagDNSHostPresets, settingsIssueFor(issues, "diagnosticsDNSHost"))
+			renderPresetSelectOrInput(c, &a.diagnosticsDelayURL, &a.customDiagDelayInput, "延迟测试地址", "如 https://cp.cloudflare.com/generate_204", diagDelayURLPresets, settingsIssueFor(issues, "diagnosticsDelayURL"))
 		})
 	})
 }
@@ -2331,23 +2336,37 @@ func (a *App) adapterUp(name string) bool {
 }
 
 func (a *App) modeStatus() (string, ui.Color) {
+	if len(a.snapshot.Adapters) > 0 {
+		if env := a.cachedDetectedEnvironment(); env.Topology == EnvTopologyOffline {
+			return "未联网", danger
+		}
+	}
 	if a.scheme == nil || !a.scheme.Enabled {
 		return "未启用", muted
 	}
+	eff := a.currentEffectiveMode()
+	failover := eff != "" && eff != a.scheme.Mode
 	if a.proxyCoreDisabled {
-		if a.scheme.Mode == "wifi" || a.currentEffectiveMode() == "wifi" {
+		if a.scheme.Mode == "wifi" || eff == "wifi" {
+			if failover {
+				return "备用线路承载", warning
+			}
 			return "备用线路承载", blue
 		}
 		return "通用网络路由", teal
 	}
-	if a.scheme.Mode == "wifi" || a.currentEffectiveMode() == "wifi" {
-		if effectiveModeDirect(a.scheme.Mode, "wifi") {
-			return "仅无线（直连）", blue
+	if a.scheme.Mode == "wifi" || eff == "wifi" {
+		col := blue
+		if failover {
+			col = warning
 		}
-		return "仅无线", blue
+		if effectiveModeDirect(a.scheme.Mode, "wifi") {
+			return "仅无线（直连）", col
+		}
+		return "仅无线", col
 	}
 	if a.scheme.Mode == "wired" {
-		return "主线路直连", warning
+		return "主线路直连", blue
 	}
 	return "智能分流", teal
 }
@@ -2370,7 +2389,7 @@ func (a *App) effectiveModeLabel() string {
 	case "split":
 		return "智能分流"
 	case "wired":
-		return "主线路优先"
+		return "主线路直连"
 	case "wifi":
 		if effectiveModeDirect(a.scheme.Mode, "wifi") {
 			return "仅无线（直连）"

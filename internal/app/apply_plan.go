@@ -345,7 +345,8 @@ func DetectNetworkConflictsWithSettings(dataRoot string, snapshot network.Snapsh
 		if adapter.Kind != "Virtual" || !adapter.Up || selected[adapter.ID] {
 			continue
 		}
-		if isManagedTunnel(adapter) {
+		if isAnyNetRouterGatewayAdapter(adapter) || isManagedTunnel(adapter) ||
+			(strings.TrimSpace(settings.ProxyTunnelInterface) == "" && isCandidateProxyTUN(dataRoot, snapshot, settings, adapter)) {
 			continue
 		}
 		if route, ok := defaultRouteByIface[adapter.ID]; ok {

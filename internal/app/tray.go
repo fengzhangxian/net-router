@@ -90,7 +90,7 @@ func (a *App) newTrayMenu() *mygo.Menu {
 	} else {
 		items = append(items,
 			&mygo.MenuItem{Label: "切换为智能分流", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyAndSaveScheme() }},
-			&mygo.MenuItem{Label: "主线路优先", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyWiredMode() }},
+			&mygo.MenuItem{Label: "主线路直连", Click: func(*mygo.MenuItem, *mygo.Window) { a.applyWiredMode() }},
 		)
 	}
 	items = append(items, &mygo.MenuItem{Type: mygo.MenuItemSeparator}, a.startupItem)

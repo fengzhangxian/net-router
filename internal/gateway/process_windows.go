@@ -147,12 +147,15 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].port < cands[j].port })
 	results := make([]LocalProxyListener, len(cands))
+	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
 	for i, c := range cands {
 		i, c := i, c
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(c.port)))
 			proto := probeLocalProxyProtocol(addr)
 			if proto == "" {
@@ -223,12 +226,43 @@ func scanTCP6ListenPorts() map[uint16]uint32 {
 		if row.OwningPID == 0 || row.State != mibTCPStateListen {
 			continue
 		}
+		// Only dual-stack unspecified ([::]) listeners accept IPv4 loopback connections.
+		if !isIPv6Unspecified(row.LocalAddr) {
+			continue
+		}
 		lPort := htons16(uint16(row.LocalPort & 0xFFFF))
 		if _, exists := out[lPort]; !exists {
 			out[lPort] = row.OwningPID
 		}
 	}
 	return out
+}
+
+func isIPv6Unspecified(addr [16]byte) bool {
+	for _, b := range addr {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isIPv6LoopbackOrUnspecified(addr [16]byte) bool {
+	if isIPv6Unspecified(addr) {
+		return true
+	}
+	for i := 0; i < 15; i++ {
+		if addr[i] != 0 {
+			return false
+		}
+	}
+	return addr[15] == 1
+}
+
+func isIPv4LoopbackRaw(raw uint32) bool {
+	var b [4]byte
+	binary.NativeEndian.PutUint32(b[:], raw)
+	return b[0] == 127
 }
 
 func isWindowsSystemListenerExe(lowerName string) bool {
@@ -240,47 +274,65 @@ func isWindowsSystemListenerExe(lowerName string) bool {
 	}
 }
 
+func readHTTPStatusCode(addr, request string, timeout time.Duration) string {
+	conn, err := net.DialTimeout("tcp4", addr, timeout)
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write([]byte(request)); err != nil {
+		return ""
+	}
+	var httpResp [64]byte
+	hn, herr := conn.Read(httpResp[:])
+	if herr != nil || hn < 12 || !strings.HasPrefix(string(httpResp[:hn]), "HTTP/1.") {
+		return ""
+	}
+	firstLine := string(httpResp[:hn])
+	if idx := strings.IndexAny(firstLine, "\r\n"); idx >= 0 {
+		firstLine = firstLine[:idx]
+	}
+	fields := strings.Fields(firstLine)
+	if len(fields) < 2 {
+		return ""
+	}
+	return fields[1]
+}
+
 func probeLocalProxyProtocol(addr string) string {
 	const probeTimeout = 60 * time.Millisecond
 	conn, err := net.DialTimeout("tcp4", addr, probeTimeout)
 	if err != nil {
 		return ""
 	}
-	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(probeTimeout))
-	// Strict RFC 1928 SOCKS5 greeting: VER=5, NMETHODS=1, NOAUTH=0.
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-		return ""
-	}
+	// Strict RFC 1928 no-auth SOCKS5 greeting: VER=5, NMETHODS=1, NOAUTH=0.
+	_, wErr := conn.Write([]byte{0x05, 0x01, 0x00})
 	var resp [16]byte
-	n, err := conn.Read(resp[:])
-	if err == nil && n == 2 && resp[0] == 0x05 && (resp[1] == 0x00 || resp[1] == 0x02) {
+	var n int
+	var rErr error
+	if wErr == nil {
+		n, rErr = conn.Read(resp[:])
+	}
+	_ = conn.Close()
+	if wErr == nil && rErr == nil && n == 2 && resp[0] == 0x05 && resp[1] == 0x00 {
 		return "socks5"
 	}
-	// Test HTTP CONNECT proxy behavior: reject ordinary web/REST servers (400/401/403/404/405/501)
-	// and accept only real HTTP proxy status responses (200/407/502/503).
-	conn2, err2 := net.DialTimeout("tcp4", addr, probeTimeout)
-	if err2 != nil {
-		return ""
-	}
-	defer conn2.Close()
-	_ = conn2.SetDeadline(time.Now().Add(probeTimeout))
-	if _, err := conn2.Write([]byte("CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n")); err != nil {
-		return ""
-	}
-	var httpResp [64]byte
-	hn, herr := conn2.Read(httpResp[:])
-	if herr == nil && hn >= 12 && strings.HasPrefix(string(httpResp[:hn]), "HTTP/1.") {
-		firstLine := string(httpResp[:hn])
-		if idx := strings.IndexAny(firstLine, "\r\n"); idx >= 0 {
-			firstLine = firstLine[:idx]
-		}
-		fields := strings.Fields(firstLine)
-		if len(fields) >= 2 {
-			switch fields[1] {
-			case "200", "407", "502", "503":
-				return "http"
-			}
+	// Test HTTP CONNECT forward proxy behavior:
+	// - 200 / 407 are unambiguous HTTP proxy responses.
+	// - 502 / 503 can come from a real HTTP proxy rejecting 127.0.0.1:0 OR from a
+	//   local reverse proxy with a dead upstream; distinguish them by sending a
+	//   plain origin-form GET / (reverse proxies return 502/503 to GET / too,
+	//   whereas forward proxies reject origin-form requests with 400/404/405/501).
+	code := readHTTPStatusCode(addr, "CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n", probeTimeout)
+	switch code {
+	case "200", "407":
+		return "http"
+	case "502", "503":
+		getCode := readHTTPStatusCode(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", probeTimeout)
+		if getCode == "400" || getCode == "404" || getCode == "405" || getCode == "501" {
+			return "http"
 		}
 	}
 	return ""
@@ -414,6 +466,9 @@ func findTCP6ListenerPID(port uint16) (uint32, bool) {
 		if row.OwningPID == 0 || row.State != mibTCPStateListen {
 			continue
 		}
+		if !isIPv6LoopbackOrUnspecified(row.LocalAddr) {
+			continue
+		}
 		if htons16(uint16(row.LocalPort&0xFFFF)) == port {
 			return row.OwningPID, true
 		}
@@ -473,11 +528,14 @@ func findTCP4OwnerPID(localIP netip.Addr, localPort uint16, remoteIP netip.Addr,
 		if pid, ok := lookupTCPInSnapshot(snap, localIP, localPort, remoteIP, remotePort, listenOnly); ok {
 			return pid, true
 		}
+		if listenOnly {
+			// Fresh IPv4 listen snapshot missed: avoid rebuilding all 6 maps on every
+			// IPv6 dual-stack listener lookup.
+			return 0, false
+		}
 		// Fresh snapshot missed a brand-new outbound SYN: scan the pooled raw table
 		// directly with zero map allocations instead of rebuilding 6 hash maps.
-		if !listenOnly {
-			return scanTCP4OwnerPIDDirect(localIP, localPort, remoteIP, remotePort)
-		}
+		return scanTCP4OwnerPIDDirect(localIP, localPort, remoteIP, remotePort)
 	}
 	snap := refreshTCPTableSnapshot(nowNS)
 	return lookupTCPInSnapshot(snap, localIP, localPort, remoteIP, remotePort, listenOnly)
@@ -616,6 +674,7 @@ func refreshTCPTableSnapshot(callerNowNS int64) *tcpTableSnapshot {
 	rows := unsafe.Slice((*mibTCPRowOwnerPID)(unsafe.Pointer(&buf[4])), count)
 	prio4 := make(map[tcp4TupleKey]uint8, count)
 	prioLocal := make(map[ipPortKey]uint8, count)
+	listenLoopback := make(map[uint16]bool, 32)
 	for i := range rows {
 		row := &rows[i]
 		if row.OwningPID == 0 {
@@ -623,8 +682,14 @@ func refreshTCPTableSnapshot(callerNowNS int64) *tcpTableSnapshot {
 		}
 		lPort := htons16(uint16(row.LocalPort & 0xFFFF))
 		if row.State == mibTCPStateListen {
-			if _, exists := snap.byListenPort[lPort]; !exists {
+			isLoop := isIPv4LoopbackRaw(row.LocalAddr)
+			if row.LocalAddr != 0 && !isLoop {
+				// Ignore LAN/VPN-only binds when resolving local 127.0.0.1 listeners.
+				continue
+			}
+			if _, exists := snap.byListenPort[lPort]; !exists || (isLoop && !listenLoopback[lPort]) {
 				snap.byListenPort[lPort] = row.OwningPID
+				listenLoopback[lPort] = isLoop
 			}
 			continue
 		}
@@ -758,7 +823,16 @@ func resolveProcessInfo(pid uint32) ProcessInfo {
 
 	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return ProcessInfo{PID: pid}
+		// Cache inaccessible/elevated PIDs briefly so hot lookups don't hammer OpenProcess.
+		info := ProcessInfo{PID: pid}
+		pidCache.mu.Lock()
+		pidCache.entries[pid] = pidCacheEntry{
+			info:        info,
+			fastUntilNS: nowNS + int64(pidCacheFastTTL),
+			expiresNS:   nowNS + int64(pidCacheFastTTL),
+		}
+		pidCache.mu.Unlock()
+		return info
 	}
 	defer windows.CloseHandle(handle)
 

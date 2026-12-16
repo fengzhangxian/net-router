@@ -496,9 +496,13 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	logging.RememberSecret(settings.ControllerSecret)
 	settings.DefaultProxyGroup = strings.TrimSpace(settings.DefaultProxyGroup)
 	settings.ProfileOverrides = strings.TrimSpace(settings.ProfileOverrides)
+	// Clear retired proxy-client / path / data-dir fields so upgraded configs
+	// never carry stale unmounted paths that lock users out of saving Settings.
 	settings.FlClashExePath = ""
 	settings.ProxyClientID = ""
 	settings.GitHubMirrorPrefix = ""
+	settings.ProxyExecutablePath = ""
+	settings.ProxyDataDirectory = ""
 	settings.WifiAutoConnectSSID = strings.TrimSpace(settings.WifiAutoConnectSSID)
 	if skinByID(settings.UITheme).ID != settings.UITheme {
 		settings.UITheme = defaultSkinID

@@ -559,7 +559,7 @@ func (e *Engine) handleTUNForwardTCP(ctx context.Context, r *tcp.ForwarderReques
 		// Sniff TLS/HTTP payload when domain is unknown OR multiple domains share
 		// the same CDN IP (collided), including in direct-by-default mode when
 		// domain RouteRules exist (e.g. VPN / secondary NIC domain rules).
-		if (domain == "" || collided) && snap != nil && (!snap.DirectByDefault || len(snap.routeDomainIndex) > 0) && shouldSniffTCPFlow(dstIP, dstPort) {
+		if (domain == "" || collided) && snap != nil && ((!snap.DirectByDefault && hasProxyUpstream(snap)) || len(snap.routeDomainIndex) > 0) && shouldSniffTCPFlow(dstIP, dstPort) {
 			sniffed, wrappedConn, sniffErr := sniffTCPDomainChecked(clientConn, dstPort)
 			if sniffErr != nil {
 				return

@@ -437,6 +437,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	if a.topo.Draft.ProxyCoreDisabled != nil {
 		settings.ProxyCoreDisabled = *a.topo.Draft.ProxyCoreDisabled
 	}
+	settings.GatewayEnabled = a.gatewayEnabled && !settings.ProxyCoreDisabled
 
 	baseScheme := DesktopScheme{
 		Mode:          "split",
@@ -617,7 +618,11 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	effectiveScheme = effectiveSplitSchemeForGateways(effectiveScheme, snapshot, wiredDown, wifiDown)
 
 	gwHasUpstream := gwStats.Running && strings.TrimSpace(gwStats.UpstreamProxy) != ""
-	proxyEnabled := (!settings.ProxyCoreDisabled && env.ProxyState != EnvProxyNotInstalled) || gwStats.Running
+	if gwHasUpstream && !env.UseProxyCore {
+		env.UseProxyCore = true
+		refreshEnvStrategyLabels(&env)
+	}
+	proxyEnabled := !settings.ProxyCoreDisabled || settings.GatewayEnabled || gwStats.Running
 	proxyOnline := (proxyEnabled && !settings.GatewayEnabled && env.ProxyState == EnvProxyTunnelOnline) || gwHasUpstream
 	proxyActiveFlow := proxyEnabled && proxyOnline && effectiveMode != "wired"
 
@@ -647,7 +652,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		proxySyncWarning = ""
 	}
 	onlineProxyTUNs := 0
-	for _, cand := range listGatewayProxyTUNCandidates(a.engine.Store.Root, snapshot, settings) {
+	for _, cand := range a.cachedProxyTUNCandidates() {
 		if cand.Up {
 			onlineProxyTUNs++
 		}
@@ -827,11 +832,22 @@ func (a *App) BuildFlowGraph() FlowGraph {
 
 	// Collect active non-proxy VPN tunnels (Column 2).
 	proxyTunnelID := env.ProxyTunnel.Adapter.ID
+	proxyUsesNetRouterTUN := false
 	if proxyTunnelID == "" && gwStats.Running && strings.HasPrefix(gwStats.UpstreamProxy, "TUN:") {
 		tunName := strings.TrimPrefix(gwStats.UpstreamProxy, "TUN:")
 		for _, ad := range snapshot.Adapters {
 			if ad.Up && !isAnyNetRouterGatewayAdapter(ad) && strings.EqualFold(ad.Name, tunName) {
 				proxyTunnelID = ad.ID
+				break
+			}
+		}
+	}
+	if proxyTunnelID == "" && gwStats.Running {
+		luid := activeGatewayLUID(a.engine.Store.Root)
+		for _, ad := range snapshot.Adapters {
+			if ad.Up && isNetRouterGatewayAdapter(ad, luid) {
+				proxyTunnelID = ad.ID
+				proxyUsesNetRouterTUN = true
 				break
 			}
 		}
@@ -1085,9 +1101,11 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		nicBPSByNode[g.NICs[i].NodeID] = bps
 	}
 	// Subtract overlay tunnels carried on DirectNIC so VPN-only traffic lights up
-	// the VPN curve without falsely animating "系统直连".
+	// the VPN curve without falsely animating "系统直连". When ProxyTrafficBPS is
+	// sampled from NetRouter's own WinTUN (Tier-1 SOCKS5/HTTP mode), WinTUN carries
+	// BOTH direct and proxy packets, so subtracting it would zero out directBPS.
 	directOverlayBPS := totalVPNBPS
-	if proxyActiveFlow && g.ProxyUplinkNICID == g.DirectNICID {
+	if proxyActiveFlow && !proxyUsesNetRouterTUN && g.ProxyUplinkNICID == g.DirectNICID {
 		directOverlayBPS += g.ProxyTrafficBPS
 	}
 	directNICBPS := nicBPSByNode[topoNodeNICPref+g.DirectNICID]
@@ -1167,7 +1185,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	// Traffic so traffic entering the VPN tunnel is always visually connected on
 	// both sides with a smooth solid VPN curve (lighting up with pulses when live).
 	for _, vpn := range g.VPNs {
-		if vpnHasRuleGroup[vpn.NodeID] {
+		if vpnHasRuleGroup[vpn.NodeID] || vpn.IsProxyTUN {
 			continue
 		}
 		g.Edges = append(g.Edges, FlowEdge{
@@ -1215,10 +1233,14 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	}
 	for _, vpn := range g.VPNs {
 		if g.DirectNICID != "" {
+			edgeKind := "vpn"
+			if vpn.IsProxyTUN {
+				edgeKind = "proxy"
+			}
 			g.Edges = append(g.Edges, FlowEdge{
 				FromID:     vpn.NodeID,
 				ToID:       topoNodeNICPref + g.DirectNICID,
-				Kind:       "vpn",
+				Kind:       edgeKind,
 				Dashed:     false,
 				TrafficBPS: vpn.TrafficBPS,
 			})
@@ -1313,13 +1335,25 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 	anyTraffic := false
 	proxyActiveFlow := g.ProxyEnabled && g.ProxyOnline && g.EffectiveMode != "wired"
 	proxyTunnelID := g.Environment.ProxyTunnel.Adapter.ID
+	proxyUsesNetRouterTUN := false
+	if proxyTunnelID == "" && g.GatewayRunning && strings.HasPrefix(g.GatewayStats.UpstreamProxy, "TUN:") {
+		tunName := strings.TrimPrefix(g.GatewayStats.UpstreamProxy, "TUN:")
+		for _, ad := range a.snapshot.Adapters {
+			if ad.Up && !isAnyNetRouterGatewayAdapter(ad) && strings.EqualFold(ad.Name, tunName) {
+				proxyTunnelID = ad.ID
+				break
+			}
+		}
+	}
 	if proxyTunnelID == "" && g.GatewayRunning {
-		// In Tier-1 (SOCKS5/HTTP without external proxy TUN) or non-Fake-IP TUN
-		// modes, reflect NetRouter's own WinTUN adapter traffic for the pulse.
+		// In Tier-1 (SOCKS5/HTTP without external proxy TUN) mode, reflect
+		// NetRouter's own WinTUN adapter traffic for the pulse without subtracting
+		// its combined direct+proxy counters from DirectTrafficBPS.
 		luid := activeGatewayLUID(a.engine.Store.Root)
 		for _, ad := range a.snapshot.Adapters {
 			if ad.Up && isNetRouterGatewayAdapter(ad, luid) {
 				proxyTunnelID = ad.ID
+				proxyUsesNetRouterTUN = true
 				break
 			}
 		}
@@ -1359,7 +1393,7 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 		}
 	})
 	directOverlayBPS := totalVPNBPS
-	if proxyActiveFlow && g.ProxyUplinkNICID == g.DirectNICID {
+	if proxyActiveFlow && !proxyUsesNetRouterTUN && g.ProxyUplinkNICID == g.DirectNICID {
 		directOverlayBPS += g.ProxyTrafficBPS
 	}
 	directBPS := directNICBPS - directOverlayBPS*1.12

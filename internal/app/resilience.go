@@ -3,9 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
-	"strings"
-	"sync"
 	"time"
 )
 
@@ -54,63 +51,3 @@ func (p retryPolicy) do(ctx context.Context, fn func() error) error {
 	}
 	return last
 }
-
-type circuitBreaker struct {
-	mu          sync.Mutex
-	failures    int
-	threshold   int
-	cooldown    time.Duration
-	openedUntil time.Time
-	lastError   error
-}
-
-func newCircuitBreaker(threshold int, cooldown time.Duration) *circuitBreaker {
-	return &circuitBreaker{threshold: threshold, cooldown: cooldown}
-}
-
-func (b *circuitBreaker) allow() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if time.Now().Before(b.openedUntil) {
-		remaining := time.Until(b.openedUntil).Round(time.Second)
-		if b.lastError != nil {
-			return fmt.Errorf("控制器连续失败，%s 后重试（上次：%v）", remaining, b.lastError)
-		}
-		return fmt.Errorf("控制器连续失败，%s 后重试", remaining)
-	}
-	return nil
-}
-
-func (b *circuitBreaker) success() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.failures = 0
-	b.openedUntil = time.Time{}
-	b.lastError = nil
-}
-
-func (b *circuitBreaker) reset() {
-	b.success()
-}
-
-func (b *circuitBreaker) failure(err error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.failures++
-	b.lastError = err
-	if b.failures >= b.threshold {
-		b.openedUntil = time.Now().Add(b.cooldown)
-		b.failures = 0
-	}
-}
-
-func (b *circuitBreaker) lastErrorText() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.lastError == nil {
-		return ""
-	}
-	return strings.TrimSpace(b.lastError.Error())
-}
-
-var flClashCircuitBreaker = newCircuitBreaker(3, 30*time.Second)

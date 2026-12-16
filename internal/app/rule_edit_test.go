@@ -378,9 +378,8 @@ func TestRuleApplyFailureKeepsDraftAndRetrySucceeds(t *testing.T) {
 	base := a.ruleEditSession.Base.clone()
 	pending := a.RulePendingChanges()
 	a.ruleEditSync = func(forceFetch, forceReload bool) (ConfigurationSyncResult, error) {
-		// The sync ran but FlClash did not load the generated profile. This must
-		// be treated as a failed apply rather than "已生效".
-		return ConfigurationSyncResult{Generated: true, FlClashApplied: false}, nil
+		// Transparent gateway sync returns a real error when apply fails.
+		return ConfigurationSyncResult{}, errors.New("transparent gateway sync failed")
 	}
 	scope := a.BeginApplyStatus("rule", "应用规则变更")
 	a.busy = true

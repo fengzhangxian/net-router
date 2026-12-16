@@ -45,9 +45,10 @@ type dnsCacheEntry struct {
 }
 
 type dohClientKey struct {
-	id    string
-	index uint32
-	ip    netip.Addr
+	id       string
+	index    uint32
+	ip       netip.Addr
+	endpoint string
 }
 
 type dnsInflightCall struct {
@@ -973,8 +974,8 @@ func (r *DNSResolver) queryOneDirectServer(ctx context.Context, adapter AdapterB
 	}
 }
 
-func (r *DNSResolver) dohClientForAdapter(adapter AdapterBinding) *http.Client {
-	key := dohClientKey{id: adapter.ID, index: adapter.Index, ip: adapter.LocalIP}
+func (r *DNSResolver) dohClientForAdapter(adapter AdapterBinding, endpoint string) *http.Client {
+	key := dohClientKey{id: adapter.ID, index: adapter.Index, ip: adapter.LocalIP, endpoint: endpoint}
 	r.dohMu.RLock()
 	if c := r.dohClients[key]; c != nil {
 		r.dohMu.RUnlock()
@@ -1004,8 +1005,8 @@ func (r *DNSResolver) dohClientForAdapter(adapter AdapterBinding) *http.Client {
 	return c
 }
 
-func (r *DNSResolver) evictDoHClient(adapter AdapterBinding) {
-	key := dohClientKey{id: adapter.ID, index: adapter.Index, ip: adapter.LocalIP}
+func (r *DNSResolver) evictDoHClient(adapter AdapterBinding, endpoint string) {
+	key := dohClientKey{id: adapter.ID, index: adapter.Index, ip: adapter.LocalIP, endpoint: endpoint}
 	r.dohMu.Lock()
 	if c := r.dohClients[key]; c != nil {
 		c.CloseIdleConnections()
@@ -1021,11 +1022,11 @@ func (r *DNSResolver) exchangeBoundDoH(ctx context.Context, adapter AdapterBindi
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	client := r.dohClientForAdapter(adapter)
+	client := r.dohClientForAdapter(adapter, endpoint)
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			r.evictDoHClient(adapter)
+			r.evictDoHClient(adapter, endpoint)
 		}
 		return nil, err
 	}
@@ -1098,6 +1099,11 @@ func (r *DNSResolver) queryViaSOCKS5TCP(ctx context.Context, proxyAddr string, u
 		if err != nil {
 			cancel()
 			lastErr = err
+			// If the upstream proxy itself is unreachable (not a remote connect failure),
+			// don't waste retries dialing the same dead proxy for remaining DNS servers.
+			if !errors.Is(err, errProxyRemoteConnect) {
+				break
+			}
 			continue
 		}
 		resp, err := exchangeTCPDNSConn(attemptCtx, conn, wire)
@@ -1343,6 +1349,7 @@ func (r *DNSResolver) storeCache(key dnsCacheKey, wire []byte, ttl time.Duration
 	}
 	now := time.Now()
 	copied := append([]byte(nil), wire...)
+	lowercaseDNSQuestionQNAME(copied)
 	offsets := findDNSTTLOffsets(copied)
 	r.cacheMu.Lock()
 	if len(r.cache) >= maxDNSCacheItems {
@@ -1362,6 +1369,30 @@ func (r *DNSResolver) storeCache(key dnsCacheKey, wire []byte, ttl time.Duration
 		ttlOffsets: offsets,
 	}
 	r.cacheMu.Unlock()
+}
+
+func lowercaseDNSQuestionQNAME(wire []byte) {
+	if len(wire) < 13 || binary.BigEndian.Uint16(wire[4:6]) == 0 {
+		return
+	}
+	pos := 12
+	for pos < len(wire) {
+		l := int(wire[pos])
+		pos++
+		if l == 0 {
+			return
+		}
+		if l&0xC0 != 0 || pos+l > len(wire) {
+			return
+		}
+		for i := 0; i < l; i++ {
+			b := wire[pos+i]
+			if b >= 'A' && b <= 'Z' {
+				wire[pos+i] = b + ('a' - 'A')
+			}
+		}
+		pos += l
+	}
 }
 
 func isGatewayFakeIP(addr netip.Addr, extra []netip.Prefix) bool {

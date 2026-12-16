@@ -65,9 +65,12 @@ func renderDNSPresetOrArea(c *ui.Context, value *string, customFlag *bool, label
 		}
 	}
 	if *customFlag || (cur != "" && matchedLabel == "") {
-		ui.TextArea(c, value).
+		ta := ui.TextArea(c, value).
 			Placeholder(placeholder).
 			Height(68).FillWidth().Disabled(disabled)
+		if ta.Changed() || ta.Focused() {
+			*customFlag = true
+		}
 	}
 }
 

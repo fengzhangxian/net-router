@@ -143,9 +143,11 @@ func TestSettingsAdditionalDirectExclusionsValidation(t *testing.T) {
 	if err != nil || loaded.AdditionalDirectExclusions != "192.0.2.1/32\nexample.com\n2001:db8::1/128" {
 		t.Fatalf("roundtrip: %q %v", loaded.AdditionalDirectExclusions, err)
 	}
+	// Retired additionalDirectExclusions no longer blocks UI settings validation
+	// for upgraded configs because the legacy control was removed.
 	a := &App{appSettings: loaded, additionalDirectExclusions: "\ninvalid value", settingsBaselineSet: true}
-	if message := settingsIssueFor(a.settingsValidation(), "additionalDirectExclusions"); !strings.Contains(message, "第 2 行") {
-		t.Fatalf("UI validation: %q", message)
+	if message := settingsIssueFor(a.settingsValidation(), "additionalDirectExclusions"); message != "" {
+		t.Fatalf("retired additionalDirectExclusions unexpectedly blocked UI validation: %q", message)
 	}
 }
 

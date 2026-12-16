@@ -450,10 +450,13 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 				if ov, ok := a.topo.Draft.DomainModes[dom.ID]; ok {
 					effectiveMode = ov
 				}
-				isProxy := effectiveMode == "proxy"
+				targetDraft, hasTargetDraft := a.topo.Draft.DomainTargets[dom.ID]
+				isProxy := !hasTargetDraft && effectiveMode == "proxy"
 				ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
 					dotColor := blue
-					if isProxy {
+					if hasTargetDraft {
+						dotColor = topoFlowColor("vpn")
+					} else if isProxy {
 						dotColor = teal
 					}
 					ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
@@ -463,7 +466,15 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 							ui.Text(c, "重复").FontSize(fontCaption).TextColor(warning).SingleLine()
 						})
 					}
-					if graph.ProxyFeatureEnabled {
+					if hasTargetDraft {
+						targetLbl := a.topologyAdapterLabelByID(targetDraft.ID, fallbackText(targetDraft.Name, "定向出口"))
+						btn := ui.Button(c, targetLbl).Height(24).Radius(6).Shrink(0).Disabled(a.busy).
+							Background(dotColor.Alpha(0.16)).Border(1, dotColor.Alpha(0.4)).TextColor(dotColor).
+							Tooltip("已草稿定向至 " + targetLbl + "，点击改回直连")
+						btn.OnClick(func() {
+							a.topo.Draft.SetDomainMode(dom.ID, "direct")
+						})
+					} else if graph.ProxyFeatureEnabled {
 						label, next := "直连", "proxy"
 						if isProxy {
 							label, next = "代理", "direct"
@@ -533,10 +544,13 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 	}
 	if gwOn || graph.GatewayRunning {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-			ui.TextInput(c, &a.gatewayUpstreamProxy).
+			inp := ui.TextInput(c, &a.gatewayUpstreamProxy).
 				Label("上游代理地址").
 				Placeholder("留空自动走代理 TUN 网卡，如 127.0.0.1:7890 或 http://127.0.0.1:10809").
 				Grow(1).MinWidth(0)
+			if inp.Submitted() && !a.busy {
+				a.saveGatewayUpstreamProxy(a.gatewayUpstreamProxy)
+			}
 			ui.Button(c, "保存").Height(32).Padding(0, 12).Radius(8).Shrink(0).Disabled(a.busy).OnClick(func() {
 				a.saveGatewayUpstreamProxy(a.gatewayUpstreamProxy)
 			})
@@ -558,7 +572,11 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 				nrptText = "已生效 (127.0.0.53)"
 			}
 			drawerKV(c, "系统 DNS", nrptText)
-			drawerKV(c, "上游代理", fallbackText(st.UpstreamProxy, "未检测到（当前直连/VPN）"))
+			upstreamDisplay := strings.TrimSpace(st.UpstreamProxy)
+			if strings.HasPrefix(upstreamDisplay, "TUN:") {
+				upstreamDisplay = strings.TrimPrefix(upstreamDisplay, "TUN:") + " TUN"
+			}
+			drawerKV(c, "上游代理", fallbackText(upstreamDisplay, "未检测到（当前直连/VPN）"))
 			drawerKV(c, "实时统计", fmt.Sprintf("直连 %d · VPN %d · 代理 %d · DNS %d", st.TotalDirect, st.TotalVPN, st.TotalProxy, st.TotalDNS))
 		})
 	}

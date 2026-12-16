@@ -490,17 +490,6 @@ func (a *App) settingsValidation() []settingsIssue {
 	ttlWindow := proxyExeStatTTL
 	activeManagedDNSAddr := ""
 	var probeEpoch uint64
-	if !a.proxyCoreDisabled && a.managedDNS {
-		needTimedTTL = true
-		ttlWindow = managedDNSPortProbeTTL
-		probeEpoch = managedDNSPortProbeEpoch.Load()
-		if active, _, _, ok := activeManagedDNSPolicy(a.engine.Store.Root); ok {
-			activeManagedDNSAddr = active.ManagedDNS.ListenAddress
-		}
-	}
-	if !a.proxyCoreDisabled && strings.TrimSpace(a.proxyExecutablePath) != "" {
-		needTimedTTL = true
-	}
 	key := settingsValidationCacheKey{
 		proxyCoreDisabled:          a.proxyCoreDisabled,
 		gatewayUpstreamProxy:       a.gatewayUpstreamProxy,
@@ -547,22 +536,15 @@ func (a *App) settingsValidation() []settingsIssue {
 		}
 	}
 	if !a.proxyCoreDisabled {
-		if _, err := normalizeAdditionalDirectExclusions(a.additionalDirectExclusions); err != nil {
-			add("additionalDirectExclusions", "额外直连排除", err.Error())
-		}
-	}
-	if !a.proxyCoreDisabled {
 		if _, err := normalizeProxyTunnelSettings(AppSettings{
 			ProxyTunnelInterface: a.proxyTunnelInterface,
-			ProxyExecutablePath:  a.proxyExecutablePath,
-			ProxyExecutableName:  a.proxyExecutableName,
-			ProxyDataDirectory:   a.proxyDataDirectory,
 		}); err != nil {
-			add("proxyDiscovery", "代理隧道与程序", err.Error())
-		} else if path := strings.TrimSpace(a.proxyExecutablePath); path != "" {
-			if !proxyExecutableExists(path) {
-				add("proxyDiscovery", "代理隧道与程序", "指定的代理程序不存在："+filepath.Base(path))
-			}
+			add("proxyTunnelInterface", "默认代理 TUN 网卡", err.Error())
+		}
+		if _, err := normalizeProxyTunnelSettings(AppSettings{
+			ProxyExecutableName: a.proxyExecutableName,
+		}); err != nil {
+			add("proxyExecutableName", "额外防回环代理进程", err.Error())
 		}
 	}
 	checkName("wiredName", "主线路显示名称", a.wiredDisplayName)
@@ -580,10 +562,14 @@ func (a *App) settingsValidation() []settingsIssue {
 		}
 	}
 	if _, err := normalizeDiagnosticsSettings(AppSettings{
-		DiagnosticsDNSHost:  a.diagnosticsDNSHost,
+		DiagnosticsDNSHost: a.diagnosticsDNSHost,
+	}); err != nil {
+		add("diagnosticsDNSHost", "解析诊断域名", err.Error())
+	}
+	if _, err := normalizeDiagnosticsSettings(AppSettings{
 		DiagnosticsDelayURL: a.diagnosticsDelayURL,
 	}); err != nil {
-		add("diagnosticsTargets", "诊断目标", err.Error())
+		add("diagnosticsDelayURL", "延迟测试地址", err.Error())
 	}
 	a.settingsValCacheKey = key
 	a.settingsValCache = issues

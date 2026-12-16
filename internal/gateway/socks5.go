@@ -244,18 +244,28 @@ func OpenSOCKS5UDPBound(ctx context.Context, proxyAddr string, uplink AdapterBin
 	if scheme == "http" {
 		return nil, errors.New("http proxy does not support UDP associate")
 	}
+	if scheme == "" {
+		if cached, ok := bareProxyProtoCache.Load(hostPort); ok && cached == "http" {
+			return nil, errors.New("http proxy does not support UDP associate")
+		}
+	}
 	ctrl, err := dialUpstreamProxyTCP(ctx, hostPort, uplink)
 	if err != nil {
 		return nil, fmt.Errorf("dial upstream socks5 udp %s: %w", proxyAddr, err)
+	}
+	hsDeadline := time.Now().Add(350 * time.Millisecond)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(hsDeadline) {
+		hsDeadline = deadline
+	}
+	_ = ctrl.SetDeadline(hsDeadline)
+	if err = socks5Handshake(ctrl); err != nil {
+		ctrl.Close()
+		return nil, err
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = ctrl.SetDeadline(deadline)
 	} else {
 		_ = ctrl.SetDeadline(time.Now().Add(5 * time.Second))
-	}
-	if err = socks5Handshake(ctrl); err != nil {
-		ctrl.Close()
-		return nil, err
 	}
 	if err = socks5SendRequest(ctrl, socks5CmdUDPAssoc, "0.0.0.0", 0); err != nil {
 		ctrl.Close()

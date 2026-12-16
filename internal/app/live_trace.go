@@ -445,12 +445,24 @@ func traceLiveWithGateway(
 ) {
 	gwLUID := gwEng.TunnelLUID()
 	applyGatewayDecision := func(dec gateway.Decision) {
+		if dec.Action == gateway.ActionReject {
+			res.Line = "已拦截（目标离线）"
+			res.ProxyGroup = ""
+			res.Adapter = ""
+			res.Matched = "透明网关：" + dec.MatchedRule
+			res.Steps = append(res.Steps, fmt.Sprintf("透明网关分流：%s → 拦截（%s）", dec.MatchedRule, fallbackText(dec.Reason, "目标线路离线")))
+			return
+		}
 		if dec.Action == gateway.ActionProxy {
 			res.Line = "代理"
-			res.ProxyGroup = fallbackText(dec.UpstreamProxy, "上游代理")
-			res.Adapter = fallbackText(dec.Adapter.Name, dec.UpstreamProxy)
+			upstreamLabel := dec.UpstreamProxy
+			if upstreamLabel == "" && dec.ProxyTUNAdapter.Valid() {
+				upstreamLabel = dec.ProxyTUNAdapter.Name + " TUN"
+			}
+			res.ProxyGroup = fallbackText(upstreamLabel, "上游代理")
+			res.Adapter = fallbackText(dec.Adapter.Name, upstreamLabel)
 			res.Matched = "透明网关：" + dec.MatchedRule
-			res.Steps = append(res.Steps, fmt.Sprintf("透明网关分流：%s → 上游代理 %s（经 %s）", dec.MatchedRule, fallbackText(dec.UpstreamProxy, "自动"), fallbackText(dec.Adapter.Name, "默认网卡")))
+			res.Steps = append(res.Steps, fmt.Sprintf("透明网关分流：%s → 上游代理 %s（经 %s）", dec.MatchedRule, fallbackText(upstreamLabel, "自动"), fallbackText(dec.Adapter.Name, "默认网卡")))
 			if isDirectExpectation(res.ExpectedLine) {
 				res.Diverged = true
 				res.DivergeReason = fmt.Sprintf("透明网关实际转发至上游代理（%s），与预期 %s 不一致", dec.MatchedRule, fallbackText(res.ExpectedAdapter, "直连"))

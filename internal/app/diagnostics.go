@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"net-router/internal/gateway"
 	"net-router/internal/network"
 )
 
@@ -568,14 +569,8 @@ func (a *App) runSpeedProbe() {
 		if !settings.ProxyCoreDisabled {
 			rawUpstream := strings.TrimSpace(settings.GatewayUpstreamProxy)
 			if rawUpstream != "" {
-				proxyURLStr := rawUpstream
-				if !strings.Contains(proxyURLStr, "://") {
-					proxyURLStr = "http://" + proxyURLStr
-				}
-				if parsedURL, parseErr := url.Parse(proxyURLStr); parseErr == nil && parsedURL.Host != "" {
-					includeProxy = true
-					proxy = probeDownloadWithProxy(ctx, target, 5*1024*1024, parsedURL)
-				}
+				includeProxy = true
+				proxy = probeDownloadViaUpstreamProxy(ctx, target, 5*1024*1024, rawUpstream)
 			}
 		}
 		finish := func() {
@@ -604,6 +599,60 @@ func (a *App) runSpeedProbe() {
 	}()
 }
 
+func probeDownloadViaUpstreamProxy(ctx context.Context, rawURL string, maxBytes int64, upstreamAddr string) SpeedProbe {
+	probe := SpeedProbe{URL: rawURL}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" {
+		probe.Error = "测速地址无效"
+		return probe
+	}
+	transport := &http.Transport{
+		DialContext: func(dCtx context.Context, _, addr string) (net.Conn, error) {
+			host, portStr, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return nil, splitErr
+			}
+			port, pErr := net.LookupPort("tcp", portStr)
+			if pErr != nil || port <= 0 || port > 65535 {
+				return nil, fmt.Errorf("invalid port %q", portStr)
+			}
+			return gateway.DialUpstreamProxyTCPBound(dCtx, upstreamAddr, gateway.AdapterBinding{}, host, uint16(port))
+		},
+		ForceAttemptHTTP2: false,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		probe.Error = err.Error()
+		return probe
+	}
+	req.Header.Set("User-Agent", "NetRouter-Diagnostics/1.0")
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		probe.Error = err.Error()
+		return probe
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		probe.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return probe
+	}
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxBytes))
+	elapsed := time.Since(start)
+	if err != nil && n == 0 {
+		probe.Error = err.Error()
+		return probe
+	}
+	probe.Bytes = n
+	probe.Elapsed = elapsed.Round(time.Millisecond).String()
+	if elapsed > 0 {
+		probe.BytesPerS = float64(n) / elapsed.Seconds()
+	}
+	return probe
+}
+
 func speedProbeItem(name string, probe SpeedProbe, proxyDisabled bool) DiagnosticItem {
 	if probe.Error != "" {
 		return DiagnosticItem{Name: name, Status: "warn", Detail: probe.Error}
@@ -616,10 +665,10 @@ func speedProbeItem(name string, probe SpeedProbe, proxyDisabled bool) Diagnosti
 		if proxyDisabled {
 			detail += "（系统路由直连）"
 		} else {
-			detail += "（无显式 HTTP 代理；系统路由可能仍经过 TUN）"
+			detail += "（经透明网关/系统路由）"
 		}
 	} else {
-		detail += "（通过控制器当前 mixed-port）"
+		detail += "（直连已配置上游代理）"
 	}
 	return DiagnosticItem{Name: name, Status: "ok", Detail: detail}
 }

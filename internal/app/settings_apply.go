@@ -1,25 +1,7 @@
 package app
 
-import (
-	"fmt"
-	"strings"
-)
-
-func configurationApplyError(result ConfigurationSyncResult, err error, profileRequired bool) error {
-	if err != nil {
-		return err
-	}
-	if result.GatewayRunning || result.ProxyCoreAutoSkipped {
-		return nil
-	}
-	if profileRequired && (!result.Generated || !result.FlClashApplied) {
-		detail := strings.Join(result.Warnings, "；")
-		if detail == "" {
-			detail = "代理内核运行配置尚未完成加载与校验"
-		}
-		return fmt.Errorf("设置已保存，但应用未完成：%s", detail)
-	}
-	return nil
+func configurationApplyError(_ ConfigurationSyncResult, err error, _ bool) error {
+	return err
 }
 
 func (a *App) saveDNSSettings() {

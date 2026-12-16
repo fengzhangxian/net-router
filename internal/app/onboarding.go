@@ -794,8 +794,8 @@ func (a *App) onboardingStepModeBody(c *ui.Context) {
 		)
 		proxyHint := "推荐 · 允许代理软件保持 TUN 开启"
 		proxyColor := blue
-		if a.envProbe.ExecutablePath != "" || a.envProbe.ControllerOK {
-			proxyHint = "检测到本机已安装代理程序 · 零侵入透明接管"
+		if len(a.detectedProxyListeners) > 0 || len(a.cachedProxyTUNCandidates()) > 0 {
+			proxyHint = "检测到本机代理 · 透明网关自动接管"
 		}
 		a.onboardingModeOptionCard(
 			c,

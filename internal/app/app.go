@@ -186,6 +186,12 @@ type App struct {
 	proxyTunnelCacheIface       string
 	proxyTunnelCacheFakeIPs     []string
 	proxyTunnelCache            ProxyTunnelResolution
+	proxyTUNCandCacheAt         time.Time
+	proxyTUNCandCacheSnapKey    uint64
+	proxyTUNCandCacheIface      string
+	proxyTUNCandCacheFakeIPs    []string
+	proxyTUNCandCacheValid      bool
+	proxyTUNCandCache           []network.Adapter
 	profileOverridesCacheInput      string
 	profileOverridesCacheValid      bool
 	profileOverridesCacheErr        error
@@ -956,6 +962,13 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	if settings.DNS != nil {
 		a.dnsSettings = *settings.DNS
 	}
+	a.customWifiInput = false
+	a.customUpstreamInput = false
+	a.customDirectDNSInput = false
+	a.customProxyDNSInput = false
+	a.customDiagHostInput = false
+	a.customDiagDelayInput = false
+	a.customProxyExeInput = false
 }
 
 func (a *App) adapterCustomName(id string) string {
@@ -1877,7 +1890,20 @@ func (a *App) saveAppSettings() {
 			return err
 		}
 		a.postUI(func() {
+			baseDNS := defaultDNSSettings()
+			if a.settingsBaseline.DNS != nil {
+				baseDNS = *a.settingsBaseline.DNS
+			}
+			keepDNS := a.dnsSettings != baseDNS
+			prevDNS := a.dnsSettings
+			prevCustomDirectDNS := a.customDirectDNSInput
+			prevCustomProxyDNS := a.customProxyDNSInput
 			a.applyAppSettings(saved)
+			if keepDNS {
+				a.dnsSettings = prevDNS
+				a.customDirectDNSInput = prevCustomDirectDNS
+				a.customProxyDNSInput = prevCustomProxyDNS
+			}
 			if refreshedProbe != nil {
 				a.envProbe = *refreshedProbe
 			}
@@ -1959,6 +1985,25 @@ func (a *App) cachedProxyTunnel() ProxyTunnelResolution {
 	a.proxyTunnelCacheAt = time.Now()
 	a.proxyTunnelCache = resolved
 	return resolved
+}
+
+func (a *App) cachedProxyTUNCandidates() []network.Adapter {
+	snapKey := a.snapshotCacheKey()
+	if a.proxyTUNCandCacheValid &&
+		a.proxyTUNCandCacheSnapKey == snapKey &&
+		a.proxyTUNCandCacheIface == a.appSettings.ProxyTunnelInterface &&
+		stringSlicesEqual(a.proxyTUNCandCacheFakeIPs, a.appSettings.FakeIPRanges) &&
+		time.Since(a.proxyTUNCandCacheAt) < 500*time.Millisecond {
+		return a.proxyTUNCandCache
+	}
+	candidates := listGatewayProxyTUNCandidates(a.engine.Store.Root, a.snapshot, a.appSettings)
+	a.proxyTUNCandCacheValid = true
+	a.proxyTUNCandCacheSnapKey = snapKey
+	a.proxyTUNCandCacheIface = a.appSettings.ProxyTunnelInterface
+	a.proxyTUNCandCacheFakeIPs = append([]string(nil), a.appSettings.FakeIPRanges...)
+	a.proxyTUNCandCacheAt = time.Now()
+	a.proxyTUNCandCache = candidates
+	return candidates
 }
 
 func (a *App) refreshTopology() {
@@ -2134,7 +2179,23 @@ func (a *App) setGatewayEnabled(enabled bool) {
 		a.status = "保存透明网关设置失败：" + err.Error()
 		return
 	}
-	a.applyAppSettings(saved)
+	a.appSettings.GatewayEnabled = saved.GatewayEnabled
+	a.appSettings.ProxyCoreDisabled = saved.ProxyCoreDisabled
+	a.appSettings.AutoUpdateSubscription = saved.AutoUpdateSubscription
+	a.appSettings.ManagedDNS.Enabled = saved.ManagedDNS.Enabled
+	a.gatewayEnabled = saved.GatewayEnabled
+	a.proxyCoreDisabled = saved.ProxyCoreDisabled
+	if a.settingsBaselineSet {
+		a.settingsBaseline.GatewayEnabled = saved.GatewayEnabled
+		a.settingsBaseline.ProxyCoreDisabled = saved.ProxyCoreDisabled
+		a.settingsBaseline.AutoUpdateSubscription = saved.AutoUpdateSubscription
+		a.settingsBaseline.ManagedDNS.Enabled = saved.ManagedDNS.Enabled
+	} else {
+		a.applyAppSettings(saved)
+	}
+	if a.tray != nil && a.trayMenuProxyDisabled != a.proxyCoreDisabled {
+		a.syncStartupMenu()
+	}
 	invalidateProxyEnvProbeCache()
 	if strings.TrimSpace(a.topo.TraceInput) != "" {
 		a.topo.TraceLastInput = ""
@@ -2201,7 +2262,14 @@ func (a *App) saveGatewayUpstreamProxy(raw string) {
 		a.status = "保存上游代理地址失败：" + saveErr.Error()
 		return
 	}
-	a.applyAppSettings(saved)
+	a.appSettings.GatewayUpstreamProxy = saved.GatewayUpstreamProxy
+	a.gatewayUpstreamProxy = saved.GatewayUpstreamProxy
+	a.customUpstreamInput = false
+	if a.settingsBaselineSet {
+		a.settingsBaseline.GatewayUpstreamProxy = saved.GatewayUpstreamProxy
+	} else {
+		a.applyAppSettings(saved)
+	}
 	a.status = "已保存透明网关上游代理地址"
 	if saved.GatewayEnabled {
 		mode := "split"
@@ -2372,9 +2440,8 @@ func (a *App) applyMode(mode string) {
 			if !hasUsableLine(snapshot, scheme) {
 				return errors.New("暂无可用网络：请连接有线或 Wi-Fi 后重试")
 			}
-			// Manual apply explicitly requests recovery: clear stale breaker,
-			// cached outage flags, and idle DoH sockets pinned to previous egress.
-			flClashCircuitBreaker.reset()
+			// Manual apply explicitly requests recovery: clear stale cached
+			// outage flags and idle DoH sockets pinned to previous egress.
 			resetManagedDoHConnections()
 			a.lineGateways.reset()
 			effective.Mode, _ = a.resolveEffectiveMode(effective, snapshot, settings)
@@ -2904,6 +2971,7 @@ func (a *App) startRouteWatch() {
 		lastUIFingerprint := ""
 		nextWifiAttempt := time.Time{}
 		nextProxyAttempt := time.Time{}
+		nextProxyListenerScan := time.Now().Add(15 * time.Second)
 		lastInspection := time.Time{}
 		stopCh := a.stopCh
 		for {
@@ -2943,10 +3011,22 @@ func (a *App) startRouteWatch() {
 			if woke {
 				// 睡眠恢复后清空休眠前网关探测状态并立即重试连接。
 				a.lineGateways.reset()
-				flClashCircuitBreaker.reset()
 				resetManagedDoHConnections()
 				nextWifiAttempt = time.Time{}
 				nextProxyAttempt = time.Time{}
+				nextProxyListenerScan = time.Time{}
+			}
+			// Periodically refresh local SOCKS5/HTTP proxy listener discovery
+			// outside networkRunner so newly started proxy apps appear in
+			// Settings dropdowns without restarting Net Router.
+			if a.win != nil && now.After(nextProxyListenerScan) {
+				nextProxyListenerScan = now.Add(15 * time.Second)
+				discovered := gateway.DiscoverLocalProxyListeners(nil)
+				a.postUI(func() {
+					if !localProxyListenersEqual(a.detectedProxyListeners, discovered) {
+						a.detectedProxyListeners = discovered
+					}
+				})
 			}
 			// Run slow ARP and upstream probes outside networkRunner so user
 			// actions and route updates are never stalled behind probe timeouts.
@@ -2964,7 +3044,6 @@ func (a *App) startRouteWatch() {
 				}
 			}
 			if gatewayChanged {
-				flClashCircuitBreaker.reset()
 				resetManagedDoHConnections()
 			}
 			if gatewayOnly && !gatewayChanged && !woke {
@@ -3128,7 +3207,6 @@ func (a *App) startRouteWatch() {
 							return nil
 						}
 						if modeChanged || gatewayChanged {
-							flClashCircuitBreaker.reset()
 							resetManagedDoHConnections()
 						}
 						dnsStale := !settings.GatewayEnabled && tunnelOnline && (desiredMode == "split" || desiredMode == "wifi") && a.ruleDomainDNSStale()
@@ -3309,34 +3387,16 @@ func (a *App) startRouteWatch() {
 	}()
 }
 
-func (a *App) startTopologyWatch() {
-	a.topologyWatchMu.Lock()
-	if a.topologyWatch {
-		a.topologyWatchMu.Unlock()
-		return
+func localProxyListenersEqual(a, b []gateway.LocalProxyListener) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	a.topologyWatch = true
-	a.topologyWatchMu.Unlock()
-	go func() {
-		ticker := time.NewTicker(4 * time.Second)
-		defer ticker.Stop()
-		stopCh := a.stopCh
-		for {
-			select {
-			case <-stopCh:
-				return
-			case <-ticker.C:
-				if a.win == nil || a.activePage.Load() != pageDiagnostics {
-					continue
-				}
-				a.win.Update(func() {
-					if a.page == pageDiagnostics && !a.proxyCoreDisabled && !a.gatewayEnabled && a.proxyTunnelUp() && !a.topologyRefreshing && !a.busy {
-						a.refreshTopology()
-					}
-				})
-			}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
 		}
-	}()
+	}
+	return true
 }
 
 func subscriptionUpdateDue(_ DesktopScheme, _ AppSettings) bool {

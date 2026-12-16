@@ -633,8 +633,10 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 	} else if graph.ProxyEnabled && !graph.ProxyOnline && graph.EffectiveMode != "wired" {
 		if graph.GatewayRunning {
 			noteText = "未检测到代理"
+		} else if graph.GatewayEnabled {
+			noteText = "透明网关未运行"
 		} else {
-			noteText = "待开启代理 TUN"
+			noteText = "未检测到代理"
 		}
 	}
 	bw, bc := a.topoNodeBorder(topoNodeDefault, graph, false, accent)
@@ -887,6 +889,8 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 	accent := topoFlowColor("proxy")
 	if !graph.ProxyEnabled {
 		accent = muted
+	} else if graph.GatewayEnabled && !graph.GatewayRunning && graph.GatewayStats.LastError != "" {
+		accent = danger
 	} else if !graph.ProxyOnline || graph.ProxySyncWarning != "" {
 		accent = warning
 	}
@@ -987,19 +991,23 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 						if graph.MultiProxyTUNCount > 1 && strings.TrimSpace(a.appSettings.ProxyTunnelInterface) == "" {
 							gwDetail += " · 检测到多个代理 TUN"
 						}
-						ui.Text(c, gwDetail).FontSize(fontCaption).TextColor(muted).SingleLine()
+						ui.Text(c, gwDetail).FontSize(fontCaption).TextColor(muted).MinWidth(0).SingleLine().Tooltip(gwDetail)
 					} else if !graph.ProxyOnline {
-						ui.Text(c, "开启虚拟网卡后自动接管").FontSize(fontCaption).TextColor(muted).SingleLine()
+						if graph.GatewayEnabled && graph.GatewayStats.LastError != "" {
+							ui.Text(c, graph.GatewayStats.LastError).FontSize(fontCaption).TextColor(danger).MinWidth(0).SingleLine().Tooltip(graph.GatewayStats.LastError)
+						} else {
+							ui.Text(c, "待启动透明网关").FontSize(fontCaption).TextColor(muted).MinWidth(0).SingleLine()
+						}
 					} else if graph.ProxySyncWarning != "" {
 						liveOut := a.displayAdapterName(fallbackText(graph.ProxyLiveInterface, graph.ProxyUplinkName))
 						detail := fmt.Sprintf("实际出口：%s · 规则 %d/%d", liveOut, graph.ProxyLiveRules, graph.ProxyExpectedRules)
-						ui.Text(c, detail).FontSize(fontCaption).TextColor(warning).SingleLine().Tooltip(graph.ProxySyncWarning)
+						ui.Text(c, detail).FontSize(fontCaption).TextColor(warning).MinWidth(0).SingleLine().Tooltip(graph.ProxySyncWarning)
 					} else if graph.ProxyUplinkName != "" {
 						uplinkText := "出口：" + graph.ProxyUplinkName
 						if graph.WifiAutoFailover {
 							uplinkText += "（自动切回）"
 						}
-						ui.Text(c, uplinkText).FontSize(fontCaption).TextColor(muted).SingleLine()
+						ui.Text(c, uplinkText).FontSize(fontCaption).TextColor(muted).MinWidth(0).SingleLine().Tooltip(uplinkText)
 					}
 				}
 			})
@@ -1317,8 +1325,18 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 					}
 				}
 			case payload.Kind == topoDragProxy:
+				if !nic.Up {
+					a.status = nic.DisplayName + " 已断开，请选择在线网卡作为代理出口"
+					break
+				}
 				a.topo.Draft.SetProxyUplinkNIC(nic.ID)
 				a.status = fmt.Sprintf("草稿：代理出站改为 %s，点击「应用变更」生效", nic.DisplayName)
+			case payload.Kind == topoDragProgram:
+				a.topo.Draft.SetProgramTarget(payload.ID, nic.ID, nic.Name)
+				a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, nic.DisplayName)
+			case payload.Kind == topoDragDomain:
+				a.topo.Draft.SetDomainTarget(payload.ID, nic.ID, nic.Name)
+				a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, nic.DisplayName)
 			case payload.Kind == topoDragRoute:
 				a.topo.Draft.SetRouteRuleTarget(payload.ID, nic.ID, nic.Name)
 				a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, nic.DisplayName)
@@ -1341,8 +1359,16 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 					dropHint = "松手设为优先主出口"
 				}
 			case payload.Kind == topoDragProxy:
+				if nic.Up {
+					dropOver = true
+					dropHint = "松手将代理出口绑定到此网卡"
+				}
+			case payload.Kind == topoDragProgram:
 				dropOver = true
-				dropHint = "松手将代理出口绑定到此网卡"
+				dropHint = "松手将该程序定向到此网卡"
+			case payload.Kind == topoDragDomain:
+				dropOver = true
+				dropHint = "松手将该域名定向到此网卡"
 			case payload.Kind == topoDragRoute:
 				dropOver = true
 				dropHint = "松手将该规则路由到此网卡"

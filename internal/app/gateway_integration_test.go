@@ -469,3 +469,84 @@ func TestGatewayTopologyNoBuiltInProxyWhenNoneRunning(t *testing.T) {
 		t.Fatalf("expected default traffic edge to point to %s when no upstream proxy is running, edges=%+v", topoNodeDirect, g.Edges)
 	}
 }
+
+// TestPrivateSlash30ProxyTUNWithOnLinkRouteNotMisclassifiedAsVPN verifies P0 #1:
+// Windows automatically inserts an on-link connected route (172.19.0.0/30, NextHop 0.0.0.0)
+// on private-range proxy TUN adapters (sing-box / Mihomo / v2rayN). That connected subnet
+// must NOT trigger adapterPushesPrivateSubnets, whereas a real corporate VPN pushing
+// routed private subnets (e.g. 10.80.0.0/16 via 10.8.0.1) MUST still be classified as VPN.
+func TestPrivateSlash30ProxyTUNWithOnLinkRouteNotMisclassifiedAsVPN(t *testing.T) {
+	proxyTUN := network.Adapter{
+		ID: "{PROXY-TUN}", Name: "MetaTUN", Kind: "Virtual", Tunnel: true, IfType: 53, Up: true,
+		Index: 41, LUID: 4100, Addresses: []string{"172.19.0.1/30"},
+	}
+	corpVPN := network.Adapter{
+		ID: "{CORP-VPN}", Name: "CorpVPN", Kind: "Virtual", Tunnel: true, IfType: 53, Up: true,
+		Index: 42, LUID: 4200, Addresses: []string{"10.8.0.5/24"},
+	}
+	snap := network.Snapshot{
+		Adapters: []network.Adapter{
+			{ID: "{ETH}", Name: "Ethernet", Kind: "Ethernet", Up: true, Index: 10, Addresses: []string{"192.168.1.10/24"}},
+			proxyTUN,
+			corpVPN,
+		},
+		Routes: []network.Route{
+			{InterfaceID: "{ETH}", Prefix: "0.0.0.0/0", NextHop: "192.168.1.1", Metric: 25},
+			// Windows auto-generated on-link connected + host + broadcast routes on 172.19.0.1/30:
+			{InterfaceID: proxyTUN.ID, Prefix: "0.0.0.0/0", NextHop: "172.19.0.2", Metric: 0},
+			{InterfaceID: proxyTUN.ID, Prefix: "172.19.0.0/30", NextHop: "0.0.0.0", Metric: 0},
+			{InterfaceID: proxyTUN.ID, Prefix: "172.19.0.1/32", NextHop: "0.0.0.0", Metric: 0},
+			{InterfaceID: proxyTUN.ID, Prefix: "172.19.0.3/32", NextHop: "0.0.0.0", Metric: 0},
+			// Corporate VPN pushed private subnet via gateway NextHop:
+			{InterfaceID: corpVPN.ID, Prefix: "10.8.0.0/24", NextHop: "0.0.0.0", Metric: 0},
+			{InterfaceID: corpVPN.ID, Prefix: "10.80.0.0/16", NextHop: "10.8.0.1", Metric: 5},
+		},
+	}
+	settings := defaultAppSettings()
+	settings.GatewayEnabled = true
+	settings.ProxyCoreDisabled = false
+
+	if adapterPushesPrivateSubnets(snap, proxyTUN) {
+		t.Fatal("private /30 proxy TUN with Windows on-link routes was falsely flagged as corporate VPN")
+	}
+	if !isCandidateProxyTUN("", snap, settings, proxyTUN) {
+		t.Fatal("private /30 proxy TUN was NOT recognized as a Tier-2 Proxy TUN candidate")
+	}
+	if !adapterPushesPrivateSubnets(snap, corpVPN) {
+		t.Fatal("corporate VPN pushing 10.80.0.0/16 was NOT recognized as pushing private subnets")
+	}
+	if isCandidateProxyTUN("", snap, settings, corpVPN) {
+		t.Fatal("corporate VPN was falsely recognized as a Tier-2 Proxy TUN candidate")
+	}
+}
+
+// TestGatewayToggleAndUpstreamSavePreserveDirtySettings verifies UI P1 #6:
+// toggling transparent gateway or saving upstream proxy must not clobber
+// unsaved edits on other Settings tabs.
+func TestGatewayToggleAndUpstreamSavePreserveDirtySettings(t *testing.T) {
+	root := t.TempDir()
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: root}})
+	a.snapshot = fixture()
+	initial := defaultAppSettings()
+	initial.GatewayEnabled = true
+	initial.ProxyCoreDisabled = false
+	if err := a.appSettingsStore.Save(initial); err != nil {
+		t.Fatal(err)
+	}
+	a.applyAppSettings(initial)
+
+	// Simulate unsaved user edits on General + Network tabs.
+	a.wiredDisplayName = "未保存的办公网口"
+	a.dnsSettings.DirectServers = "https://223.5.5.5/dns-query"
+
+	a.saveGatewayUpstreamProxy("127.0.0.1:7890")
+	if a.wiredDisplayName != "未保存的办公网口" {
+		t.Fatalf("saveGatewayUpstreamProxy wiped unsaved wiredDisplayName: got %q", a.wiredDisplayName)
+	}
+	if a.dnsSettings.DirectServers != "https://223.5.5.5/dns-query" {
+		t.Fatalf("saveGatewayUpstreamProxy wiped unsaved DNS settings: got %q", a.dnsSettings.DirectServers)
+	}
+	if a.gatewayUpstreamProxy != "127.0.0.1:7890" {
+		t.Fatalf("gatewayUpstreamProxy = %q, want 127.0.0.1:7890", a.gatewayUpstreamProxy)
+	}
+}

@@ -1,16 +1,19 @@
 package app
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
 
-func TestApplyResultDoesNotReportSuccessForFailedRuntime(t *testing.T) {
-	if configurationApplyError(ConfigurationSyncResult{Generated: true, Warnings: []string{"controller timeout"}}, nil, true) == nil {
-		t.Fatal("failed apply reported success")
+func TestApplyResultPropagatesRealErrorsWithoutLegacyFlClashFalseFailure(t *testing.T) {
+	if err := configurationApplyError(ConfigurationSyncResult{}, errors.New("gateway route failed"), true); err == nil {
+		t.Fatal("real apply error was swallowed")
 	}
-	if err := configurationApplyError(ConfigurationSyncResult{Generated: true, FlClashApplied: true}, nil, true); err != nil {
-		t.Fatal(err)
+	// Under transparent-gateway architecture, Generated/FlClashApplied are legacy
+	// no-ops and must not cause rule edits or unelevated imports to roll back.
+	if err := configurationApplyError(ConfigurationSyncResult{}, nil, true); err != nil {
+		t.Fatalf("nil err with legacy zero flags unexpectedly failed: %v", err)
 	}
 	if err := configurationApplyError(ConfigurationSyncResult{}, nil, false); err != nil {
 		t.Fatal("route-only plan rejected", err)

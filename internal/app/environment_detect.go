@@ -340,6 +340,15 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 		env.ProxyDetail = "纯系统路由"
 	}
 
+	refreshEnvStrategyLabels(&env)
+	return env
+}
+
+// refreshEnvStrategyLabels computes TopologyLabel, StrategyCode, and StrategyTitle
+// from env.Topology, env.PhysicalCount, env.PrimaryActive, env.SecondaryActive,
+// and env.UseProxyCore so live transparent-gateway state can promote UseProxyCore
+// without duplicating strategy wording.
+func refreshEnvStrategyLabels(env *NetworkEnvironment) {
 	switch env.Topology {
 	case EnvTopologyDualNIC:
 		if env.PhysicalCount >= 3 {
@@ -381,8 +390,6 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 		env.StrategyCode = "offline"
 		env.StrategyTitle = "等待网络连接"
 	}
-
-	return env
 }
 
 func invalidateProxyEnvProbeCache() {}

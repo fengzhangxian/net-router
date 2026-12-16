@@ -219,6 +219,31 @@ func (e *Engine) RepairRoutes() error {
 	return nil
 }
 
+// RetryNRPT attempts to enable NRPT when the gateway is running but NRPT was
+// skipped at startup (e.g. a temporary port-53 conflict cleared later).
+func (e *Engine) RetryNRPT() {
+	e.mu.Lock()
+	running := e.running
+	cfg := e.cfg
+	nrptActive := e.nrptActive
+	e.mu.Unlock()
+	if !running || !cfg.EnableNRPT || nrptActive {
+		return
+	}
+	if probeLoopbackDNSReachable(cfg.NRPTDNSIP) != nil {
+		return
+	}
+	if err := InstallNRPT(cfg.NRPTDNSIP); err == nil {
+		e.mu.Lock()
+		e.nrptActive = true
+		e.lastError = ""
+		e.mu.Unlock()
+		if cfg.LogFunc != nil {
+			cfg.LogFunc("NRPT 策略已自动恢复激活")
+		}
+	}
+}
+
 // Stop removes the NRPT policy, closes the WinTUN adapter (immediately purging
 // /1 routes), and shuts down the loopback DNS server.
 func (e *Engine) Stop() {
@@ -351,8 +376,16 @@ func (e *Engine) isDynamicProxyPID(port uint16, pid uint32) bool {
 	packed := e.dynProxyPacked.Load()
 	cachedPort := uint16(packed >> 32)
 	cachedPID := uint32(packed)
-	if cachedPort == port && nowNS-e.dynProxyCheckedNS.Load() < int64(2*time.Second) {
-		return cachedPID != 0 && cachedPID == pid
+	if cachedPort == port {
+		ttl := int64(2 * time.Second)
+		if cachedPID == 0 || cachedPID != pid {
+			// Re-verify quickly when a non-matching PID appears so restarted elevated
+			// proxy processes recover anti-loop exemption within ~250ms.
+			ttl = int64(250 * time.Millisecond)
+		}
+		if nowNS-e.dynProxyCheckedNS.Load() < ttl {
+			return cachedPID != 0 && cachedPID == pid
+		}
 	}
 	if !e.dynProxyRefreshing.CompareAndSwap(false, true) {
 		return cachedPort == port && cachedPID != 0 && cachedPID == pid

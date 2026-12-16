@@ -759,12 +759,19 @@ func (a *App) modeCard(c *ui.Context) {
 	mode, modeColor := a.modeStatus()
 	ledColor := healthyGreen
 	statusLabel := "运行中"
-	if modeColor == danger {
+	switch modeColor {
+	case muted:
+		ledColor = muted
+		statusLabel = "待配置"
+	case danger:
 		ledColor = danger
 		statusLabel = "未联网"
-	} else if modeColor == warning {
+	case warning:
 		ledColor = warning
 		statusLabel = "已切回"
+	case blue:
+		ledColor = blue
+		statusLabel = "直连中"
 	}
 	cardEl := ui.Column(c).FillWidth().Shrink(0).Padding(12, 13).Gap(5).Radius(14).
 		Border(1, line).BorderLinearGradient(glassBorderGradient()).

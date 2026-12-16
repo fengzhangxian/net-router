@@ -227,17 +227,14 @@ func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopSch
 		}
 	}
 
-	// Proxy domain rules are emitted ahead of RouteRule DIRECT guards in the
-	// generated profile, so a proxy domain rule takes precedence over RouteRule.
-	if matchedDomainRule != nil && matchedDomainRule.Mode == "proxy" {
+	// Only let a proxy DomainRule override a RouteRule when it is strictly more
+	// specific (aligned with gateway/decision.go).
+	if matchedDomainRule != nil && matchedDomainRule.Mode == "proxy" && (matchedRouteRule == nil || matchedDomainLen > matchedRouteLen) {
 		result.Matched = "DOMAIN-SUFFIX," + matchedDomainRule.Target
 		result.Line = "代理内核"
 		result.ProxyGroup = matchedDomainRule.ProxyGroup
-		if !runtimeHasProxyGroup(dataRoot, matchedDomainRule.ProxyGroup) {
-			result.Note = "代理组 " + matchedDomainRule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
-		}
 		if matchedRouteRule != nil {
-			result.DuplicateRule = fmt.Sprintf("同时存在「%s」访问规则，当前被代理规则覆盖", fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID))
+			result.DuplicateRule = fmt.Sprintf("同时存在「%s」访问规则，当前被更具体的代理规则覆盖", fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID))
 		}
 		return
 	}

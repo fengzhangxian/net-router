@@ -486,7 +486,12 @@ func buildGatewayPolicySnapshot(
 			if ln.PID > 0 {
 				upstreamPIDs[ln.PID] = true
 			}
-			addProxyExe(ln.ProcessName)
+			// Only exempt by process basename for verified SOCKS5 listeners or the
+			// configured upstream port; HTTP-only listeners are exempted by exact PID
+			// so unrelated processes sharing a generic runtime name aren't bypassed.
+			if ln.Protocol == "socks5" || (upstreamPort > 0 && ln.Port == upstreamPort) {
+				addProxyExe(ln.ProcessName)
+			}
 		}
 	}
 
@@ -707,7 +712,13 @@ func syncGatewayRuntime(
 		if !gatewayRoutesHealthy(dataRoot, snapshot) {
 			if repErr := eng.RepairRoutes(); repErr != nil {
 				logging.AppendRuntimeLog(dataRoot, "[透明网关] 自动修复 /1 路由失败："+repErr.Error())
+				gatewayRuntimes.Lock()
+				gatewayRuntimes.lastErrors[key] = repErr.Error()
+				gatewayRuntimes.Unlock()
+				return eng.Stats(), repErr
 			}
+		} else {
+			eng.RetryNRPT()
 		}
 		gatewayRuntimes.Lock()
 		delete(gatewayRuntimes.lastErrors, key)
@@ -740,14 +751,22 @@ func syncGatewayRuntime(
 
 // adapterPushesPrivateSubnets reports whether a tunnel adapter installs
 // non-default RFC1918/CGNAT split subnets (characteristic of corporate/mesh VPN
-// tunnels rather than proxy TUNs) purely from routing table topology.
-func adapterPushesPrivateSubnets(snapshot network.Snapshot, adapterID string) bool {
-	if strings.TrimSpace(adapterID) == "" {
+// tunnels rather than proxy TUNs) purely from routing table topology, ignoring
+// the adapter's own connected interface subnet (e.g. Windows's automatic on-link
+// /30 route for a 172.19.0.1/30 point-to-point proxy TUN).
+func adapterPushesPrivateSubnets(snapshot network.Snapshot, ad network.Adapter) bool {
+	if strings.TrimSpace(ad.ID) == "" {
 		return false
+	}
+	ownSubnets := make(map[netip.Prefix]bool, len(ad.Addresses))
+	for _, raw := range ad.Addresses {
+		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil && p.Addr().Unmap().Is4() {
+			ownSubnets[netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()] = true
+		}
 	}
 	cgnat := netip.MustParsePrefix("100.64.0.0/10")
 	for _, r := range snapshot.Routes {
-		if !strings.EqualFold(r.InterfaceID, adapterID) {
+		if !strings.EqualFold(r.InterfaceID, ad.ID) {
 			continue
 		}
 		p, err := netip.ParsePrefix(strings.TrimSpace(r.Prefix))
@@ -758,7 +777,15 @@ func adapterPushesPrivateSubnets(snapshot network.Snapshot, adapterID string) bo
 		if bits <= 1 || bits >= 31 {
 			continue
 		}
-		addr := p.Addr().Unmap()
+		masked := netip.PrefixFrom(p.Addr().Unmap(), bits).Masked()
+		if ownSubnets[masked] {
+			continue
+		}
+		hop := strings.TrimSpace(r.NextHop)
+		if bits >= 29 && (hop == "" || hop == "0.0.0.0") {
+			continue
+		}
+		addr := masked.Addr()
 		if addr.IsPrivate() || cgnat.Contains(addr) {
 			return true
 		}
@@ -775,7 +802,7 @@ func isCandidateProxyTUN(dataRoot string, snapshot network.Snapshot, settings Ap
 		return false
 	}
 	if configured := strings.TrimSpace(settings.ProxyTunnelInterface); configured != "" {
-		if strings.EqualFold(ad.Name, configured) || strings.EqualFold(ad.ID, configured) {
+		if adapterMatchesInterface(ad, configured) {
 			return true
 		}
 	}
@@ -783,7 +810,7 @@ func isCandidateProxyTUN(dataRoot string, snapshot network.Snapshot, settings Ap
 	if adapterUsesFakeIP(ad, ranges) {
 		return true
 	}
-	if adapterPushesPrivateSubnets(snapshot, ad.ID) {
+	if adapterPushesPrivateSubnets(snapshot, ad) {
 		return false
 	}
 	return adapterHoldsDefaultIPv4Route(snapshot, ad.ID) && adapterHasPointToPointTUNPrefix(ad)
@@ -880,7 +907,7 @@ func resolveGatewayProxyTUN(dataRoot string, snapshot network.Snapshot, settings
 		}
 	}
 	for _, ad := range snapshot.Adapters {
-		if !ad.Up || isAnyNetRouterGatewayAdapter(ad) || !adapterIsTunnel(ad) || adapterPushesPrivateSubnets(snapshot, ad.ID) {
+		if !ad.Up || isAnyNetRouterGatewayAdapter(ad) || !adapterIsTunnel(ad) || adapterPushesPrivateSubnets(snapshot, ad) {
 			continue
 		}
 		if !adapterHoldsDefaultIPv4Route(snapshot, ad.ID) || !adapterHasPointToPointTUNPrefix(ad) {
