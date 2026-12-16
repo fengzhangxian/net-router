@@ -154,12 +154,33 @@ func mergeTunnelExclusions(configured string, snapshot network.Snapshot, managed
 		seen[prefix.String()] = true
 		prefixes = append(prefixes, prefix.String())
 	}
-	for _, route := range snapshot.Routes {
-		adapter, err := snapshot.Adapter(route.InterfaceID)
-		if err != nil || !adapter.Up {
+	var managedFn func(network.Adapter) bool
+	if len(managed) > 0 {
+		managedFn = managed[0]
+	}
+	// Classify tunnel adapters once before scanning routes so callers passing
+	// IsManagedProxyTunnelAdapter / ResolveProxyTunnel pay O(tunnels) instead of O(routes).
+	seenAdapterID := make(map[string]bool, len(snapshot.Adapters))
+	nonManagedTunnelIDs := make(map[string]struct{}, len(snapshot.Adapters))
+	nonManagedTunnels := make([]network.Adapter, 0, len(snapshot.Adapters))
+	for _, adapter := range snapshot.Adapters {
+		firstForID := !seenAdapterID[adapter.ID]
+		if firstForID {
+			seenAdapterID[adapter.ID] = true
+		}
+		if !adapter.Up || !network.IsTunnel(adapter) {
 			continue
 		}
-		if !network.IsTunnel(adapter) || (len(managed) > 0 && managed[0] != nil && managed[0](adapter)) {
+		if managedFn != nil && managedFn(adapter) {
+			continue
+		}
+		if firstForID {
+			nonManagedTunnelIDs[adapter.ID] = struct{}{}
+		}
+		nonManagedTunnels = append(nonManagedTunnels, adapter)
+	}
+	for _, route := range snapshot.Routes {
+		if _, ok := nonManagedTunnelIDs[route.InterfaceID]; !ok {
 			continue
 		}
 		prefix, err := netip.ParsePrefix(route.Prefix)
@@ -195,10 +216,7 @@ func mergeTunnelExclusions(configured string, snapshot network.Snapshot, managed
 	}
 	// Also exclude IPv4 DNS servers advertised on active non-managed VPN tunnels
 	// so corporate/VPN internal DNS queries never loop into the proxy TUN.
-	for _, adapter := range snapshot.Adapters {
-		if !adapter.Up || !network.IsTunnel(adapter) || (len(managed) > 0 && managed[0] != nil && managed[0](adapter)) {
-			continue
-		}
+	for _, adapter := range nonManagedTunnels {
 		for _, rawDNS := range adapter.DNS {
 			addr, err := netip.ParseAddr(strings.TrimSpace(rawDNS))
 			if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || managedTunnelFakeIPBlock.Contains(addr) {

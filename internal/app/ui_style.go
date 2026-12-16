@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,8 +134,9 @@ var (
 	activeSkinHighC       bool
 	cachedThemeSkinID     string
 	cachedThemeFontID     string
-	cachedThemeHighC      bool
-	cachedTheme           *ui.Theme
+	cachedThemeHighC          bool
+	cachedTheme               *ui.Theme
+	cachedGlassBorderGradient ui.LinearGradient
 
 	ambientCacheSkin    string
 	ambientCacheVibrant bool
@@ -216,6 +218,11 @@ func applySkin(item skin) {
 	glassTint = ui.RGBA(255, 255, 255, 0.10)
 	glassEdgeTop = ui.RGBA(255, 255, 255, 0.28)
 	glassEdgeBottom = ui.RGBA(255, 255, 255, 0.055)
+	cachedGlassBorderGradient = ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+		{Color: glassEdgeTop, At: 0},
+		{Color: ui.RGBA(255, 255, 255, 0.11), At: 0.28},
+		{Color: glassEdgeBottom, At: 1},
+	}}
 	glassPillBg = ui.RGBA(255, 255, 255, 0.075)
 	glassPillBorder = ui.RGBA(255, 255, 255, 0.14)
 	glassNavActive = ui.RGBA(255, 255, 255, 0.095)
@@ -456,7 +463,7 @@ func (a *App) appearanceCard(c *ui.Context) ui.Element {
 			if slider.Changed() {
 				a.scheduleAppearanceSave()
 			}
-			ui.Text(c, fmt.Sprintf("%d%%", int(a.uiOpacity*100+0.5))).Width(42).Bold().TextColor(teal).SingleLine().Shrink(0)
+			ui.Text(c, strconv.Itoa(int(a.uiOpacity*100+0.5))+"%").Width(42).Bold().TextColor(teal).SingleLine().Shrink(0)
 		})
 		contrast := a.highContrastBackground()
 		if ui.Checkbox(c, &contrast, "高对比背景").Tooltip("增强文字与边框可读性").Changed() {
@@ -625,7 +632,7 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 			Shadow(0, 6, 16, -6, ui.RGBA(4, 9, 20, 0.34))
 	}
 	shortcutDigit := (index + 1) % 10
-	item.Label(title).Tooltip(fmt.Sprintf("%s · Ctrl+%d", title, shortcutDigit))
+	item.Label(title).Tooltip(title + " · Ctrl+" + strconv.Itoa(shortcutDigit))
 	item.OnClick(func() { a.switchPage(index) })
 	item.Children(func() {
 		if active {
@@ -657,10 +664,9 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 	})
 }
 
-// statusLed 是一枚精致的状态圆点（柔和微光，克制不刺眼）。
+// statusLed 是一枚精致的状态圆点（利落清晰，零每帧阴影模糊开销）。
 func statusLed(c *ui.Context, color ui.Color, size float32) ui.Element {
-	return ui.Box(c).Size(size, size).Radius(size/2).Background(color).
-		Shadow(0, 0, size*0.9, 0, color.Alpha(0.32))
+	return ui.Box(c).Size(size, size).Radius(size / 2).Background(color)
 }
 
 // glassIconWell 绘制带柔和主题底色的玻璃微图标徽章（方案 C 核心视觉元素）。
@@ -690,13 +696,9 @@ func glassCardGradient(hovered bool) ui.LinearGradient {
 	return ui.LinearGradient{Angle: 155, From: ui.RGBA(255, 255, 255, 0.095), To: ui.RGBA(255, 255, 255, 0.032)}
 }
 
-// glassBorderGradient 返回玻璃折射描边渐变（顶部锐利白高光、底部柔和隐去）。
+// glassBorderGradient 返回皮肤级缓存的玻璃折射描边渐变（零每帧分配）。
 func glassBorderGradient() ui.LinearGradient {
-	return ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-		{Color: glassEdgeTop, At: 0},
-		{Color: ui.RGBA(255, 255, 255, 0.11), At: 0.28},
-		{Color: glassEdgeBottom, At: 1},
-	}}
+	return cachedGlassBorderGradient
 }
 
 // connectionPill 在顶栏显示某条线路的连接状态。

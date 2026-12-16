@@ -17,25 +17,27 @@ const targetGuardSnapshotTTL = 5 * time.Second
 const targetGuardSnapshotErrorTTL = time.Second
 
 var targetGuardSnapshotCache struct {
-	mu       sync.Mutex
-	filters  []targetGuardFilter
-	fetched  time.Time
-	valid    bool
-	err      error
-	errAt    time.Time
-	inflight chan struct{}
+	mu             sync.Mutex
+	filters        []targetGuardFilter
+	fetched        time.Time
+	valid          bool
+	objectsCleaned bool
+	err            error
+	errAt          time.Time
+	inflight       chan struct{}
 	// generation 在每次失效时递增：枚举期间发生保护替换时，枚举结果可能
 	// 早于替换，不能写回缓存，改为重新枚举。
 	generation uint64
 }
 
-// targetGuardSnapshotCachedEmpty reports whether a recent WFP snapshot already
-// confirmed zero filters are installed so disabled-guard switches do 0 WFP syscalls.
+// targetGuardSnapshotCachedEmpty reports whether a recent committed empty
+// Replace already cleaned up all filters and the provider/sublayer so
+// disabled-guard switches do 0 WFP syscalls.
 func targetGuardSnapshotCachedEmpty() bool {
 	cache := &targetGuardSnapshotCache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	return cache.valid && len(cache.filters) == 0 && time.Since(cache.fetched) < targetGuardSnapshotTTL
+	return cache.valid && cache.objectsCleaned && len(cache.filters) == 0 && time.Since(cache.fetched) < targetGuardSnapshotTTL
 }
 
 // managedDNSGuardSnapshot 只对真实 WFP 操作启用缓存：测试替身保持每次直读，
@@ -49,10 +51,10 @@ func managedDNSGuardSnapshot(ctx context.Context, op targetGuardOperator) ([]tar
 	if !isNativeTargetGuardOperator(op) {
 		return op.Snapshot()
 	}
-	return cachedTargetGuardSnapshot(ctx, op)
+	return cachedTargetGuardSnapshot(ctx, op, true)
 }
 
-func cachedTargetGuardSnapshot(ctx context.Context, op targetGuardOperator) ([]targetGuardFilter, error) {
+func cachedTargetGuardSnapshot(ctx context.Context, op targetGuardOperator, reuseError bool) ([]targetGuardFilter, error) {
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -66,7 +68,7 @@ func cachedTargetGuardSnapshot(ctx context.Context, op targetGuardOperator) ([]t
 			cache.mu.Unlock()
 			return filters, nil
 		}
-		if cache.err != nil && time.Since(cache.errAt) < targetGuardSnapshotErrorTTL {
+		if reuseError && cache.err != nil && time.Since(cache.errAt) < targetGuardSnapshotErrorTTL {
 			err := cache.err
 			cache.mu.Unlock()
 			return nil, err
@@ -101,6 +103,7 @@ func cachedTargetGuardSnapshot(ctx context.Context, op targetGuardOperator) ([]t
 		}
 		if err != nil {
 			cache.valid = false
+			cache.objectsCleaned = false
 			cache.filters = nil
 			cache.err = err
 			cache.errAt = time.Now()
@@ -108,6 +111,7 @@ func cachedTargetGuardSnapshot(ctx context.Context, op targetGuardOperator) ([]t
 			cache.filters = append(cache.filters[:0], filters...)
 			cache.fetched = time.Now()
 			cache.valid = true
+			cache.objectsCleaned = false
 			cache.err = nil
 		}
 		cache.mu.Unlock()
@@ -125,6 +129,7 @@ func invalidateTargetGuardSnapshot() {
 	cache := &targetGuardSnapshotCache
 	cache.mu.Lock()
 	cache.valid = false
+	cache.objectsCleaned = false
 	cache.filters = nil
 	cache.err = nil
 	cache.generation++
@@ -139,6 +144,7 @@ func setTargetGuardSnapshotCache(filters []targetGuardFilter) {
 	cache.filters = append(cache.filters[:0], filters...)
 	cache.fetched = time.Now()
 	cache.valid = true
+	cache.objectsCleaned = len(filters) == 0
 	cache.err = nil
 	cache.generation++
 	cache.mu.Unlock()

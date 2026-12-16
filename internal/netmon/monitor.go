@@ -1,10 +1,12 @@
 package netmon
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,13 +17,16 @@ const (
 	dnsCacheTTL     = 10 * time.Minute
 	flowStateTTL    = 5 * time.Minute
 	udpDedupWindow  = 5 * time.Second
+	pidNegCacheTTL  = 30 * time.Second
 	maxTrackedFlows = 16384
 	maxTrackedDNS   = 16384
 	maxTrackedPIDs  = 8192
+	maxLiveAgg      = 10000
+	maxIPStrCache   = 4096
 )
 
 type flowKey struct {
-	Proto string
+	Proto uint8
 	SrcIP netip.Addr
 	SrcPt uint16
 	DstIP netip.Addr
@@ -29,9 +34,16 @@ type flowKey struct {
 }
 
 type procInfo struct {
-	Name      string
-	Path      string
-	UpdatedAt time.Time
+	Name         string
+	Path         string
+	UpdatedAt    time.Time
+	NeedFullPath bool
+	Failed       bool
+}
+
+type procSeed struct {
+	PID  uint32
+	Name string
 }
 
 type dnsEntry struct {
@@ -46,6 +58,8 @@ type pidIPKey struct {
 }
 
 type flowBinding struct {
+	Key          flowKey
+	DstAddr      netip.Addr
 	PID          uint32
 	Process      string
 	ProcessPath  string
@@ -76,6 +90,10 @@ type captureBackend interface {
 	Supported() bool
 }
 
+type asyncDNSPreloader interface {
+	PreloadDNSCacheAsync(ctx context.Context, m *Monitor) int
+}
+
 // Monitor observes local process network requests (domains and IPs) using native
 // OS telemetry, completely independent of any proxy software.
 type Monitor struct {
@@ -83,32 +101,63 @@ type Monitor struct {
 	store   *HistoryStore
 	backend captureBackend
 
-	stateMu   sync.Mutex
-	running   bool
+	lifecycleMu sync.Mutex
+	stateMu     sync.Mutex
+	running     bool
 	sniOn     bool
 	startedAt time.Time
 	lastErr   string
 	stopCh    chan struct{}
+	bgCancel  context.CancelFunc
 	bgWg      sync.WaitGroup
 
-	mu          sync.RWMutex
-	nextEventID uint64
-	pidInfo     map[uint32]procInfo
-	pidDNS      map[pidIPKey]dnsEntry
-	globalDNS   map[netip.Addr]dnsEntry
-	hostsDNS    map[netip.Addr]string
-	flowBind    map[flowKey]*flowBinding
-	flowHost    map[flowKey]flowHostHint
+	// pidMu protects pidInfo independently of mu so OpenProcess syscalls never
+	// stall ETW packet/connection ingestion or UI snapshots.
+	pidMu   sync.RWMutex
+	pidInfo map[uint32]procInfo
 
-	liveEvents []Event
+	mu             sync.RWMutex
+	nextEventID    uint64
+	pidDNS         map[pidIPKey]dnsEntry
+	globalDNS      map[netip.Addr]dnsEntry
+	hostsDNS       map[netip.Addr]string
+	flowBind       map[flowKey]*flowBinding
+	domainlessByIP map[netip.Addr]map[flowKey]*flowBinding
+	flowHost       map[flowKey]flowHostHint
+	ipStrCache     map[netip.Addr]string
+
+	// Cached date formatting for YYYY-MM-DD (avoids time.Format allocs on hot path).
+	dateYear  int
+	dateMonth time.Month
+	dateDay   int
+	dateStr   string
+
+	// O(1) circular ring buffer for live events.
+	ring       []Event
+	ringCap    int
+	ringHead   int
+	ringCount  int
+	ringBaseID uint64
+
 	liveAgg    map[string]*AggregatedRecord
 	dirtyDaily map[string]map[string]*AggregatedRecord
 
-	preloadedDNS atomic.Int32
-	evKernelNet  atomic.Uint64
-	evDNSClient  atomic.Uint64
-	evPacket     atomic.Uint64
-	sniHits      atomic.Uint64
+	// Revision-keyed LiveSnapshot cache so 60fps UI frames & repeated queries
+	// with unchanged state return in ~100ns with zero heap allocations.
+	snapCacheMu    sync.Mutex
+	lastSnapValid  bool
+	lastSnapRev    uint64
+	lastSnapFilter Filter
+	lastSnap       LiveSnapshot
+
+	rev             atomic.Uint64
+	liveEventCount  atomic.Int32
+	liveUniqueCount atomic.Int32
+	preloadedDNS    atomic.Int32
+	evKernelNet     atomic.Uint64
+	evDNSClient     atomic.Uint64
+	evPacket        atomic.Uint64
+	sniHits         atomic.Uint64
 }
 
 // New creates a Monitor backed by the current platform's native capture backend.
@@ -118,24 +167,39 @@ func New(cfg Config) *Monitor {
 
 func newWithBackend(cfg Config, backend captureBackend) *Monitor {
 	cfg = cfg.normalized()
-	return &Monitor{
-		cfg:        cfg,
-		store:      NewHistoryStore(cfg.DataDir),
-		backend:    backend,
-		sniOn:      cfg.EnablePacketSNI,
-		pidInfo:    make(map[uint32]procInfo, 256),
-		pidDNS:     make(map[pidIPKey]dnsEntry, 256),
-		globalDNS:  make(map[netip.Addr]dnsEntry, 256),
-		hostsDNS:   make(map[netip.Addr]string, 64),
-		flowBind:   make(map[flowKey]*flowBinding, 512),
-		flowHost:   make(map[flowKey]flowHostHint, 256),
-		liveAgg:    make(map[string]*AggregatedRecord, 256),
-		dirtyDaily: make(map[string]map[string]*AggregatedRecord, 2),
+	m := &Monitor{
+		cfg:            cfg,
+		store:          NewHistoryStore(cfg.DataDir),
+		backend:        backend,
+		sniOn:          cfg.EnablePacketSNI,
+		pidInfo:        make(map[uint32]procInfo, 256),
+		pidDNS:         make(map[pidIPKey]dnsEntry, 256),
+		globalDNS:      make(map[netip.Addr]dnsEntry, 256),
+		hostsDNS:       make(map[netip.Addr]string, 64),
+		flowBind:       make(map[flowKey]*flowBinding, 512),
+		domainlessByIP: make(map[netip.Addr]map[flowKey]*flowBinding, 128),
+		flowHost:       make(map[flowKey]flowHostHint, 256),
+		ipStrCache:     make(map[netip.Addr]string, 256),
+		ringCap:        cfg.MaxLiveEvents,
+		liveAgg:        make(map[string]*AggregatedRecord, 256),
+		dirtyDaily:     make(map[string]map[string]*AggregatedRecord, 2),
 	}
+	m.rev.Store(1)
+	return m
 }
 
 func (m *Monitor) Supported() bool {
 	return m != nil && m.backend != nil && m.backend.Supported()
+}
+
+// Revision returns a monotonically increasing counter bumped whenever observable
+// live data or monitor state changes. Callers can compare Revision() cheaply
+// to skip redundant snapshots and UI redraws.
+func (m *Monitor) Revision() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.rev.Load()
 }
 
 // Start begins capturing local process network activity and periodic history persistence.
@@ -143,6 +207,9 @@ func (m *Monitor) Start() error {
 	if m == nil {
 		return nil
 	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 
@@ -151,31 +218,46 @@ func (m *Monitor) Start() error {
 	}
 	if m.backend == nil || !m.backend.Supported() {
 		m.lastErr = "当前系统不支持本地网络请求监控（仅支持 Windows）"
+		m.rev.Add(1)
 		return fmt.Errorf("%s", m.lastErr)
 	}
 
-	_ = m.store.Prune(time.Now(), m.cfg.RetentionDays)
-
+	m.preloadedDNS.Store(0)
 	if count := m.backend.PreloadSystemState(m); count > 0 {
 		m.preloadedDNS.Store(int32(count))
 	}
 
 	if err := m.backend.Start(m, m.sniOn); err != nil {
 		m.lastErr = err.Error()
+		m.rev.Add(1)
 		return err
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m.running = true
 	m.startedAt = time.Now()
 	m.lastErr = ""
 	m.stopCh = make(chan struct{})
+	m.bgCancel = bgCancel
+	m.rev.Add(1)
 
 	stopCh := m.stopCh
 	m.bgWg.Add(1)
 	go func() {
 		defer m.bgWg.Done()
+		_ = m.store.Prune(time.Now(), m.RetentionDays())
 		m.backgroundLoop(stopCh)
 	}()
+
+	if asyncPreloader, ok := m.backend.(asyncDNSPreloader); ok {
+		m.bgWg.Add(1)
+		go func() {
+			defer m.bgWg.Done()
+			if n := asyncPreloader.PreloadDNSCacheAsync(bgCtx, m); n > 0 && bgCtx.Err() == nil {
+				m.preloadedDNS.Add(int32(n))
+			}
+		}()
+	}
 	return nil
 }
 
@@ -184,6 +266,9 @@ func (m *Monitor) Stop() {
 	if m == nil {
 		return
 	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+
 	m.stateMu.Lock()
 	if !m.running {
 		m.stateMu.Unlock()
@@ -193,8 +278,14 @@ func (m *Monitor) Stop() {
 	m.running = false
 	stopCh := m.stopCh
 	m.stopCh = nil
+	bgCancel := m.bgCancel
+	m.bgCancel = nil
 	m.stateMu.Unlock()
+	m.rev.Add(1)
 
+	if bgCancel != nil {
+		bgCancel()
+	}
 	if stopCh != nil {
 		close(stopCh)
 	}
@@ -220,9 +311,11 @@ func (m *Monitor) SetSNIEnabled(enabled bool) error {
 	if m.running && m.backend != nil {
 		if err := m.backend.SetSNIEnabled(enabled); err != nil {
 			m.lastErr = err.Error()
+			m.rev.Add(1)
 			return err
 		}
 	}
+	m.rev.Add(1)
 	return nil
 }
 
@@ -309,9 +402,15 @@ func (m *Monitor) ClearLive() {
 	}
 	_ = m.Flush()
 	m.mu.Lock()
-	m.liveEvents = nil
+	m.ringHead = 0
+	m.ringCount = 0
+	m.ringBaseID = 0
 	m.liveAgg = make(map[string]*AggregatedRecord, 128)
 	m.flowBind = make(map[flowKey]*flowBinding, 256)
+	m.domainlessByIP = make(map[netip.Addr]map[flowKey]*flowBinding, 64)
+	m.liveEventCount.Store(0)
+	m.liveUniqueCount.Store(0)
+	m.rev.Add(1)
 	m.mu.Unlock()
 }
 
@@ -344,11 +443,8 @@ func (m *Monitor) Status() Status {
 	}
 	m.stateMu.Unlock()
 
-	m.mu.RLock()
-	st.LiveEventCount = len(m.liveEvents)
-	st.LiveUniqueCount = len(m.liveAgg)
-	m.mu.RUnlock()
-
+	st.LiveEventCount = int(m.liveEventCount.Load())
+	st.LiveUniqueCount = int(m.liveUniqueCount.Load())
 	st.KernelNetEvents = m.evKernelNet.Load()
 	st.DNSEvents = m.evDNSClient.Load()
 	st.PacketEvents = m.evPacket.Load()
@@ -358,18 +454,37 @@ func (m *Monitor) Status() Status {
 }
 
 // LiveSnapshot returns filtered live events (newest first), deduplicated records,
-// and per-program summaries.
+// and per-program summaries. Steady-state calls with unchanged revision and
+// filter hit the O(1) snapshot cache with zero heap allocations.
 func (m *Monitor) LiveSnapshot(filter Filter) LiveSnapshot {
 	if m == nil {
 		return LiveSnapshot{}
 	}
-	snap := LiveSnapshot{Status: m.Status()}
+	rev := m.rev.Load()
+	m.snapCacheMu.Lock()
+	if m.lastSnapValid && m.lastSnapRev == rev && m.lastSnapFilter == filter {
+		snap := m.lastSnap
+		m.snapCacheMu.Unlock()
+		snap.Status = m.Status()
+		return snap
+	}
+	m.snapCacheMu.Unlock()
+
+	cf := compileFilter(filter)
+	snap := LiveSnapshot{
+		Status: m.Status(),
+	}
 
 	m.mu.RLock()
-	events := make([]Event, 0, min(len(m.liveEvents), 256))
-	for i := len(m.liveEvents) - 1; i >= 0; i-- {
-		e := m.liveEvents[i]
-		if matchesFilter(e.Process, e.ProcessPath, e.Protocol, e.Domain, e.DstIP, e.DstPort, filter) {
+	rev = m.rev.Load()
+	events := make([]Event, 0, min(m.ringCount, 256))
+	for k := m.ringCount - 1; k >= 0; k-- {
+		idx := m.ringHead + k
+		if idx >= m.ringCap {
+			idx -= m.ringCap
+		}
+		e := m.ring[idx]
+		if cf.matches(e.Process, e.ProcessPath, e.Protocol, e.Domain, e.DstIP, e.DstPort) {
 			events = append(events, e)
 		}
 	}
@@ -380,26 +495,34 @@ func (m *Monitor) LiveSnapshot(filter Filter) LiveSnapshot {
 	m.mu.RUnlock()
 
 	records = consolidateEmptyDomainRecords(records)
-	filteredRecords := make([]AggregatedRecord, 0, len(records))
-	for _, r := range records {
-		if matchesFilter(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort, filter) {
-			filteredRecords = append(filteredRecords, r)
+	if cf.queryLower != "" || cf.proto != "" || cf.domainOnly {
+		writeIdx := 0
+		for i := range records {
+			r := &records[i]
+			if cf.matches(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort) {
+				if writeIdx != i {
+					records[writeIdx] = records[i]
+				}
+				writeIdx++
+			}
 		}
+		records = records[:writeIdx]
 	}
-	records = filteredRecords
 
-	sort.Slice(records, func(i, j int) bool {
-		if !records[i].LastSeen.Equal(records[j].LastSeen) {
-			return records[i].LastSeen.After(records[j].LastSeen)
-		}
-		if records[i].Count != records[j].Count {
-			return records[i].Count > records[j].Count
-		}
-		return records[i].Process < records[j].Process
-	})
+	slices.SortFunc(records, compareAggRecords)
+	snap.Revision = rev
 	snap.Events = events
 	snap.Records = records
 	snap.Programs = buildProgramSummaries(records)
+
+	m.snapCacheMu.Lock()
+	if !m.lastSnapValid || rev >= m.lastSnapRev {
+		m.lastSnapValid = true
+		m.lastSnapRev = rev
+		m.lastSnapFilter = filter
+		m.lastSnap = snap
+	}
+	m.snapCacheMu.Unlock()
 	return snap
 }
 
@@ -430,9 +553,36 @@ func (m *Monitor) ObserveProcess(pid uint32, name, fullPath string, at time.Time
 	if at.IsZero() {
 		at = time.Now()
 	}
-	m.mu.Lock()
+	m.pidMu.Lock()
 	m.pidInfo[pid] = procInfo{Name: name, Path: fullPath, UpdatedAt: at}
-	m.mu.Unlock()
+	m.pidMu.Unlock()
+}
+
+// observeProcessesBatch seeds process names from a Toolhelp32 snapshot in one
+// lock acquisition. Full paths are resolved lazily off-lock only if a PID
+// actually sends network traffic.
+func (m *Monitor) observeProcessesBatch(entries []procSeed, at time.Time) {
+	if m == nil || len(entries) == 0 {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	m.pidMu.Lock()
+	for _, e := range entries {
+		if e.PID == 0 || e.Name == "" {
+			continue
+		}
+		if cur, ok := m.pidInfo[e.PID]; ok && cur.Path != "" {
+			continue
+		}
+		m.pidInfo[e.PID] = procInfo{
+			Name:         e.Name,
+			UpdatedAt:    at,
+			NeedFullPath: true,
+		}
+	}
+	m.pidMu.Unlock()
 }
 
 // ObserveHosts preloads static IP -> domain entries from the OS hosts file.
@@ -462,8 +612,12 @@ func (m *Monitor) ObserveDNS(pid uint32, domain string, ips []netip.Addr, source
 	if at.IsZero() {
 		at = time.Now()
 	}
+	srcPrio := sourcePriority(source)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	upgraded := false
 	for _, ip := range ips {
 		ip = ip.Unmap()
 		if !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() {
@@ -471,44 +625,68 @@ func (m *Monitor) ObserveDNS(pid uint32, domain string, ips []netip.Addr, source
 		}
 		if pid > 0 {
 			k := pidIPKey{PID: pid, IP: ip}
-			if cur, ok := m.pidDNS[k]; !ok || sourcePriority(source) >= sourcePriority(cur.Source) || at.Sub(cur.At) > 2*time.Second {
+			if cur, ok := m.pidDNS[k]; !ok || srcPrio >= sourcePriority(cur.Source) || at.Sub(cur.At) > 2*time.Second {
 				m.pidDNS[k] = dnsEntry{Domain: dom, Source: source, At: at}
 			}
 		}
-		if cur, ok := m.globalDNS[ip]; !ok || sourcePriority(source) >= sourcePriority(cur.Source) || at.Sub(cur.At) > 2*time.Second {
+		if cur, ok := m.globalDNS[ip]; !ok || srcPrio >= sourcePriority(cur.Source) || at.Sub(cur.At) > 2*time.Second {
 			m.globalDNS[ip] = dnsEntry{Domain: dom, Source: source, At: at}
 		}
-		// Backfill recent domainless flows for the same process (or same IP if global)
-		// that opened moments before DNS refreshed (common with UDP/QUIC).
-		ipStr := ip.String()
-		for _, fb := range m.flowBind {
-			if fb.Domain == "" && fb.DstIP == ipStr && at.Sub(fb.LastSeen) <= 30*time.Second {
-				if pid == 0 || fb.PID == pid {
+		// O(1) backfill of recent domainless flows for this IP.
+		if bucket := m.domainlessByIP[ip]; len(bucket) > 0 {
+			for _, fb := range bucket {
+				if at.Sub(fb.LastSeen) <= 30*time.Second && (pid == 0 || fb.PID == pid) {
 					m.upgradeFlowDomainLocked(fb, dom, source, at)
+					upgraded = true
 				}
 			}
 		}
 	}
+	if upgraded {
+		m.rev.Add(1)
+	}
 }
 
-func (m *Monitor) resolveProcessLocked(pid uint32, now time.Time) (string, string) {
-	if pid == 0 {
+func (m *Monitor) resolveProcess(pid uint32, now time.Time) (string, string) {
+	if pid == 0 || pid == 4 {
 		return "System", ""
 	}
-	if pid == 4 {
-		return "System", ""
+	m.pidMu.RLock()
+	info, ok := m.pidInfo[pid]
+	m.pidMu.RUnlock()
+
+	if ok {
+		if info.Failed {
+			if now.Sub(info.UpdatedAt) <= pidNegCacheTTL {
+				if info.Name != "" {
+					return info.Name, ""
+				}
+				return "PID:" + strconv.FormatUint(uint64(pid), 10), ""
+			}
+		} else if info.Name != "" && !info.NeedFullPath {
+			return info.Name, info.Path
+		}
 	}
-	if info, ok := m.pidInfo[pid]; ok && info.Name != "" {
-		return info.Name, info.Path
-	}
+
 	if m.backend != nil {
 		name, path := m.backend.QueryProcess(pid)
 		if name != "" {
+			m.pidMu.Lock()
 			m.pidInfo[pid] = procInfo{Name: name, Path: path, UpdatedAt: now}
+			m.pidMu.Unlock()
 			return name, path
 		}
 	}
-	return fmt.Sprintf("PID:%d", pid), ""
+
+	// Negative-cache failed lookup so dead/protected PIDs don't hammer OpenProcess.
+	fallbackName := info.Name
+	if fallbackName == "" {
+		fallbackName = "PID:" + strconv.FormatUint(uint64(pid), 10)
+	}
+	m.pidMu.Lock()
+	m.pidInfo[pid] = procInfo{Name: fallbackName, UpdatedAt: now, Failed: true}
+	m.pidMu.Unlock()
+	return fallbackName, ""
 }
 
 func (m *Monitor) lookupDNSLocked(pid uint32, ip netip.Addr, now time.Time) (string, string) {
@@ -526,6 +704,48 @@ func (m *Monitor) lookupDNSLocked(pid uint32, ip netip.Addr, now time.Time) (str
 	return "", ""
 }
 
+func (m *Monitor) dateKeyLocked(at time.Time) string {
+	y, mo, d := at.Date()
+	if y == m.dateYear && mo == m.dateMonth && d == m.dateDay && m.dateStr != "" {
+		return m.dateStr
+	}
+	m.dateYear, m.dateMonth, m.dateDay = y, mo, d
+	m.dateStr = at.Format(dateLayout)
+	return m.dateStr
+}
+
+func (m *Monitor) ipStringLocked(ip netip.Addr) string {
+	if s, ok := m.ipStrCache[ip]; ok {
+		return s
+	}
+	s := ip.String()
+	if len(m.ipStrCache) < maxIPStrCache {
+		m.ipStrCache[ip] = s
+	}
+	return s
+}
+
+func (m *Monitor) trackDomainlessLocked(fb *flowBinding) {
+	if fb.Domain != "" {
+		return
+	}
+	bucket := m.domainlessByIP[fb.DstAddr]
+	if bucket == nil {
+		bucket = make(map[flowKey]*flowBinding, 2)
+		m.domainlessByIP[fb.DstAddr] = bucket
+	}
+	bucket[fb.Key] = fb
+}
+
+func (m *Monitor) untrackDomainlessLocked(fb *flowBinding) {
+	if bucket := m.domainlessByIP[fb.DstAddr]; bucket != nil {
+		delete(bucket, fb.Key)
+		if len(bucket) == 0 {
+			delete(m.domainlessByIP, fb.DstAddr)
+		}
+	}
+}
+
 // ObserveConnection records an outbound TCP or UDP activity reported by the OS kernel.
 func (m *Monitor) ObserveConnection(pid uint32, proto string, srcIP netip.Addr, srcPort uint16, dstIP netip.Addr, dstPort uint16, at time.Time) {
 	if m == nil {
@@ -539,30 +759,41 @@ func (m *Monitor) ObserveConnection(pid uint32, proto string, srcIP netip.Addr, 
 	if at.IsZero() {
 		at = time.Now()
 	}
-	fk := flowKey{Proto: proto, SrcIP: srcIP, SrcPt: srcPort, DstIP: dstIP, DstPt: dstPort}
+	pcode := protoToCode(proto)
+	fk := flowKey{Proto: pcode, SrcIP: srcIP, SrcPt: srcPort, DstIP: dstIP, DstPt: dstPort}
+
+	// Fast path: resolve process name/path via independent pidMu before acquiring mu
+	// so OpenProcess syscalls never hold mu.
+	procName, procPath := m.resolveProcess(pid, at)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if existing, ok := m.flowBind[fk]; ok {
-		// Same TCP connection or recent UDP burst: refresh LastSeen without spamming duplicate rows.
-		sameFlow := proto == "TCP" || at.Sub(existing.LastSeen) < udpDedupWindow
+		sameFlow := pcode == protoTCP || at.Sub(existing.LastSeen) < udpDedupWindow
 		if sameFlow && existing.PID == pid {
+			prevSec := existing.LastSeen.Unix()
 			existing.LastSeen = at
 			if agg, ok := m.liveAgg[existing.AggKey]; ok {
 				if at.After(agg.LastSeen) {
 					agg.LastSeen = at
 				}
 			}
-			// Check if an SNI/HTTP hint arrived before or after and upgrade if stronger.
+			upgraded := false
 			if hint, ok := m.flowHost[fk]; ok && sourcePriority(hint.Source) > sourcePriority(existing.DomainSource) {
 				m.upgradeFlowDomainLocked(existing, hint.Domain, hint.Source, at)
+				upgraded = true
+			}
+			if upgraded || at.Unix() != prevSec {
+				m.rev.Add(1)
 			}
 			return
 		}
+		if existing.Domain == "" {
+			m.untrackDomainlessLocked(existing)
+		}
 	}
 
-	procName, procPath := m.resolveProcessLocked(pid, at)
 	domain, domainSrc := "", ""
 	if hint, ok := m.flowHost[fk]; ok && at.Sub(hint.At) <= flowStateTTL {
 		domain, domainSrc = hint.Domain, hint.Source
@@ -571,7 +802,7 @@ func (m *Monitor) ObserveConnection(pid uint32, proto string, srcIP netip.Addr, 
 		domain, domainSrc = m.lookupDNSLocked(pid, dstIP, at)
 	}
 
-	dstIPStr := dstIP.String()
+	dstIPStr := m.ipStringLocked(dstIP)
 	m.nextEventID++
 	evID := m.nextEventID
 	ev := Event{
@@ -602,11 +833,14 @@ func (m *Monitor) ObserveConnection(pid uint32, proto string, srcIP netip.Addr, 
 	}
 	ak := recordKey(rec)
 	m.upsertAggLocked(m.liveAgg, ak, rec)
+	m.liveUniqueCount.Store(int32(len(m.liveAgg)))
 
-	dateKey := at.Format(dateLayout)
+	dateKey := m.dateKeyLocked(at)
 	m.upsertDirtyLocked(dateKey, ak, rec)
 
-	m.flowBind[fk] = &flowBinding{
+	fb := &flowBinding{
+		Key:          fk,
+		DstAddr:      dstIP,
 		PID:          pid,
 		Process:      procName,
 		ProcessPath:  procPath,
@@ -621,6 +855,11 @@ func (m *Monitor) ObserveConnection(pid uint32, proto string, srcIP netip.Addr, 
 		CreatedAt:    at,
 		LastSeen:     at,
 	}
+	m.flowBind[fk] = fb
+	if domain == "" {
+		m.trackDomainlessLocked(fb)
+	}
+	m.rev.Add(1)
 }
 
 // ObservePacketHost attaches a per-connection SNI or HTTP Host observed from a raw packet.
@@ -640,7 +879,7 @@ func (m *Monitor) ObservePacketHost(proto string, srcIP netip.Addr, srcPort uint
 	if at.IsZero() {
 		at = time.Now()
 	}
-	fk := flowKey{Proto: proto, SrcIP: srcIP, SrcPt: srcPort, DstIP: dstIP, DstPt: dstPort}
+	fk := flowKey{Proto: protoToCode(proto), SrcIP: srcIP, SrcPt: srcPort, DstIP: dstIP, DstPt: dstPort}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -649,22 +888,28 @@ func (m *Monitor) ObservePacketHost(proto string, srcIP netip.Addr, srcPort uint
 		m.flowHost[fk] = flowHostHint{Domain: dom, Source: source, At: at}
 	}
 	if fb, ok := m.flowBind[fk]; ok {
+		upgraded := false
 		if sourcePriority(source) > sourcePriority(fb.DomainSource) || (fb.Domain == "" && dom != "") {
 			m.upgradeFlowDomainLocked(fb, dom, source, at)
+			upgraded = true
 		}
-		// Seed per-process fallback so sibling/pre-existing sockets of the same
-		// process to the same IP inherit the domain unless they have their own SNI/DNS.
 		if fb.PID > 0 {
 			k := pidIPKey{PID: fb.PID, IP: dstIP}
 			if _, exists := m.pidDNS[k]; !exists {
 				m.pidDNS[k] = dnsEntry{Domain: dom, Source: source, At: at}
 			}
-			dstStr := dstIP.String()
-			for _, other := range m.flowBind {
-				if other != fb && other.PID == fb.PID && other.DstIP == dstStr && other.Domain == "" && at.Sub(other.LastSeen) <= 30*time.Second {
-					m.upgradeFlowDomainLocked(other, dom, source, at)
+			// O(1) backfill of sibling domainless flows for the same (PID, IP).
+			if bucket := m.domainlessByIP[dstIP]; len(bucket) > 0 {
+				for _, other := range bucket {
+					if other != fb && other.PID == fb.PID && at.Sub(other.LastSeen) <= 30*time.Second {
+						m.upgradeFlowDomainLocked(other, dom, source, at)
+						upgraded = true
+					}
 				}
 			}
+		}
+		if upgraded {
+			m.rev.Add(1)
 		}
 	}
 }
@@ -681,13 +926,22 @@ func (m *Monitor) upgradeFlowDomainLocked(fb *flowBinding, newDomain, newSource 
 	oldDomain := fb.Domain
 	fb.Domain = newDomain
 	fb.DomainSource = newSource
+	if oldDomain == "" {
+		m.untrackDomainlessLocked(fb)
+	}
 
-	// Update matching event in live ring buffer (usually near the tail).
-	for i := len(m.liveEvents) - 1; i >= 0; i-- {
-		if m.liveEvents[i].ID == fb.EventID {
-			m.liveEvents[i].Domain = newDomain
-			m.liveEvents[i].DomainSource = newSource
-			break
+	// O(1) ring buffer update by contiguous EventID.
+	if m.ringCount > 0 && fb.EventID >= m.ringBaseID {
+		offset := fb.EventID - m.ringBaseID
+		if offset < uint64(m.ringCount) {
+			idx := m.ringHead + int(offset)
+			if idx >= m.ringCap {
+				idx -= m.ringCap
+			}
+			if m.ring[idx].ID == fb.EventID {
+				m.ring[idx].Domain = newDomain
+				m.ring[idx].DomainSource = newSource
+			}
 		}
 	}
 
@@ -716,7 +970,6 @@ func (m *Monitor) upgradeFlowDomainLocked(fb *flowBinding, newDomain, newSource 
 		return
 	}
 
-	// Move this single flow's count out of the old (empty or wrong-CDN) key into the accurate SNI/HTTP key.
 	if oldDomain == "" || sourcePriority(newSource) > sourcePriority(SourceDNSETW) {
 		m.decrementAggLocked(m.liveAgg, oldKey)
 		if bucket, ok := m.dirtyDaily[fb.DateKey]; ok {
@@ -724,18 +977,36 @@ func (m *Monitor) upgradeFlowDomainLocked(fb *flowBinding, newDomain, newSource 
 		}
 	}
 	m.upsertAggLocked(m.liveAgg, newKey, newRec)
+	m.liveUniqueCount.Store(int32(len(m.liveAgg)))
 	m.upsertDirtyLocked(fb.DateKey, newKey, newRec)
 	fb.AggKey = newKey
 }
 
 func (m *Monitor) appendLiveEventLocked(ev Event) {
-	m.liveEvents = append(m.liveEvents, ev)
-	maxN := m.cfg.MaxLiveEvents
-	if len(m.liveEvents) > maxN {
-		drop := len(m.liveEvents) - maxN
-		copy(m.liveEvents, m.liveEvents[drop:])
-		m.liveEvents = m.liveEvents[:maxN]
+	if m.ring == nil {
+		m.ring = make([]Event, m.ringCap)
 	}
+	if m.ringCount < m.ringCap {
+		if m.ringCount == 0 {
+			m.ringHead = 0
+			m.ringBaseID = ev.ID
+		}
+		idx := m.ringHead + m.ringCount
+		if idx >= m.ringCap {
+			idx -= m.ringCap
+		}
+		m.ring[idx] = ev
+		m.ringCount++
+		m.liveEventCount.Store(int32(m.ringCount))
+		return
+	}
+	// Ring is full: overwrite oldest slot in O(1), zero memmove.
+	m.ring[m.ringHead] = ev
+	m.ringHead++
+	if m.ringHead >= m.ringCap {
+		m.ringHead = 0
+	}
+	m.ringBaseID = m.ring[m.ringHead].ID
 }
 
 func (m *Monitor) upsertAggLocked(target map[string]*AggregatedRecord, key string, delta AggregatedRecord) {
@@ -782,8 +1053,6 @@ func (m *Monitor) upsertDirtyLocked(dateKey, aggKey string, delta AggregatedReco
 
 func (m *Monitor) gcCaches(now time.Time) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	for k, e := range m.pidDNS {
 		if now.Sub(e.At) > dnsCacheTTL {
 			delete(m.pidDNS, k)
@@ -796,6 +1065,9 @@ func (m *Monitor) gcCaches(now time.Time) {
 	}
 	for k, fb := range m.flowBind {
 		if now.Sub(fb.LastSeen) > flowStateTTL {
+			if fb.Domain == "" {
+				m.untrackDomainlessLocked(fb)
+			}
 			delete(m.flowBind, k)
 		}
 	}
@@ -805,7 +1077,10 @@ func (m *Monitor) gcCaches(now time.Time) {
 		}
 	}
 	if len(m.flowBind) > maxTrackedFlows {
-		for k := range m.flowBind {
+		for k, fb := range m.flowBind {
+			if fb.Domain == "" {
+				m.untrackDomainlessLocked(fb)
+			}
 			delete(m.flowBind, k)
 			if len(m.flowBind) <= maxTrackedFlows/2 {
 				break
@@ -820,6 +1095,24 @@ func (m *Monitor) gcCaches(now time.Time) {
 			}
 		}
 	}
+	if len(m.liveAgg) > maxLiveAgg {
+		for k, r := range m.liveAgg {
+			if now.Sub(r.LastSeen) > 2*time.Hour {
+				delete(m.liveAgg, k)
+			}
+			if len(m.liveAgg) <= maxLiveAgg/2 {
+				break
+			}
+		}
+		m.liveUniqueCount.Store(int32(len(m.liveAgg)))
+		m.rev.Add(1)
+	}
+	if len(m.ipStrCache) >= maxIPStrCache {
+		clear(m.ipStrCache)
+	}
+	m.mu.Unlock()
+
+	m.pidMu.Lock()
 	if len(m.pidInfo) > maxTrackedPIDs {
 		for k, v := range m.pidInfo {
 			if now.Sub(v.UpdatedAt) > 30*time.Minute {
@@ -827,4 +1120,5 @@ func (m *Monitor) gcCaches(now time.Time) {
 			}
 		}
 	}
+	m.pidMu.Unlock()
 }

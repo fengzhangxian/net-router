@@ -135,33 +135,85 @@ func (s AppSettingsStore) Path() string {
 	return filepath.Join(s.Root, appSettingsFileName)
 }
 
-func (s AppSettingsStore) Load() (AppSettings, error) {
-	raw, err := os.ReadFile(s.Path())
-	if errors.Is(err, os.ErrNotExist) {
-		return AppSettings{
-			Version: appSettingsVersion, WiredDisplayName: "主线路", WifiDisplayName: "备用线路",
-			SubscriptionIntervalMinutes: 30,
-			ConfigurationHistoryLimit:   defaultConfigurationHistoryLimit,
-			AutoFallback:                true,
-			ProxyCoreDisabled:           true,
-			AutoStartFlClash:            false,
-			BlockIPv6Egress:             true,
-			UIOverlayOpacity:            defaultOverlayOpacity,
-			UITheme:                     defaultSkinID,
-			UIFont:                      defaultFontID,
-			TableDensity:                defaultTableDensity,
-			AutoApplyOnStart:            true,
-			SetupCompleted:              false,
-			NetMonitorAutoStart:         true,
-			NetMonitorSNIEnabled:        true,
-			NetMonitorRetentionDays:     netmon.DefaultRetentionDays,
-		}, nil
+type cachedAppSettingsEntry struct {
+	size     int64
+	modTime  int64
+	settings AppSettings
+}
+
+const maxCachedAppSettingsEntries = 64
+
+var (
+	appSettingsCacheMu  sync.RWMutex
+	appSettingsCache    = make(map[string]cachedAppSettingsEntry)
+	appSettingsCacheGen = make(map[string]uint64)
+)
+
+func cloneAppSettings(s AppSettings) AppSettings {
+	s.AdapterDisplayNames = cloneStringMap(s.AdapterDisplayNames)
+	if len(s.LineProbeTargets) > 0 {
+		s.LineProbeTargets = append([]string(nil), s.LineProbeTargets...)
 	}
-	if err != nil {
-		return AppSettings{}, err
+	if len(s.FakeIPRanges) > 0 {
+		s.FakeIPRanges = append([]string(nil), s.FakeIPRanges...)
 	}
+	if s.DNS != nil {
+		dnsCopy := *s.DNS
+		s.DNS = &dnsCopy
+	}
+	return s
+}
+
+func invalidateAppSettingsCache(path string) {
+	cleanPath := filepath.Clean(path)
+	appSettingsCacheMu.Lock()
+	delete(appSettingsCache, cleanPath)
+	appSettingsCacheGen[cleanPath]++
+	appSettingsCacheMu.Unlock()
+}
+
+func putAppSettingsCache(cleanPath string, expectedGen uint64, entry cachedAppSettingsEntry) {
+	appSettingsCacheMu.Lock()
+	if appSettingsCacheGen[cleanPath] != expectedGen {
+		appSettingsCacheMu.Unlock()
+		return
+	}
+	if len(appSettingsCache) >= maxCachedAppSettingsEntries {
+		if _, exists := appSettingsCache[cleanPath]; !exists {
+			for k := range appSettingsCache {
+				delete(appSettingsCache, k)
+				break
+			}
+		}
+	}
+	appSettingsCache[cleanPath] = entry
+	appSettingsCacheMu.Unlock()
+}
+
+func defaultAppSettings() AppSettings {
+	return AppSettings{
+		Version: appSettingsVersion, WiredDisplayName: "主线路", WifiDisplayName: "备用线路",
+		SubscriptionIntervalMinutes: 30,
+		ConfigurationHistoryLimit:   defaultConfigurationHistoryLimit,
+		AutoFallback:                true,
+		ProxyCoreDisabled:           true,
+		AutoStartFlClash:            false,
+		BlockIPv6Egress:             true,
+		UIOverlayOpacity:            defaultOverlayOpacity,
+		UITheme:                     defaultSkinID,
+		UIFont:                      defaultFontID,
+		TableDensity:                defaultTableDensity,
+		AutoApplyOnStart:            true,
+		SetupCompleted:              false,
+		NetMonitorAutoStart:         true,
+		NetMonitorSNIEnabled:        true,
+		NetMonitorRetentionDays:     netmon.DefaultRetentionDays,
+	}
+}
+
+func parseAppSettingsBytes(raw []byte) (AppSettings, error) {
 	var settings AppSettings
-	if err = json.Unmarshal(raw, &settings); err != nil {
+	if err := json.Unmarshal(raw, &settings); err != nil {
 		return AppSettings{}, errAppSettingsCorrupt
 	}
 	if settings.Version < 1 || settings.Version > appSettingsVersion {
@@ -211,24 +263,101 @@ func (s AppSettingsStore) Load() (AppSettings, error) {
 		// ProxyClientID and GitHubMirrorPrefix default to empty (auto-detect & direct GitHub).
 	}
 	settings.Version = appSettingsVersion
-	settings, err = normalizeAppSettings(settings)
+	settings, err := normalizeAppSettings(settings)
 	if err != nil {
 		return AppSettings{}, err
 	}
 	return settings, nil
 }
 
-func (s AppSettingsStore) Save(settings AppSettings) error {
+func (s AppSettingsStore) Load() (AppSettings, error) {
+	cleanPath := filepath.Clean(s.Path())
+	appSettingsCacheMu.RLock()
+	genBefore := appSettingsCacheGen[cleanPath]
+	appSettingsCacheMu.RUnlock()
+
+	info, statErr := os.Stat(cleanPath)
+	if errors.Is(statErr, os.ErrNotExist) {
+		invalidateAppSettingsCache(cleanPath)
+		return defaultAppSettings(), nil
+	}
+	if statErr != nil {
+		return AppSettings{}, statErr
+	}
+	size := info.Size()
+	modTime := info.ModTime().UnixNano()
+
+	appSettingsCacheMu.RLock()
+	if cached, ok := appSettingsCache[cleanPath]; ok && cached.size == size && cached.modTime == modTime {
+		out := cloneAppSettings(cached.settings)
+		appSettingsCacheMu.RUnlock()
+		return out, nil
+	}
+	appSettingsCacheMu.RUnlock()
+
+	raw, err := os.ReadFile(cleanPath)
+	if errors.Is(err, os.ErrNotExist) {
+		invalidateAppSettingsCache(cleanPath)
+		return defaultAppSettings(), nil
+	}
+	if err != nil {
+		return AppSettings{}, err
+	}
+	settings, err := parseAppSettingsBytes(raw)
+	if err != nil {
+		return AppSettings{}, err
+	}
+	if int64(len(raw)) == size {
+		putAppSettingsCache(cleanPath, genBefore, cachedAppSettingsEntry{
+			size:     size,
+			modTime:  modTime,
+			settings: cloneAppSettings(settings),
+		})
+	}
+	return settings, nil
+}
+
+func (s AppSettingsStore) saveAndNormalize(settings AppSettings) (AppSettings, error) {
 	settings.Version = appSettingsVersion
 	settings, err := normalizeAppSettings(settings)
 	if err != nil {
-		return err
+		return AppSettings{}, err
 	}
 	raw, err := json.MarshalIndent(settings, "", "  ")
 	if err != nil {
-		return err
+		return AppSettings{}, err
 	}
-	return storage.WritePrivateFileAtomic(s.Path(), raw)
+	cleanPath := filepath.Clean(s.Path())
+	appSettingsCacheMu.Lock()
+	delete(appSettingsCache, cleanPath)
+	appSettingsCacheGen[cleanPath]++
+	genBeforeWrite := appSettingsCacheGen[cleanPath]
+	appSettingsCacheMu.Unlock()
+	if err := storage.WritePrivateFileAtomic(cleanPath, raw); err != nil {
+		return AppSettings{}, err
+	}
+	appSettingsCacheMu.Lock()
+	intervening := appSettingsCacheGen[cleanPath] != genBeforeWrite
+	appSettingsCacheGen[cleanPath]++
+	genAfterWrite := appSettingsCacheGen[cleanPath]
+	appSettingsCacheMu.Unlock()
+	if !intervening {
+		if info, statErr := os.Stat(cleanPath); statErr == nil && info.Size() == int64(len(raw)) {
+			putAppSettingsCache(cleanPath, genAfterWrite, cachedAppSettingsEntry{
+				size:     info.Size(),
+				modTime:  info.ModTime().UnixNano(),
+				settings: cloneAppSettings(settings),
+			})
+		}
+	}
+	return settings, nil
+}
+
+func (s AppSettingsStore) Save(settings AppSettings) error {
+	appSettingsWriteMu.Lock()
+	defer appSettingsWriteMu.Unlock()
+	_, err := s.saveAndNormalize(settings)
+	return err
 }
 
 // appSettingsWriteMu serializes whole read-modify-write cycles on the settings
@@ -255,6 +384,7 @@ func (s AppSettingsStore) Update(mutate func(*AppSettings) error) (AppSettings, 
 		// no save can replace would leave the program unconfigurable, and the
 		// values it held are unrecoverable once decoding failed.
 		if _, quarantineErr := quarantineStateFile(s.Path()); quarantineErr == nil || errors.Is(quarantineErr, os.ErrNotExist) {
+			invalidateAppSettingsCache(s.Path())
 			repaired = true
 			logging.AppendRuntimeLog(s.Root, "应用设置文件损坏，已隔离并将按默认值重建")
 			settings, err = s.Load()
@@ -268,17 +398,14 @@ func (s AppSettingsStore) Update(mutate func(*AppSettings) error) (AppSettings, 
 	if err := mutate(&settings); err != nil {
 		return AppSettings{}, err
 	}
-	if err := s.Save(settings); err != nil {
+	saved, err := s.saveAndNormalize(settings)
+	if err != nil {
 		if repaired {
 			return AppSettings{}, fmt.Errorf("应用设置已隔离，但重建失败：%w", err)
 		}
 		return AppSettings{}, err
 	}
-	// Return what landed on disk, including the normalization Save applies.
-	if saved, loadErr := s.Load(); loadErr == nil {
-		settings = saved
-	}
-	return settings, nil
+	return cloneAppSettings(saved), nil
 }
 
 func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
@@ -470,6 +597,70 @@ func cloneStringMap(src map[string]string) map[string]string {
 	return dst
 }
 
+var errYAMLOverrideNeedsFullDecode = errors.New("yaml override requires full decode")
+
+func validateYAMLOverrideTree(node *yaml.Node, depth int) error {
+	if node == nil {
+		return errors.New("配置覆盖包含重复键或无效结构")
+	}
+	if depth > 64 || node.Kind == yaml.AliasNode || node.Style&yaml.TaggedStyle != 0 {
+		return errYAMLOverrideNeedsFullDecode
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			if err := validateYAMLOverrideTree(child, depth+1); err != nil {
+				return err
+			}
+		}
+	case yaml.ScalarNode:
+		switch node.ShortTag() {
+		case "!!str", "!!bool", "!!int", "!!float", "!!null":
+			return nil
+		default:
+			return errYAMLOverrideNeedsFullDecode
+		}
+	case yaml.MappingNode:
+		n := len(node.Content)
+		if n%2 != 0 {
+			return errors.New("配置覆盖包含重复键或无效结构")
+		}
+		for i := 0; i < n; i += 2 {
+			ki := node.Content[i]
+			if ki == nil || ki.Kind != yaml.ScalarNode || ki.Style&yaml.TaggedStyle != 0 || ki.ShortTag() != "!!str" {
+				return errYAMLOverrideNeedsFullDecode
+			}
+		}
+		if n > 2 {
+			if n <= 16 {
+				for i := 0; i < n; i += 2 {
+					vi := node.Content[i].Value
+					for j := i + 2; j < n; j += 2 {
+						if vi == node.Content[j].Value {
+							return errors.New("配置覆盖包含重复键或无效结构")
+						}
+					}
+				}
+			} else {
+				seen := make(map[string]struct{}, n/2)
+				for i := 0; i < n; i += 2 {
+					v := node.Content[i].Value
+					if _, dup := seen[v]; dup {
+						return errors.New("配置覆盖包含重复键或无效结构")
+					}
+					seen[v] = struct{}{}
+				}
+			}
+		}
+		for i := 1; i < n; i += 2 {
+			if err := validateYAMLOverrideTree(node.Content[i], depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func validateProfileOverridesYAML(raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -485,11 +676,15 @@ func validateProfileOverridesYAML(raw string) error {
 	if len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
 		return errors.New("配置覆盖根节点必须为映射结构（key: value）")
 	}
-	var check map[string]any
-	if err := document.Content[0].Decode(&check); err != nil {
-		return errors.New("配置覆盖包含重复键或无效结构")
+	err := validateYAMLOverrideTree(document.Content[0], 0)
+	if errors.Is(err, errYAMLOverrideNeedsFullDecode) {
+		var check map[string]any
+		if decodeErr := document.Content[0].Decode(&check); decodeErr != nil {
+			return fmt.Errorf("配置覆盖包含重复键或无效结构：%v", decodeErr)
+		}
+		return nil
 	}
-	return nil
+	return err
 }
 
 func validateControllerURL(value string) (string, error) {

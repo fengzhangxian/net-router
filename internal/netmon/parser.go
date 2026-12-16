@@ -8,7 +8,7 @@ import (
 )
 
 type parsedPacket struct {
-	Proto   string
+	Proto   uint8
 	SrcIP   netip.Addr
 	SrcPort uint16
 	DstIP   netip.Addr
@@ -17,7 +17,7 @@ type parsedPacket struct {
 }
 
 // parseRawPacket extracts IPv4/IPv6 + TCP/UDP 5-tuple and L4 payload from a raw
-// Ethernet, 802.1Q VLAN, or raw L3 IP (TUN/VPN) packet fragment.
+// Ethernet, 802.1Q VLAN, or raw L3 IP (TUN/VPN) packet fragment with zero heap allocations.
 func parseRawPacket(pkt []byte) (parsedPacket, bool) {
 	if len(pkt) < 20 {
 		return parsedPacket{}, false
@@ -65,24 +65,27 @@ func parseRawPacket(pkt []byte) (parsedPacket, bool) {
 			ipPkt = ipPkt[:totalLen]
 		}
 		l4Proto = ipPkt[9]
-		out.SrcIP, _ = netip.AddrFromSlice(ipPkt[12:16])
-		out.DstIP, _ = netip.AddrFromSlice(ipPkt[16:20])
 		l4 = ipPkt[ihl:]
+		if l4Proto != 6 && l4Proto != 17 {
+			return parsedPacket{}, false
+		}
+		out.SrcIP = netip.AddrFrom4([4]byte{ipPkt[12], ipPkt[13], ipPkt[14], ipPkt[15]})
+		out.DstIP = netip.AddrFrom4([4]byte{ipPkt[16], ipPkt[17], ipPkt[18], ipPkt[19]})
 	case 6:
 		if len(ipPkt) < 40 {
 			return parsedPacket{}, false
 		}
 		l4Proto = ipPkt[6]
-		out.SrcIP, _ = netip.AddrFromSlice(ipPkt[8:24])
-		out.DstIP, _ = netip.AddrFromSlice(ipPkt[24:40])
 		l4 = ipPkt[40:]
+		if l4Proto != 6 && l4Proto != 17 {
+			return parsedPacket{}, false
+		}
+		var s6, d6 [16]byte
+		copy(s6[:], ipPkt[8:24])
+		copy(d6[:], ipPkt[24:40])
+		out.SrcIP = netip.AddrFrom16(s6).Unmap()
+		out.DstIP = netip.AddrFrom16(d6).Unmap()
 	default:
-		return parsedPacket{}, false
-	}
-
-	out.SrcIP = out.SrcIP.Unmap()
-	out.DstIP = out.DstIP.Unmap()
-	if !out.SrcIP.IsValid() || !out.DstIP.IsValid() {
 		return parsedPacket{}, false
 	}
 
@@ -91,20 +94,20 @@ func parseRawPacket(pkt []byte) (parsedPacket, bool) {
 		if len(l4) < 20 {
 			return parsedPacket{}, false
 		}
-		out.Proto = "TCP"
-		out.SrcPort = binary.BigEndian.Uint16(l4[0:2])
-		out.DstPort = binary.BigEndian.Uint16(l4[2:4])
 		dataOff := int(l4[12]>>4) * 4
-		if dataOff < 20 || dataOff > len(l4) {
+		if dataOff < 20 || dataOff >= len(l4) {
 			return parsedPacket{}, false
 		}
+		out.Proto = protoTCP
+		out.SrcPort = binary.BigEndian.Uint16(l4[0:2])
+		out.DstPort = binary.BigEndian.Uint16(l4[2:4])
 		out.Payload = l4[dataOff:]
 		return out, true
 	case 17: // UDP
 		if len(l4) < 8 {
 			return parsedPacket{}, false
 		}
-		out.Proto = "UDP"
+		out.Proto = protoUDP
 		out.SrcPort = binary.BigEndian.Uint16(l4[0:2])
 		out.DstPort = binary.BigEndian.Uint16(l4[2:4])
 		out.Payload = l4[8:]
@@ -175,7 +178,7 @@ func parseTLSSNI(rec []byte) string {
 					break
 				}
 				if nameType == 0x00 {
-					return normalizeDomain(string(hs[p : p+nameLen]))
+					return normalizeDomainBytes(hs[p : p+nameLen])
 				}
 				p += nameLen
 			}
@@ -185,49 +188,119 @@ func parseTLSSNI(rec []byte) string {
 	return ""
 }
 
-var httpMethodPrefixes = [][]byte{
-	[]byte("GET "), []byte("POST "), []byte("HEAD "),
-	[]byte("PUT "), []byte("DELETE "), []byte("OPTIONS "),
-	[]byte("PATCH "), []byte("CONNECT "),
-}
-
-// parseHTTPHost extracts the Host header from a plaintext HTTP/1.x request.
+// parseHTTPHost extracts the Host header from a plaintext HTTP/1.x request
+// using a zero-allocation line scan with O(1) first-byte pre-filtering.
 func parseHTTPHost(p []byte) string {
-	matched := false
-	for _, pre := range httpMethodPrefixes {
-		if bytes.HasPrefix(p, pre) {
-			matched = true
-			break
-		}
-	}
-	if !matched {
+	if len(p) < 16 {
 		return ""
 	}
+	// Fast first-byte reject for 99% of encrypted/binary TCP payloads.
+	switch p[0] {
+	case 'G':
+		if p[1] != 'E' || p[2] != 'T' || p[3] != ' ' {
+			return ""
+		}
+	case 'P':
+		if !((p[1] == 'O' && p[2] == 'S' && p[3] == 'T' && p[4] == ' ') ||
+			(p[1] == 'U' && p[2] == 'T' && p[3] == ' ') ||
+			(p[1] == 'A' && p[2] == 'T' && p[3] == 'C' && p[4] == 'H' && p[5] == ' ')) {
+			return ""
+		}
+	case 'H':
+		if p[1] != 'E' || p[2] != 'A' || p[3] != 'D' || p[4] != ' ' {
+			return ""
+		}
+	case 'D':
+		if len(p) < 7 || p[1] != 'E' || p[2] != 'L' || p[3] != 'E' || p[4] != 'T' || p[5] != 'E' || p[6] != ' ' {
+			return ""
+		}
+	case 'O':
+		if len(p) < 8 || p[1] != 'P' || p[2] != 'T' || p[3] != 'I' || p[4] != 'O' || p[5] != 'N' || p[6] != 'S' || p[7] != ' ' {
+			return ""
+		}
+	case 'C':
+		if len(p) < 8 || p[1] != 'O' || p[2] != 'N' || p[3] != 'N' || p[4] != 'E' || p[5] != 'C' || p[6] != 'T' || p[7] != ' ' {
+			return ""
+		}
+	default:
+		return ""
+	}
+
 	if len(p) > 2048 {
 		p = p[:2048]
 	}
-	lines := bytes.Split(p, []byte("\r\n"))
-	for _, line := range lines[1:] {
+	// Skip request line.
+	nl := bytes.IndexByte(p, '\n')
+	if nl < 0 || nl+1 >= len(p) {
+		return ""
+	}
+	rest := p[nl+1:]
+	for len(rest) > 0 {
+		end := bytes.IndexByte(rest, '\n')
+		var line []byte
+		if end < 0 {
+			line = rest
+			rest = nil
+		} else {
+			line = rest[:end]
+			rest = rest[end+1:]
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
 		if len(line) == 0 {
 			break
 		}
-		if len(line) > 5 && bytes.EqualFold(line[:5], []byte("Host:")) {
-			h := strings.TrimSpace(string(line[5:]))
-			// Strip optional :port (handling IPv6 bracket notation safely).
-			if strings.HasPrefix(h, "[") {
+		if len(line) > 5 &&
+			(line[0] == 'H' || line[0] == 'h') &&
+			(line[1] == 'o' || line[1] == 'O') &&
+			(line[2] == 's' || line[2] == 'S') &&
+			(line[3] == 't' || line[3] == 'T') &&
+			line[4] == ':' {
+			val := line[5:]
+			for len(val) > 0 && (val[0] == ' ' || val[0] == '\t') {
+				val = val[1:]
+			}
+			for len(val) > 0 && (val[len(val)-1] == ' ' || val[len(val)-1] == '\t') {
+				val = val[:len(val)-1]
+			}
+			if len(val) == 0 || val[0] == '[' {
 				return ""
 			}
-			if idx := strings.IndexByte(h, ':'); idx > 0 {
-				h = h[:idx]
+			if colon := bytes.IndexByte(val, ':'); colon > 0 {
+				val = val[:colon]
 			}
-			return normalizeDomain(h)
+			return normalizeDomainBytes(val)
 		}
 	}
 	return ""
 }
 
+// skipDNSName advances past a wire-format DNS name (including compression pointers)
+// with zero allocations.
+func skipDNSName(msg []byte, off int) (int, bool) {
+	for steps := 0; steps < 64 && off < len(msg); steps++ {
+		l := int(msg[off])
+		if l == 0 {
+			return off + 1, true
+		}
+		if l&0xC0 == 0xC0 {
+			if off+1 >= len(msg) {
+				return off, false
+			}
+			return off + 2, true
+		}
+		if l > 63 {
+			return off, false
+		}
+		off += 1 + l
+	}
+	return off, false
+}
+
 func parseDNSName(msg []byte, off int) (string, int, bool) {
-	var labels []string
+	var buf [256]byte
+	n := 0
 	jumped := false
 	origOff := off
 	for steps := 0; steps < 64 && off < len(msg); steps++ {
@@ -236,7 +309,7 @@ func parseDNSName(msg []byte, off int) (string, int, bool) {
 			if !jumped {
 				origOff = off + 1
 			}
-			return strings.Join(labels, "."), origOff, true
+			return normalizeDomainBytes(buf[:n]), origOff, true
 		}
 		if l&0xC0 == 0xC0 {
 			if off+1 >= len(msg) {
@@ -257,10 +330,15 @@ func parseDNSName(msg []byte, off int) (string, int, bool) {
 			return "", off, false
 		}
 		off++
-		if off+l > len(msg) {
+		if off+l > len(msg) || n+l+1 >= len(buf) {
 			return "", off, false
 		}
-		labels = append(labels, string(msg[off:off+l]))
+		if n > 0 {
+			buf[n] = '.'
+			n++
+		}
+		copy(buf[n:], msg[off:off+l])
+		n += l
 		off += l
 	}
 	return "", off, false
@@ -284,18 +362,28 @@ func parseDNSResponse(msg []byte) (string, []netip.Addr) {
 	off := 12
 	var qname string
 	for i := 0; i < qdCount; i++ {
-		name, next, ok := parseDNSName(msg, off)
-		if !ok || next+4 > len(msg) {
-			return "", nil
-		}
 		if i == 0 {
-			qname = normalizeDomain(name)
+			name, next, ok := parseDNSName(msg, off)
+			if !ok || next+4 > len(msg) {
+				return "", nil
+			}
+			qname = name
+			off = next + 4
+		} else {
+			next, ok := skipDNSName(msg, off)
+			if !ok || next+4 > len(msg) {
+				return "", nil
+			}
+			off = next + 4
 		}
-		off = next + 4
 	}
-	var ips []netip.Addr
+	if qname == "" {
+		return "", nil
+	}
+	var stackIPs [8]netip.Addr
+	ips := stackIPs[:0]
 	for i := 0; i < anCount && off < len(msg); i++ {
-		_, next, ok := parseDNSName(msg, off)
+		next, ok := skipDNSName(msg, off)
 		if !ok || next+10 > len(msg) {
 			break
 		}
@@ -307,57 +395,141 @@ func parseDNSResponse(msg []byte) (string, []netip.Addr) {
 		}
 		switch {
 		case rtype == 1 && rdlen == 4:
-			if addr, ok := netip.AddrFromSlice(msg[rdataStart : rdataStart+4]); ok {
-				ips = append(ips, addr.Unmap())
-			}
+			ips = append(ips, netip.AddrFrom4([4]byte{
+				msg[rdataStart], msg[rdataStart+1], msg[rdataStart+2], msg[rdataStart+3],
+			}))
 		case rtype == 28 && rdlen == 16:
-			if addr, ok := netip.AddrFromSlice(msg[rdataStart : rdataStart+16]); ok {
-				ips = append(ips, addr.Unmap())
-			}
+			var a6 [16]byte
+			copy(a6[:], msg[rdataStart:rdataStart+16])
+			ips = append(ips, netip.AddrFrom16(a6).Unmap())
 		}
 		off = rdataStart + rdlen
 	}
-	return qname, ips
+	if len(ips) == 0 {
+		return qname, nil
+	}
+	out := make([]netip.Addr, len(ips))
+	copy(out, ips)
+	return qname, out
 }
 
 // extractIPsFromDNSResult parses Windows DNS-Client ETW QueryResults strings
-// such as "type: 5 cdn.example.com;::ffff:1.2.3.4;5.6.7.8;".
+// such as "type: 5 cdn.example.com;::ffff:1.2.3.4;5.6.7.8;" without strings.Split.
 func extractIPsFromDNSResult(res string) []netip.Addr {
-	if strings.TrimSpace(res) == "" {
+	if len(res) == 0 {
 		return nil
 	}
-	var ips []netip.Addr
-	for _, tok := range strings.Split(res, ";") {
+	var stackIPs [8]netip.Addr
+	ips := stackIPs[:0]
+	for len(res) > 0 {
+		var tok string
+		if idx := strings.IndexByte(res, ';'); idx >= 0 {
+			tok = res[:idx]
+			res = res[idx+1:]
+		} else {
+			tok = res
+			res = ""
+		}
 		tok = strings.TrimSpace(tok)
 		if tok == "" {
 			continue
 		}
-		if idx := strings.LastIndexAny(tok, " \t"); idx >= 0 {
-			tok = strings.TrimSpace(tok[idx+1:])
+		if sp := strings.LastIndexAny(tok, " \t"); sp >= 0 {
+			tok = strings.TrimSpace(tok[sp+1:])
+		}
+		if len(tok) < 2 {
+			continue
+		}
+		// Quick reject non-IP tokens (e.g. CNAME hostnames without colons and starting with a letter).
+		c0 := tok[0]
+		if (c0 < '0' || c0 > '9') && c0 != ':' && strings.IndexByte(tok, ':') < 0 {
+			continue
 		}
 		if addr, err := netip.ParseAddr(tok); err == nil {
 			ips = append(ips, addr.Unmap())
 		}
 	}
-	return ips
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, len(ips))
+	copy(out, ips)
+	return out
+}
+
+// normalizeDomainBytes validates, lowercases, and trims trailing dots/whitespace
+// into a single string allocation.
+func normalizeDomainBytes(raw []byte) string {
+	for len(raw) > 0 && (raw[0] == ' ' || raw[0] == '\t') {
+		raw = raw[1:]
+	}
+	for len(raw) > 0 && (raw[len(raw)-1] == ' ' || raw[len(raw)-1] == '\t' || raw[len(raw)-1] == '.') {
+		raw = raw[:len(raw)-1]
+	}
+	if len(raw) == 0 || len(raw) > 253 {
+		return ""
+	}
+	var buf [256]byte
+	hasAlpha := false
+	for i, c := range raw {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+			hasAlpha = true
+		} else if c >= 'a' && c <= 'z' {
+			hasAlpha = true
+		} else if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+			return ""
+		}
+		buf[i] = c
+	}
+	s := string(buf[:len(raw)])
+	// Only numeric/hex-dot strings could possibly be literal IP addresses.
+	if !hasAlpha {
+		if _, err := netip.ParseAddr(s); err == nil {
+			return ""
+		}
+	}
+	return s
 }
 
 // normalizeDomain sanitizes a candidate domain name and rejects literal IPs or
 // malformed strings.
 func normalizeDomain(raw string) string {
-	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
-	if s == "" || len(s) > 253 {
+	s := strings.TrimSpace(raw)
+	for len(s) > 0 && s[len(s)-1] == '.' {
+		s = s[:len(s)-1]
+	}
+	if len(s) == 0 || len(s) > 253 {
 		return ""
 	}
-	if _, err := netip.ParseAddr(s); err == nil {
-		return ""
-	}
+	hasAlpha := false
+	needLower := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
-			continue
+		if c >= 'A' && c <= 'Z' {
+			hasAlpha = true
+			needLower = true
+		} else if c >= 'a' && c <= 'z' {
+			hasAlpha = true
+		} else if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+			return ""
 		}
-		return ""
+	}
+	if needLower {
+		var buf [256]byte
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		s = string(buf[:len(s)])
+	}
+	if !hasAlpha {
+		if _, err := netip.ParseAddr(s); err == nil {
+			return ""
+		}
 	}
 	return s
 }

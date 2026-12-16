@@ -156,6 +156,7 @@ type TopologyWorkbenchState struct {
 	CanvasOriginX      float32
 	CanvasOriginY      float32
 	cachedGraphKey     topoGraphCacheKey
+	cachedGraphEgress  []EgressPreference
 	cachedGraphValid   bool
 	cachedGraph        FlowGraph
 	cachedEdgeVersion  uint64
@@ -163,47 +164,67 @@ type TopologyWorkbenchState struct {
 	cachedEdgeCurves   []topoCachedEdge
 }
 
+const topoBezierSamples = 13
+
 type topoGraphCacheKey struct {
-	lastRefresh      string
-	adaptersLen      int
-	routesLen        int
-	elevated         bool
-	schemeMode       string
-	schemeWired      string
-	schemeWifi       string
-	schemeEgress     string
-	schemeEnabled    bool
-	schemeAutoAdapt  bool
-	wiredDisplay     string
-	wifiDisplay      string
-	adapterNamesRev  uint64
-	proxyDisabled    bool
-	autoFallback     bool
-	probeProbedAt    int64
-	probeCtrlOK      bool
-	probeExe         string
-	gatewayStamp     uint64
-	programsLen      int
-	domainsLen       int
-	routeRulesLen    int
-	rulesRev         uint64
-	draftRevision    uint64
-	draftChanges     int
-	draftMode        string
-	draftPrimary     string
-	draftProxyUp     string
-	draftProxyOff    int8 // -1 unset, 0 false, 1 true
-	selectedNode     string
-	selectedGroup    string
-	drawerOpen       bool
-	traceInput       string
-	traceResultInput string
-	traceResultLine  string
+	lastRefresh        string
+	snapHash           uint64
+	adaptersLen        int
+	routesLen          int
+	elevated           bool
+	tunnelState        ProxyTunnelState
+	tunnelAdapterID    string
+	tunnelAdapterName  string
+	tunnelAdapterLUID  uint64
+	hasScheme          bool
+	schemeMode         string
+	schemeWiredID      string
+	schemeWiredName    string
+	schemeWifiID       string
+	schemeWifiName     string
+	schemeEnabled       bool
+	schemeAutoAdapt     bool
+	schemeProfileActive bool
+	wired               string
+	wifi               string
+	wiredDisplay       string
+	wifiDisplay        string
+	adapterNamesRev    uint64
+	proxyDisabled      bool
+	autoFallback       bool
+	proxyClientID      string
+	proxyExeName       string
+	proxyExePath       string
+	flClashExePath     string
+	probeProbedAt      int64
+	probeCtrlOK        bool
+	probeExe           string
+	gatewayStamp       uint64
+	programsLen        int
+	domainsLen         int
+	routeRulesLen      int
+	rulesRev           uint64
+	draftRevision      uint64
+	draftChanges       int
+	draftMode          string
+	draftPrimary       string
+	draftProxyUp       string
+	draftProxyOff      int8 // -1 unset, 0 false, 1 true
+	selectedNode       string
+	selectedGroup      string
+	drawerOpen         bool
+	traceInput         string
+	traceResultPresent bool
+	traceResultInput   string
+	traceResultKind    string
+	traceResultMatched string
+	traceResultLine    string
+	traceResultAdapter string
 }
 
 type topoCachedEdge struct {
 	sx, sy, c1x, c1y, c2x, c2y, ex, ey float32
-	pts                                [25][2]float32
+	pts                                [topoBezierSamples][2]float32
 	kind                               string
 	dashed                             bool
 	highlighted                        bool
@@ -304,8 +325,9 @@ type FlowGraph struct {
 	ProxyFeatureEnabled bool
 	ProxyEnabled        bool
 	ProxyOnline         bool
-	ProxyStatusLabel   string
-	ProxyTrafficBPS    float64
+	ProxyStatusLabel    string
+	ProxyNodeTitle      string
+	ProxyTrafficBPS     float64
 	ProxyUplinkNICID   string
 	ProxyUplinkName    string
 	DirectNICID        string
@@ -323,6 +345,19 @@ type FlowGraph struct {
 	TraceActive        bool
 	TraceHighlightNode map[string]bool
 	TraceSummary       string
+	hasTraffic         bool
+}
+
+func rawEgressPrefsEqual(a, b []EgressPreference) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // BuildFlowGraph constructs (or returns the cached) live 3-column network
@@ -353,61 +388,77 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			draftProxyOff = 0
 		}
 	}
-	traceResInput, traceResLine := "", ""
+	tunnel := a.cachedProxyTunnel()
+	traceResPresent := false
+	traceResInput, traceResKind, traceResMatched, traceResLine, traceResAdapter := "", "", "", "", ""
 	if a.topo.TraceResult != nil {
+		traceResPresent = true
 		traceResInput = a.topo.TraceResult.Input
-		traceResLine = a.topo.TraceResult.Line + "|" + a.topo.TraceResult.Adapter
-	}
-	var egressKeyBuf strings.Builder
-	for i, pref := range baseScheme.DefaultEgress {
-		if i > 0 {
-			egressKeyBuf.WriteByte(',')
-		}
-		egressKeyBuf.WriteString(pref.ID)
+		traceResKind = a.topo.TraceResult.Kind
+		traceResMatched = a.topo.TraceResult.Matched
+		traceResLine = a.topo.TraceResult.Line
+		traceResAdapter = a.topo.TraceResult.Adapter
 	}
 	cacheKey := topoGraphCacheKey{
-		lastRefresh:      a.lastRefresh,
-		adaptersLen:      len(snapshot.Adapters),
-		routesLen:        len(snapshot.Routes),
-		elevated:         snapshot.Elevated,
-		schemeMode:       baseScheme.Mode,
-		schemeWired:      baseScheme.WiredID + "|" + baseScheme.WiredName,
-		schemeWifi:       baseScheme.WifiID + "|" + baseScheme.WifiName,
-		schemeEgress:     egressKeyBuf.String(),
-		schemeEnabled:    baseScheme.Enabled,
-		schemeAutoAdapt:  baseScheme.AutoAdaptNICs,
-		wiredDisplay:     a.wiredDisplayName,
-		wifiDisplay:      a.wifiDisplayName,
-		adapterNamesRev:  a.adapterNamesRev,
-		proxyDisabled:    settings.ProxyCoreDisabled,
-		autoFallback:     settings.AutoFallback,
-		probeProbedAt:    a.envProbe.ProbedAt.UnixNano(),
-		probeCtrlOK:      a.envProbe.ControllerOK,
-		probeExe:         a.envProbe.ExecutablePath,
-		gatewayStamp:     a.lineGateways.stateStamp(),
-		programsLen:      len(a.programs),
-		domainsLen:       len(a.domainRules),
-		routeRulesLen:    len(a.routeRules),
-		rulesRev:         a.topo.rulesRev,
-		draftRevision:    a.topo.Draft.Revision,
-		draftChanges:     a.topo.Draft.ChangeCount(),
-		draftMode:        a.topo.Draft.ModeOverride,
-		draftPrimary:     a.topo.Draft.PrimaryNICID,
-		draftProxyUp:     a.topo.Draft.ProxyUplinkNICID,
-		draftProxyOff:    draftProxyOff,
-		selectedNode:     a.topo.SelectedNodeID,
-		selectedGroup:    a.topo.SelectedGroupKey,
-		drawerOpen:       a.topo.DrawerOpen,
-		traceInput:       strings.TrimSpace(a.topo.TraceInput),
-		traceResultInput: traceResInput,
-		traceResultLine:  traceResLine,
+		lastRefresh:        a.lastRefresh,
+		snapHash:           uiCacheSnapshotHash(snapshot),
+		adaptersLen:        len(snapshot.Adapters),
+		routesLen:          len(snapshot.Routes),
+		elevated:           snapshot.Elevated,
+		tunnelState:        tunnel.State,
+		tunnelAdapterID:    tunnel.Adapter.ID,
+		tunnelAdapterName:  tunnel.Adapter.Name,
+		tunnelAdapterLUID:  tunnel.Adapter.LUID,
+		hasScheme:          a.scheme != nil,
+		schemeMode:         baseScheme.Mode,
+		schemeWiredID:      baseScheme.WiredID,
+		schemeWiredName:    baseScheme.WiredName,
+		schemeWifiID:       baseScheme.WifiID,
+		schemeWifiName:     baseScheme.WifiName,
+		schemeEnabled:       baseScheme.Enabled,
+		schemeAutoAdapt:     baseScheme.AutoAdaptNICs,
+		schemeProfileActive: profileConfigured(baseScheme),
+		wired:               a.wired,
+		wifi:               a.wifi,
+		wiredDisplay:       a.wiredDisplayName,
+		wifiDisplay:        a.wifiDisplayName,
+		adapterNamesRev:    a.adapterNamesRev,
+		proxyDisabled:      settings.ProxyCoreDisabled,
+		autoFallback:       settings.AutoFallback,
+		proxyClientID:      settings.ProxyClientID,
+		proxyExeName:       settings.ProxyExecutableName,
+		proxyExePath:       settings.ProxyExecutablePath,
+		flClashExePath:     settings.FlClashExePath,
+		probeProbedAt:      a.envProbe.ProbedAt.UnixNano(),
+		probeCtrlOK:        a.envProbe.ControllerOK,
+		probeExe:           a.envProbe.ExecutablePath,
+		gatewayStamp:       a.lineGateways.stateStamp(),
+		programsLen:        len(a.programs),
+		domainsLen:         len(a.domainRules),
+		routeRulesLen:      len(a.routeRules),
+		rulesRev:           a.topo.rulesRev,
+		draftRevision:      a.topo.Draft.Revision,
+		draftChanges:       a.topo.Draft.ChangeCount(),
+		draftMode:          a.topo.Draft.ModeOverride,
+		draftPrimary:       a.topo.Draft.PrimaryNICID,
+		draftProxyUp:       a.topo.Draft.ProxyUplinkNICID,
+		draftProxyOff:      draftProxyOff,
+		selectedNode:       a.topo.SelectedNodeID,
+		selectedGroup:      a.topo.SelectedGroupKey,
+		drawerOpen:         a.topo.DrawerOpen,
+		traceInput:         strings.TrimSpace(a.topo.TraceInput),
+		traceResultPresent: traceResPresent,
+		traceResultInput:   traceResInput,
+		traceResultKind:    traceResKind,
+		traceResultMatched: traceResMatched,
+		traceResultLine:    traceResLine,
+		traceResultAdapter: traceResAdapter,
 	}
-	if a.topo.cachedGraphValid && a.topo.cachedGraphKey == cacheKey {
+	if a.topo.cachedGraphValid && a.topo.cachedGraphKey == cacheKey && rawEgressPrefsEqual(a.topo.cachedGraphEgress, baseScheme.DefaultEgress) {
 		a.refreshFlowGraphTraffic(&a.topo.cachedGraph)
 		return a.topo.cachedGraph
 	}
 
-	tunnel := a.cachedProxyTunnel()
 	env := EvaluateNetworkEnvironmentWithTunnel(snapshot, settings, tunnel, a.envProbe)
 
 	if a.scheme == nil {
@@ -495,6 +546,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		ProxyEnabled:        proxyEnabled,
 		ProxyOnline:         proxyOnline,
 		ProxyStatusLabel:    env.ProxyLabel,
+		ProxyNodeTitle:      a.activeProxyNodeTitle(),
 		TraceHighlightNode:  make(map[string]bool),
 	}
 
@@ -648,52 +700,84 @@ func (a *App) BuildFlowGraph() FlowGraph {
 
 	// Collect active non-proxy VPN tunnels (Column 2).
 	proxyTunnelID := env.ProxyTunnel.Adapter.ID
-	routeCountByAdapter := make(map[string][]string)
-	for _, r := range snapshot.Routes {
-		if r.Prefix == "0.0.0.0/0" || strings.HasPrefix(r.Prefix, "224.") || strings.HasPrefix(r.Prefix, "255.") || strings.HasPrefix(r.Prefix, "127.") || strings.HasPrefix(r.Prefix, "169.254.") {
-			continue
-		}
-		if p, err := netip.ParsePrefix(r.Prefix); err == nil && p.Addr().Is4() && !p.Addr().IsMulticast() {
-			// Skip subnet broadcast /32 host routes (e.g. 10.0.0.255/32) generated by Windows.
-			if p.Bits() == 32 && p.Addr().As4()[3] == 255 {
-				continue
-			}
-			routeCountByAdapter[r.InterfaceID] = append(routeCountByAdapter[r.InterfaceID], r.Prefix)
-		}
-	}
-	for _, ad := range snapshot.Adapters {
+	vpnIndexByID := make(map[string]int, 4)
+	vpnAdapterIndices := make([]int, 0, 4)
+	for i, ad := range snapshot.Adapters {
 		if !ad.Up || !adapterIsTunnel(ad) || ad.ID == proxyTunnelID {
 			continue
 		}
-		ipv4 := firstUsableAdapterIPv4(ad.Addresses)
-		ipText := ""
-		if ipv4.IsValid() {
-			ipText = ipv4.String()
-		}
-		cidrs := uniqueStrings(routeCountByAdapter[ad.ID])
-		sort.SliceStable(cidrs, func(i, j int) bool {
-			pi, ei := netip.ParsePrefix(cidrs[i])
-			pj, ej := netip.ParsePrefix(cidrs[j])
-			if ei == nil && ej == nil && pi.Bits() != pj.Bits() {
-				return pi.Bits() < pj.Bits()
-			}
-			return cidrs[i] < cidrs[j]
-		})
-		sample := cidrs
-		if len(sample) > 6 {
-			sample = sample[:6]
-		}
-		g.VPNs = append(g.VPNs, FlowVPNNode{
-			ID:          ad.ID,
-			NodeID:      topoNodeVPNPref + ad.ID,
-			Name:        ad.Name,
-			DisplayName: a.topologyAdapterLabelByID(ad.ID, ad.Name),
-			IPv4:        ipText,
-			RouteCount:  len(cidrs),
-			SampleCIDRs: sample,
-		})
+		vpnIndexByID[ad.ID] = len(vpnAdapterIndices)
+		vpnAdapterIndices = append(vpnAdapterIndices, i)
 	}
-	sort.SliceStable(g.VPNs, func(i, j int) bool { return g.VPNs[i].Name < g.VPNs[j].Name })
+	if len(vpnAdapterIndices) > 0 {
+		type parsedVPNRoute struct {
+			cidr string
+			bits int
+		}
+		routesByVPN := make([][]parsedVPNRoute, len(vpnAdapterIndices))
+		seenByVPN := make([]map[string]struct{}, len(vpnAdapterIndices))
+		for _, r := range snapshot.Routes {
+			vpnSlot, ok := vpnIndexByID[r.InterfaceID]
+			if !ok {
+				continue
+			}
+			if r.Prefix == "0.0.0.0/0" || strings.HasPrefix(r.Prefix, "224.") || strings.HasPrefix(r.Prefix, "255.") || strings.HasPrefix(r.Prefix, "127.") || strings.HasPrefix(r.Prefix, "169.254.") {
+				continue
+			}
+			seen := seenByVPN[vpnSlot]
+			if seen == nil {
+				seen = make(map[string]struct{}, 16)
+				seenByVPN[vpnSlot] = seen
+			}
+			if _, dup := seen[r.Prefix]; dup {
+				continue
+			}
+			if p, err := netip.ParsePrefix(r.Prefix); err == nil && p.Addr().Is4() && !p.Addr().IsMulticast() {
+				// Skip subnet broadcast /32 host routes (e.g. 10.0.0.255/32) generated by Windows.
+				if p.Bits() == 32 && p.Addr().As4()[3] == 255 {
+					continue
+				}
+				seen[r.Prefix] = struct{}{}
+				routesByVPN[vpnSlot] = append(routesByVPN[vpnSlot], parsedVPNRoute{
+					cidr: r.Prefix,
+					bits: p.Bits(),
+				})
+			}
+		}
+		for slot, adIdx := range vpnAdapterIndices {
+			ad := snapshot.Adapters[adIdx]
+			ipv4 := firstUsableAdapterIPv4(ad.Addresses)
+			ipText := ""
+			if ipv4.IsValid() {
+				ipText = ipv4.String()
+			}
+			parsed := routesByVPN[slot]
+			sort.SliceStable(parsed, func(i, j int) bool {
+				if parsed[i].bits != parsed[j].bits {
+					return parsed[i].bits < parsed[j].bits
+				}
+				return parsed[i].cidr < parsed[j].cidr
+			})
+			sampleN := min(len(parsed), 6)
+			var sample []string
+			if sampleN > 0 {
+				sample = make([]string, sampleN)
+				for i := 0; i < sampleN; i++ {
+					sample[i] = parsed[i].cidr
+				}
+			}
+			g.VPNs = append(g.VPNs, FlowVPNNode{
+				ID:          ad.ID,
+				NodeID:      topoNodeVPNPref + ad.ID,
+				Name:        ad.Name,
+				DisplayName: a.topologyAdapterLabelByID(ad.ID, ad.Name),
+				IPv4:        ipText,
+				RouteCount:  len(parsed),
+				SampleCIDRs: sample,
+			})
+		}
+		sort.SliceStable(g.VPNs, func(i, j int) bool { return g.VPNs[i].Name < g.VPNs[j].Name })
+	}
 
 	// Collect draggable Program chips (Column 1).
 	for _, prog := range a.programs {
@@ -977,8 +1061,36 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	a.traffic.SetTrackedAdapters(tracked)
 	a.pruneTopoAnchors(g)
 
+	hasTraffic := g.ProxyTrafficBPS > 0 || g.DirectTrafficBPS > 0
+	if !hasTraffic {
+		for i := range g.NICs {
+			if g.NICs[i].TrafficBPS > 0 {
+				hasTraffic = true
+				break
+			}
+		}
+	}
+	if !hasTraffic {
+		for i := range g.VPNs {
+			if g.VPNs[i].TrafficBPS > 0 {
+				hasTraffic = true
+				break
+			}
+		}
+	}
+	if !hasTraffic {
+		for i := range g.Edges {
+			if g.Edges[i].TrafficBPS > 0 {
+				hasTraffic = true
+				break
+			}
+		}
+	}
+	g.hasTraffic = hasTraffic
+
 	a.topo.cachedGraph = g
 	a.topo.cachedGraphKey = cacheKey
+	a.topo.cachedGraphEgress = append(a.topo.cachedGraphEgress[:0], baseScheme.DefaultEgress...)
 	a.topo.cachedGraphValid = true
 	a.topo.cachedEdgeVersion = 0 // refresh cached edge geometry on next paint
 	return g
@@ -987,11 +1099,33 @@ func (a *App) BuildFlowGraph() FlowGraph {
 // refreshFlowGraphTraffic updates only the live TrafficBPS numbers on an
 // already-built FlowGraph in O(NICs + VPNs + Edges) with zero allocations.
 func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
+	if !a.traffic.hasSamples.Load() {
+		if !g.hasTraffic {
+			return
+		}
+		g.ProxyTrafficBPS = 0
+		g.DirectTrafficBPS = 0
+		for i := range g.VPNs {
+			g.VPNs[i].TrafficBPS = 0
+		}
+		for i := range g.NICs {
+			g.NICs[i].TrafficBPS = 0
+		}
+		for i := range g.Edges {
+			g.Edges[i].TrafficBPS = 0
+		}
+		g.hasTraffic = false
+		return
+	}
 	now := time.Now()
+	anyTraffic := false
 	proxyActiveFlow := g.ProxyEnabled && g.ProxyOnline && g.EffectiveMode != "wired"
 	proxyTunnelID := g.Environment.ProxyTunnel.Adapter.ID
 	if proxyActiveFlow {
 		g.ProxyTrafficBPS = a.traffic.BPS(now, proxyTunnelID, trafficMinBPSTunnel)
+		if g.ProxyTrafficBPS > 0 {
+			anyTraffic = true
+		}
 	} else {
 		g.ProxyTrafficBPS = 0
 	}
@@ -1000,12 +1134,18 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 		bps := a.traffic.BPS(now, g.VPNs[i].ID, trafficMinBPSTunnel)
 		g.VPNs[i].TrafficBPS = bps
 		totalVPNBPS += bps
+		if bps > 0 {
+			anyTraffic = true
+		}
 	}
 	directNICBPS := 0.0
 	proxyUplinkNICBPS := 0.0
 	for i := range g.NICs {
 		bps := a.traffic.BPS(now, g.NICs[i].ID, trafficMinBPSPhysical)
 		g.NICs[i].TrafficBPS = bps
+		if bps > 0 {
+			anyTraffic = true
+		}
 		if g.NICs[i].ID == g.DirectNICID {
 			directNICBPS = bps
 		}
@@ -1020,6 +1160,8 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 	directBPS := directNICBPS - directOverlayBPS*1.12
 	if directBPS < trafficMinBPSPhysical {
 		directBPS = 0
+	} else {
+		anyTraffic = true
 	}
 	g.DirectTrafficBPS = directBPS
 	lookupNodeBPS := func(nodeID string) float64 {
@@ -1061,7 +1203,11 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 		default:
 			e.TrafficBPS = lookupNodeBPS(e.ToID)
 		}
+		if e.TrafficBPS > 0 {
+			anyTraffic = true
+		}
 	}
+	g.hasTraffic = anyTraffic
 }
 
 func (a *App) pruneTopoAnchors(g FlowGraph) {

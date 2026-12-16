@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -43,20 +44,20 @@ var (
 )
 
 const (
-	etwSessionName            = "NetRouterNetMon"
-	wnodeFlagTracedGUID       = 0x00020000
-	eventTraceRealTimeMode    = 0x00000100
-	eventTraceControlStop     = 1
-	eventControlCodeDisable   = 0
-	eventControlCodeEnable    = 1
-	processTraceModeRealTime  = 0x00000100
-	processTraceModeEventRec  = 0x10000000
-	traceLevelInfo            = 4
-	invalidProcessedTrace     = ^uintptr(0)
-	processQueryLimitedInfo   = 0x1000
-	th32csSnapProcess         = 0x00000002
-	kernelNetKeywordIPv4IPv6  = 0x30
-	kernelProcKeywordProcess  = 0x10
+	etwSessionName           = "NetRouterNetMon"
+	wnodeFlagTracedGUID      = 0x00020000
+	eventTraceRealTimeMode   = 0x00000100
+	eventTraceControlStop    = 1
+	eventControlCodeDisable  = 0
+	eventControlCodeEnable   = 1
+	processTraceModeRealTime = 0x00000100
+	processTraceModeEventRec = 0x10000000
+	traceLevelInfo           = 4
+	invalidProcessedTrace    = ^uintptr(0)
+	processQueryLimitedInfo  = 0x1000
+	th32csSnapProcess        = 0x00000002
+	kernelNetKeywordIPv4IPv6 = 0x30
+	kernelProcKeywordProcess = 0x10
 )
 
 type wnodeHeader struct {
@@ -223,31 +224,31 @@ type propertyDataDescriptor struct {
 }
 
 var (
-	advapi32                    = syscall.NewLazyDLL("advapi32.dll")
-	procStartTraceW             = advapi32.NewProc("StartTraceW")
-	procControlTraceW           = advapi32.NewProc("ControlTraceW")
-	procEnableTraceEx2          = advapi32.NewProc("EnableTraceEx2")
-	procOpenTraceW              = advapi32.NewProc("OpenTraceW")
-	procProcessTrace            = advapi32.NewProc("ProcessTrace")
-	procCloseTrace              = advapi32.NewProc("CloseTrace")
+	advapi32           = syscall.NewLazyDLL("advapi32.dll")
+	procStartTraceW    = advapi32.NewProc("StartTraceW")
+	procControlTraceW  = advapi32.NewProc("ControlTraceW")
+	procEnableTraceEx2 = advapi32.NewProc("EnableTraceEx2")
+	procOpenTraceW     = advapi32.NewProc("OpenTraceW")
+	procProcessTrace   = advapi32.NewProc("ProcessTrace")
+	procCloseTrace     = advapi32.NewProc("CloseTrace")
 
 	kernel32                    = syscall.NewLazyDLL("kernel32.dll")
 	procOpenProcess             = kernel32.NewProc("OpenProcess")
 	procQueryFullProcessImgName = kernel32.NewProc("QueryFullProcessImageNameW")
 	procQueryDosDeviceW         = kernel32.NewProc("QueryDosDeviceW")
+	procGetLogicalDrives        = kernel32.NewProc("GetLogicalDrives")
 	procCloseHandle             = kernel32.NewProc("CloseHandle")
 
-	tdhDLL                      = syscall.NewLazyDLL("tdh.dll")
-	procTdhGetProperty          = tdhDLL.NewProc("TdhGetProperty")
+	tdhDLL             = syscall.NewLazyDLL("tdh.dll")
+	procTdhGetProperty = tdhDLL.NewProc("TdhGetProperty")
 
 	propNameImageName, _ = syscall.UTF16PtrFromString("ImageName")
 )
 
 var (
-	activeBackendMu sync.RWMutex
-	activeBackend   *windowsETWBackend
-	etwCallbackOnce sync.Once
-	etwCallbackPtr  uintptr
+	activeBackendPtr atomic.Pointer[windowsETWBackend]
+	etwCallbackOnce  sync.Once
+	etwCallbackPtr   uintptr
 )
 
 func getETWCallback() uintptr {
@@ -258,11 +259,13 @@ func getETWCallback() uintptr {
 }
 
 type deviceMapping struct {
-	ntPrefix  string // e.g. "\Device\HarddiskVolume3"
-	dosPrefix string // e.g. "C:"
+	ntPrefix      string // e.g. "\Device\HarddiskVolume3"
+	ntPrefixLower string // pre-lowercased for zero-alloc matching
+	dosPrefix     string // e.g. "C:"
 }
 
 type windowsETWBackend struct {
+	lifecycleMu   sync.Mutex
 	mu            sync.Mutex
 	mon           *Monitor
 	sessionHandle uintptr
@@ -273,9 +276,7 @@ type windowsETWBackend struct {
 }
 
 func newPlatformBackend() captureBackend {
-	return &windowsETWBackend{
-		deviceMap: buildDosDeviceMap(),
-	}
+	return &windowsETWBackend{}
 }
 
 func (b *windowsETWBackend) Supported() bool { return true }
@@ -286,6 +287,9 @@ func StopOrphanSession() {
 }
 
 func (b *windowsETWBackend) Start(m *Monitor, enableSNI bool) error {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.running {
@@ -312,7 +316,6 @@ func (b *windowsETWBackend) Start(m *Monitor, enableSNI bool) error {
 
 	if enableSNI {
 		if err := enableETWProvider(sessionHandle, &guidNDISCapture, eventControlCodeEnable, traceLevelInfo, ^uint64(0)); err != nil {
-			// Fall back cleanly if NDIS packet capture cannot be enabled on a locked-down machine.
 			_ = err
 		}
 	}
@@ -329,9 +332,7 @@ func (b *windowsETWBackend) Start(m *Monitor, enableSNI bool) error {
 		return fmt.Errorf("打开 ETW 实时流失败：%v", openErr)
 	}
 
-	activeBackendMu.Lock()
-	activeBackend = b
-	activeBackendMu.Unlock()
+	activeBackendPtr.Store(b)
 
 	b.sessionHandle = sessionHandle
 	b.traceHandle = traceHandle
@@ -350,6 +351,9 @@ func (b *windowsETWBackend) Start(m *Monitor, enableSNI bool) error {
 }
 
 func (b *windowsETWBackend) Stop() {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+
 	b.mu.Lock()
 	if !b.running {
 		b.mu.Unlock()
@@ -367,11 +371,7 @@ func (b *windowsETWBackend) Stop() {
 	}
 	b.wg.Wait()
 
-	activeBackendMu.Lock()
-	if activeBackend == b {
-		activeBackend = nil
-	}
-	activeBackendMu.Unlock()
+	activeBackendPtr.CompareAndSwap(b, nil)
 }
 
 func (b *windowsETWBackend) SetSNIEnabled(enabled bool) error {
@@ -405,8 +405,10 @@ func (b *windowsETWBackend) QueryProcess(pid uint32) (string, string) {
 	return filepath.Base(full), full
 }
 
-// PreloadSystemState snapshots currently running processes, preloads the local
-// Windows DNS cache (strictly zero wire queries), and loads the system hosts file.
+// PreloadSystemState snapshots running processes (fast Toolhelp32 name-only
+// pass, zero OpenProcess calls) and loads the system hosts file synchronously.
+// Windows DNS cache preload runs via PreloadDNSCacheAsync under Monitor's
+// cancellable lifecycle context after ETW startup succeeds.
 func (b *windowsETWBackend) PreloadSystemState(m *Monitor) int {
 	if m == nil {
 		return 0
@@ -414,7 +416,14 @@ func (b *windowsETWBackend) PreloadSystemState(m *Monitor) int {
 	now := time.Now()
 	b.preloadProcesses(m, now)
 	preloadHostsFile(m)
-	return preloadWindowsDNSCache(m, now)
+	return 0
+}
+
+func (b *windowsETWBackend) PreloadDNSCacheAsync(ctx context.Context, m *Monitor) int {
+	if m == nil || ctx.Err() != nil {
+		return 0
+	}
+	return preloadWindowsDNSCache(ctx, m, time.Now())
 }
 
 func (b *windowsETWBackend) preloadProcesses(m *Monitor, now time.Time) {
@@ -429,20 +438,19 @@ func (b *windowsETWBackend) preloadProcesses(m *Monitor, now time.Time) {
 	if err := syscall.Process32First(snap, &entry); err != nil {
 		return
 	}
+	batch := make([]procSeed, 0, 256)
 	for {
 		pid := entry.ProcessID
-		exe := syscall.UTF16ToString(entry.ExeFile[:])
-		if pid > 0 && exe != "" {
-			name, full := b.QueryProcess(pid)
-			if name == "" {
-				name = exe
+		if pid > 0 {
+			if exe := syscall.UTF16ToString(entry.ExeFile[:]); exe != "" {
+				batch = append(batch, procSeed{PID: pid, Name: exe})
 			}
-			m.ObserveProcess(pid, name, full, now)
 		}
 		if err := syscall.Process32Next(snap, &entry); err != nil {
 			break
 		}
 	}
+	m.observeProcessesBatch(batch, now)
 }
 
 func preloadHostsFile(m *Monitor) {
@@ -457,18 +465,21 @@ func preloadHostsFile(m *Monitor) {
 	m.ObserveHosts(parseHostsContent(string(raw)))
 }
 
-func preloadWindowsDNSCache(m *Monitor, now time.Time) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func preloadWindowsDNSCache(parent context.Context, m *Monitor, now time.Time) int {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ipconfig.exe", "/displaydns")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()
-	if err != nil || len(out) == 0 {
+	if err != nil || len(out) == 0 || ctx.Err() != nil {
 		return 0
 	}
 	entries := parseDisplayDNSOutput(string(out))
 	loaded := 0
 	for domain, ips := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		if len(ips) > 0 {
 			m.ObserveDNS(0, domain, ips, SourceDNSCache, now)
 			loaded++
@@ -481,34 +492,39 @@ func onETWEventRecord(rec *eventRecord) uintptr {
 	if rec == nil || rec.UserDataLength == 0 || rec.UserData == nil {
 		return 0
 	}
-	activeBackendMu.RLock()
-	b := activeBackend
-	activeBackendMu.RUnlock()
+	b := activeBackendPtr.Load()
 	if b == nil || b.mon == nil {
 		return 0
 	}
 
 	mon := b.mon
-	data := unsafe.Slice(rec.UserData, int(rec.UserDataLength))
 	prov := rec.EventHeader.ProviderId
 	id := rec.EventHeader.EventDescriptor.Id
-	now := time.Now()
 
 	switch prov {
 	case guidKernelNetwork:
 		mon.evKernelNet.Add(1)
-		handleKernelNetworkEvent(mon, id, data, now)
-	case guidDNSClient:
-		mon.evDNSClient.Add(1)
-		handleDNSClientEvent(mon, id, rec.EventHeader.EventDescriptor.Version, rec.EventHeader.ProcessId, data, now)
-	case guidKernelProcess:
-		if id == 1 { // ProcessStart
-			handleKernelProcessStart(b, mon, rec, data, now)
+		switch id {
+		case 10, 12, 26, 28, 42, 58:
+			data := unsafe.Slice(rec.UserData, int(rec.UserDataLength))
+			handleKernelNetworkEvent(mon, id, data, time.Now())
 		}
 	case guidNDISCapture:
 		mon.evPacket.Add(1)
 		if id == 1001 {
-			handleNDISPacketEvent(mon, data, now)
+			data := unsafe.Slice(rec.UserData, int(rec.UserDataLength))
+			handleNDISPacketEvent(mon, data)
+		}
+	case guidDNSClient:
+		mon.evDNSClient.Add(1)
+		if id == 3008 || id == 3018 || id == 3020 {
+			data := unsafe.Slice(rec.UserData, int(rec.UserDataLength))
+			handleDNSClientEvent(mon, id, rec.EventHeader.EventDescriptor.Version, rec.EventHeader.ProcessId, data, time.Now())
+		}
+	case guidKernelProcess:
+		if id == 1 { // ProcessStart
+			data := unsafe.Slice(rec.UserData, int(rec.UserDataLength))
+			handleKernelProcessStart(b, mon, rec, data, time.Now())
 		}
 	}
 	return 0
@@ -521,8 +537,8 @@ func handleKernelNetworkEvent(m *Monitor, id uint16, b []byte, now time.Time) {
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
-		dstIP, _ := netip.AddrFromSlice(b[8:12])
-		srcIP, _ := netip.AddrFromSlice(b[12:16])
+		dstIP := netip.AddrFrom4([4]byte{b[8], b[9], b[10], b[11]})
+		srcIP := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		dstPort := binary.BigEndian.Uint16(b[16:18])
 		srcPort := binary.BigEndian.Uint16(b[18:20])
 		m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
@@ -531,8 +547,8 @@ func handleKernelNetworkEvent(m *Monitor, id uint16, b []byte, now time.Time) {
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
-		dstIP, _ := netip.AddrFromSlice(b[8:24])
-		srcIP, _ := netip.AddrFromSlice(b[24:40])
+		dstIP := netip.AddrFrom16([16]byte(b[8:24]))
+		srcIP := netip.AddrFrom16([16]byte(b[24:40]))
 		dstPort := binary.BigEndian.Uint16(b[40:42])
 		srcPort := binary.BigEndian.Uint16(b[42:44])
 		m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
@@ -541,8 +557,8 @@ func handleKernelNetworkEvent(m *Monitor, id uint16, b []byte, now time.Time) {
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
-		dstIP, _ := netip.AddrFromSlice(b[8:12])
-		srcIP, _ := netip.AddrFromSlice(b[12:16])
+		dstIP := netip.AddrFrom4([4]byte{b[8], b[9], b[10], b[11]})
+		srcIP := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		dstPort := binary.BigEndian.Uint16(b[16:18])
 		srcPort := binary.BigEndian.Uint16(b[18:20])
 		m.ObserveConnection(pid, "UDP", srcIP, srcPort, dstIP, dstPort, now)
@@ -551,25 +567,46 @@ func handleKernelNetworkEvent(m *Monitor, id uint16, b []byte, now time.Time) {
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
-		dstIP, _ := netip.AddrFromSlice(b[8:24])
-		srcIP, _ := netip.AddrFromSlice(b[24:40])
+		dstIP := netip.AddrFrom16([16]byte(b[8:24]))
+		srcIP := netip.AddrFrom16([16]byte(b[24:40]))
 		dstPort := binary.BigEndian.Uint16(b[40:42])
 		srcPort := binary.BigEndian.Uint16(b[42:44])
 		m.ObserveConnection(pid, "UDP", srcIP, srcPort, dstIP, dstPort, now)
 	}
 }
 
+// readUTF16Z decodes a NUL-terminated UTF-16LE string with a stack ASCII fast
+// path (DNS names and standard system paths are >99% ASCII).
 func readUTF16Z(b []byte, off int) (string, int, bool) {
 	if off >= len(b) {
 		return "", off, false
 	}
-	var u16 []uint16
+	var ascii [256]byte
+	n := 0
 	for i := off; i+1 < len(b); i += 2 {
 		v := binary.LittleEndian.Uint16(b[i : i+2])
 		if v == 0 {
-			return string(utf16.Decode(u16)), i + 2, true
+			return string(ascii[:n]), i + 2, true
+		}
+		if v < 0x80 && n < len(ascii) {
+			ascii[n] = byte(v)
+			n++
+			continue
+		}
+		// Fallback to full UTF-16 decode for non-ASCII or very long strings.
+		u16 := make([]uint16, n, n+32)
+		for j := 0; j < n; j++ {
+			u16[j] = uint16(ascii[j])
 		}
 		u16 = append(u16, v)
+		for k := i + 2; k+1 < len(b); k += 2 {
+			w := binary.LittleEndian.Uint16(b[k : k+2])
+			if w == 0 {
+				return string(utf16.Decode(u16)), k + 2, true
+			}
+			u16 = append(u16, w)
+		}
+		return "", len(b), false
 	}
 	return "", len(b), false
 }
@@ -587,24 +624,7 @@ func handleDNSClientEvent(m *Monitor, id uint16, version uint8, headerPID uint32
 			return
 		}
 		m.ObserveDNS(headerPID, qname, extractIPsFromDNSResult(qres), SourceDNSETW, now)
-	case 3018:
-		qname, off, ok := readUTF16Z(b, 0)
-		if !ok || off+16 > len(b) {
-			return
-		}
-		off += 16
-		qres, off, ok := readUTF16Z(b, off)
-		if !ok {
-			return
-		}
-		pid := headerPID
-		if version >= 1 && off+4 <= len(b) {
-			if cpid := binary.LittleEndian.Uint32(b[off : off+4]); cpid > 0 {
-				pid = cpid
-			}
-		}
-		m.ObserveDNS(pid, qname, extractIPsFromDNSResult(qres), SourceDNSETW, now)
-	case 3020:
+	case 3018, 3020:
 		qname, off, ok := readUTF16Z(b, 0)
 		if !ok || off+16 > len(b) {
 			return
@@ -672,7 +692,7 @@ func readTDHStringProperty(rec *eventRecord, propName *uint16) string {
 	return s
 }
 
-func handleNDISPacketEvent(m *Monitor, b []byte, now time.Time) {
+func handleNDISPacketEvent(m *Monitor, b []byte) {
 	if len(b) < 12 {
 		return
 	}
@@ -686,31 +706,35 @@ func handleNDISPacketEvent(m *Monitor, b []byte, now time.Time) {
 	}
 
 	switch pkt.Proto {
-	case "TCP":
+	case protoTCP:
 		if len(pkt.Payload) > 43 && pkt.Payload[0] == 0x16 && pkt.Payload[1] == 0x03 && pkt.Payload[5] == 0x01 {
 			if sni := parseTLSSNI(pkt.Payload); sni != "" {
 				m.sniHits.Add(1)
-				m.ObservePacketHost("TCP", pkt.SrcIP, pkt.SrcPort, pkt.DstIP, pkt.DstPort, sni, SourceSNI, now)
+				m.ObservePacketHost("TCP", pkt.SrcIP, pkt.SrcPort, pkt.DstIP, pkt.DstPort, sni, SourceSNI, time.Now())
 			}
 			return
 		}
 		if host := parseHTTPHost(pkt.Payload); host != "" {
 			m.sniHits.Add(1)
-			m.ObservePacketHost("TCP", pkt.SrcIP, pkt.SrcPort, pkt.DstIP, pkt.DstPort, host, SourceHTTP, now)
+			m.ObservePacketHost("TCP", pkt.SrcIP, pkt.SrcPort, pkt.DstIP, pkt.DstPort, host, SourceHTTP, time.Now())
 		}
-	case "UDP":
+	case protoUDP:
 		if pkt.SrcPort == 53 && len(pkt.Payload) >= 12 {
 			if domain, ips := parseDNSResponse(pkt.Payload); domain != "" && len(ips) > 0 {
-				m.ObserveDNS(0, domain, ips, SourceUDP53, now)
+				m.ObserveDNS(0, domain, ips, SourceUDP53, time.Now())
 			}
 		}
 	}
 }
 
 func buildDosDeviceMap() []deviceMapping {
+	mask, _, _ := procGetLogicalDrives.Call()
 	var out []deviceMapping
-	for drive := 'A'; drive <= 'Z'; drive++ {
-		dos := fmt.Sprintf("%c:", drive)
+	for i := uint(0); i < 26; i++ {
+		if mask != 0 && (mask&(1<<i)) == 0 {
+			continue
+		}
+		dos := string([]byte{byte('A' + i), ':'})
 		dosUTF16, _ := syscall.UTF16PtrFromString(dos)
 		var buf [260]uint16
 		n, _, _ := procQueryDosDeviceW.Call(uintptr(unsafe.Pointer(dosUTF16)), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
@@ -719,7 +743,11 @@ func buildDosDeviceMap() []deviceMapping {
 		}
 		nt := syscall.UTF16ToString(buf[:n])
 		if nt != "" {
-			out = append(out, deviceMapping{ntPrefix: nt, dosPrefix: dos})
+			out = append(out, deviceMapping{
+				ntPrefix:      nt,
+				ntPrefixLower: strings.ToLower(nt),
+				dosPrefix:     dos,
+			})
 		}
 	}
 	return out
@@ -735,8 +763,8 @@ func (b *windowsETWBackend) ntPathToDosPath(p string) string {
 	}
 	lower := strings.ToLower(p)
 	for _, dm := range b.deviceMap {
-		pref := strings.ToLower(dm.ntPrefix)
-		if strings.HasPrefix(lower, pref+`\`) || lower == pref {
+		pref := dm.ntPrefixLower
+		if len(lower) >= len(pref) && lower[:len(pref)] == pref && (len(lower) == len(pref) || lower[len(pref)] == '\\') {
 			return dm.dosPrefix + p[len(dm.ntPrefix):]
 		}
 	}

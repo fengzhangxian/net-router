@@ -5,9 +5,11 @@ import (
 	"net-router/internal/logging"
 	"net-router/internal/netmon"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 const (
@@ -26,15 +28,49 @@ var (
 	netMonRetainOptions = []string{"保留 7 天", "保留 14 天", "保留 30 天"}
 )
 
+type netMonProgRowView struct {
+	ready     bool
+	CountText string
+	StatsText string
+	TimeText  string
+}
+
+type netMonAggRowView struct {
+	ready      bool
+	ProcessTip string
+	DomainText string
+	HasDomain  bool
+	Target     string
+	CountText  string
+	TimeText   string
+	TimeTip    string
+	CopyVal    string
+	CopyLabel  string
+	CopyTip    string
+}
+
+type netMonLiveEventView struct {
+	ready      bool
+	TimeText   string
+	ProcessTip string
+	DomainText string
+	HasDomain  bool
+	Target     string
+	CopyVal    string
+	CopyLabel  string
+	CopyTip    string
+}
+
 type netMonitorUIState struct {
 	Tab             int
 	ViewMode        int
 	Filter          string
 	ProtocolChoice  string
-	DomainOnly      bool
-	SelectedProgram string
-	HistoryRange    string
-	RetentionChoice string
+	DomainOnly             bool
+	LiveSelectedProgram    string
+	HistorySelectedProgram string
+	HistoryRange           string
+	RetentionChoice        string
 
 	HistoryLoaded   bool
 	HistoryLoading  bool
@@ -43,24 +79,198 @@ type netMonitorUIState struct {
 	HistorySnap     netmon.HistorySnapshot
 	HistoryLoadedAt time.Time
 	LastHistoryKey  string
+	HistoryGen      uint64
+	historyReqSeq   uint64
 
 	AutoStart  bool
 	SNIEnabled bool
 	Retention  int
 
-	mu sync.Mutex
+	// Virtualized list states (render only visible rows at 60fps; split per tab
+	// so switching between Live and History never carries stale scroll anchors).
+	liveProgListState     ui.ListState
+	histProgListState     ui.ListState
+	liveProgItemListState ui.ListState
+	histProgItemListState ui.ListState
+	liveDetailListState   ui.ListState
+	histDetailListState   ui.ListState
+
+	// Revision-keyed caches so steady-state frames do zero snapshot rebuilds,
+	// zero fmt.Sprintf, and zero Time.Format calls.
+	liveCacheRev        uint64
+	liveCacheFilter     netmon.Filter
+	liveCacheSnap       netmon.LiveSnapshot
+	liveProgViews       []netMonProgRowView
+	liveEventViews      []netMonLiveEventView
+	liveItemCacheProc   string
+	liveItemCacheLen    int
+	liveItemViews       []netMonAggRowView
+
+	histCacheGen        uint64
+	histCacheLen        int
+	histCacheFirstProc  string
+	histCacheFirstDom   string
+	histCacheFirstCount int64
+	histCacheFirstLast  time.Time
+	histProgViews       []netMonProgRowView
+	histDetailViews     []netMonAggRowView
+	histItemCacheProc   string
+	histItemCacheLen    int
+	histItemViews       []netMonAggRowView
 }
 
 func defaultNetMonitorUIState() netMonitorUIState {
 	return netMonitorUIState{
-		Tab:             netMonTabLive,
-		ViewMode:        netMonViewByProgram,
-		ProtocolChoice:  "全部协议",
-		HistoryRange:    "近 7 天",
-		RetentionChoice: "保留 7 天",
-		AutoStart:       true,
-		SNIEnabled:      true,
-		Retention:       netmon.DefaultRetentionDays,
+		Tab:                   netMonTabLive,
+		ViewMode:              netMonViewByProgram,
+		ProtocolChoice:        "全部协议",
+		HistoryRange:          "近 7 天",
+		RetentionChoice:       "保留 7 天",
+		AutoStart:             true,
+		SNIEnabled:            true,
+		Retention:             netmon.DefaultRetentionDays,
+		liveProgListState:     ui.ListState{KeepOffset: true},
+		histProgListState:     ui.ListState{KeepOffset: true},
+		liveProgItemListState: ui.ListState{KeepOffset: true},
+		histProgItemListState: ui.ListState{KeepOffset: true},
+		liveDetailListState:   ui.ListState{KeepOffset: true},
+		histDetailListState:   ui.ListState{KeepOffset: true},
+	}
+}
+
+func (a *App) cachedLiveSnapshot(mon *netmon.Monitor) netmon.LiveSnapshot {
+	filter := a.currentNetMonFilter()
+	rev := mon.Revision()
+	uiState := &a.netMonUI
+	if uiState.liveCacheRev == rev && uiState.liveCacheFilter == filter && rev != 0 {
+		return uiState.liveCacheSnap
+	}
+	snap := mon.LiveSnapshot(filter)
+	uiState.liveCacheRev = snap.Revision
+	uiState.liveCacheFilter = filter
+	uiState.liveCacheSnap = snap
+	uiState.liveProgViews = resetRowCache(uiState.liveProgViews, len(snap.Programs))
+	uiState.liveEventViews = resetRowCache(uiState.liveEventViews, len(snap.Events))
+	uiState.liveItemCacheProc = ""
+	uiState.liveItemCacheLen = 0
+	return snap
+}
+
+func (a *App) ensureHistoryViewCaches(snap *netmon.HistorySnapshot) {
+	uiState := &a.netMonUI
+	var firstProc, firstDom string
+	var firstCount int64
+	var firstLast time.Time
+	if len(snap.Records) > 0 {
+		r0 := snap.Records[0]
+		firstProc, firstDom, firstCount, firstLast = r0.Process, r0.Domain, r0.Count, r0.LastSeen
+	}
+	if uiState.histCacheGen == uiState.HistoryGen &&
+		uiState.histCacheLen == len(snap.Records) &&
+		len(uiState.histProgViews) == len(snap.Programs) &&
+		uiState.histCacheFirstProc == firstProc &&
+		uiState.histCacheFirstDom == firstDom &&
+		uiState.histCacheFirstCount == firstCount &&
+		uiState.histCacheFirstLast.Equal(firstLast) {
+		return
+	}
+	uiState.histCacheGen = uiState.HistoryGen
+	uiState.histCacheLen = len(snap.Records)
+	uiState.histCacheFirstProc = firstProc
+	uiState.histCacheFirstDom = firstDom
+	uiState.histCacheFirstCount = firstCount
+	uiState.histCacheFirstLast = firstLast
+	uiState.histProgViews = resetRowCache(uiState.histProgViews, len(snap.Programs))
+	uiState.histDetailViews = resetRowCache(uiState.histDetailViews, len(snap.Records))
+	uiState.histItemCacheProc = ""
+	uiState.histItemCacheLen = 0
+}
+
+func resetRowCache[T any](buf []T, n int) []T {
+	if cap(buf) < n {
+		return make([]T, n)
+	}
+	buf = buf[:n]
+	clear(buf)
+	return buf
+}
+
+func formatProgRowView(p netmon.ProgramSummary, isLive bool) netMonProgRowView {
+	lastText := p.LastSeen.Format("15:04:05")
+	if !isLive {
+		lastText = p.LastSeen.Format("01-02 15:04")
+	}
+	return netMonProgRowView{
+		ready:     true,
+		CountText: strconv.FormatInt(p.RequestCount, 10) + "次",
+		StatsText: strconv.Itoa(p.UniqueDomains) + " 域名 · " + strconv.Itoa(p.UniqueIPs) + " IP",
+		TimeText:  lastText,
+	}
+}
+
+func formatAggRowView(item netmon.AggregatedRecord, isLive bool) netMonAggRowView {
+	domainText := item.Domain
+	hasDomain := domainText != ""
+	if !hasDomain {
+		domainText = "仅 IP"
+	}
+	target := item.DstIP + ":" + strconv.FormatUint(uint64(item.DstPort), 10)
+	copyVal := item.Domain
+	copyLabel := "域名"
+	if copyVal == "" {
+		copyVal = item.DstIP
+		copyLabel = "IP"
+	}
+	timeText := item.LastSeen.Format("15:04:05")
+	if !isLive {
+		timeText = item.LastSeen.Format("01-02 15:04")
+	}
+	procTip := item.Process
+	if item.ProcessPath != "" {
+		procTip = item.ProcessPath
+	}
+	return netMonAggRowView{
+		ready:      true,
+		ProcessTip: procTip,
+		DomainText: domainText,
+		HasDomain:  hasDomain,
+		Target:     target,
+		CountText:  strconv.FormatInt(item.Count, 10),
+		TimeText:   timeText,
+		TimeTip:    "首次：" + item.FirstSeen.Format("2006-01-02 15:04:05") + "\n最近：" + item.LastSeen.Format("2006-01-02 15:04:05"),
+		CopyVal:    copyVal,
+		CopyLabel:  copyLabel,
+		CopyTip:    "复制" + copyLabel + "：" + copyVal,
+	}
+}
+
+func formatLiveEventView(ev netmon.Event) netMonLiveEventView {
+	domainText := ev.Domain
+	hasDomain := domainText != ""
+	if !hasDomain {
+		domainText = "仅 IP"
+	}
+	target := ev.DstIP + ":" + strconv.FormatUint(uint64(ev.DstPort), 10)
+	copyVal := ev.Domain
+	copyLabel := "域名"
+	if copyVal == "" {
+		copyVal = ev.DstIP
+		copyLabel = "IP"
+	}
+	procTip := ev.Process
+	if ev.ProcessPath != "" {
+		procTip = ev.ProcessPath
+	}
+	return netMonLiveEventView{
+		ready:      true,
+		TimeText:   ev.Timestamp.Format("15:04:05"),
+		ProcessTip: procTip,
+		DomainText: domainText,
+		HasDomain:  hasDomain,
+		Target:     target,
+		CopyVal:    copyVal,
+		CopyLabel:  copyLabel,
+		CopyTip:    "复制" + copyLabel + "：" + copyVal,
 	}
 }
 
@@ -152,7 +362,8 @@ func (a *App) applyNetMonitorSettings(settings AppSettings) {
 }
 
 // startNetMonitor starts the standalone OS network request monitor when enabled
-// in settings and runs a low-cost UI refresh tick only while pageMonitor is visible.
+// in settings and triggers a UI redraw at most once per second only when
+// pageMonitor is visible AND the monitor's revision has actually changed.
 func (a *App) startNetMonitor() {
 	mon := a.ensureNetMonitor()
 	if a.netMonUI.AutoStart && mon.Supported() {
@@ -164,14 +375,19 @@ func (a *App) startNetMonitor() {
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		var lastRev uint64
 		for {
 			select {
 			case <-a.stopCh:
 				return
 			case <-ticker.C:
 				if a.activePage.Load() == int32(pageMonitor) && !a.windowHidden.Load() && a.win != nil {
-					if a.netMonitor != nil && a.netMonitor.Status().Running {
-						a.win.Invalidate()
+					if a.netMonitor != nil {
+						rev := a.netMonitor.Revision()
+						if rev != lastRev && a.netMonitor.Status().Running {
+							lastRev = rev
+							a.win.Invalidate()
+						}
 					}
 				}
 			}
@@ -264,7 +480,8 @@ func (a *App) clearNetMonitorLive() {
 	if a.netMonitor != nil {
 		a.netMonitor.ClearLive()
 	}
-	a.netMonUI.SelectedProgram = ""
+	a.netMonUI.LiveSelectedProgram = ""
+	a.netMonUI.liveCacheRev = 0
 	a.status = "已清空实时记录（历史记录不受影响）"
 }
 
@@ -275,10 +492,15 @@ func (a *App) clearNetMonitorHistory() {
 			return
 		}
 	}
+	a.netMonUI.historyReqSeq++
+	a.netMonUI.HistoryLoading = false
+	a.netMonUI.HistoryDirty = false
+	a.netMonUI.HistoryError = ""
 	a.netMonUI.HistorySnap = netmon.HistorySnapshot{Days: historyDaysFromRange(a.netMonUI.HistoryRange)}
 	a.netMonUI.HistoryLoaded = true
 	a.netMonUI.HistoryLoadedAt = time.Now()
-	a.netMonUI.SelectedProgram = ""
+	a.netMonUI.HistoryGen++
+	a.netMonUI.HistorySelectedProgram = ""
 	a.status = "已清空本地网络监控历史记录"
 }
 
@@ -286,13 +508,17 @@ func (a *App) reloadNetMonHistory(force bool) {
 	filter := a.currentNetMonFilter()
 	days := historyDaysFromRange(a.netMonUI.HistoryRange)
 	key := fmt.Sprintf("%d|%s|%s|%t", days, filter.Protocol, strings.ToLower(strings.TrimSpace(filter.Query)), filter.DomainOnly)
-	if !force && a.netMonUI.HistoryLoaded && a.netMonUI.LastHistoryKey == key && time.Since(a.netMonUI.HistoryLoadedAt) < 2*time.Second {
+	if !force && a.netMonUI.HistoryLoaded && a.netMonUI.LastHistoryKey == key && time.Since(a.netMonUI.HistoryLoadedAt) < netmon.DefaultFlushInterval {
 		return
 	}
 	if a.netMonUI.HistoryLoading {
-		a.netMonUI.HistoryDirty = true
+		if force || a.netMonUI.LastHistoryKey != key {
+			a.netMonUI.HistoryDirty = true
+		}
 		return
 	}
+	a.netMonUI.historyReqSeq++
+	reqSeq := a.netMonUI.historyReqSeq
 	a.netMonUI.HistoryLoading = true
 	a.netMonUI.HistoryDirty = false
 	a.netMonUI.LastHistoryKey = key
@@ -300,6 +526,9 @@ func (a *App) reloadNetMonHistory(force bool) {
 	go func() {
 		snap, err := mon.HistorySnapshot(days, filter)
 		a.postUI(func() {
+			if reqSeq != a.netMonUI.historyReqSeq {
+				return
+			}
 			a.netMonUI.HistoryLoading = false
 			a.netMonUI.HistoryLoaded = true
 			a.netMonUI.HistoryLoadedAt = time.Now()
@@ -308,6 +537,7 @@ func (a *App) reloadNetMonHistory(force bool) {
 			} else {
 				a.netMonUI.HistoryError = ""
 				a.netMonUI.HistorySnap = snap
+				a.netMonUI.HistoryGen++
 			}
 			if a.netMonUI.HistoryDirty {
 				a.netMonUI.HistoryDirty = false

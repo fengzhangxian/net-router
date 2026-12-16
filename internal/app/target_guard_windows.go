@@ -198,7 +198,13 @@ type targetGuardNative interface {
 	DeleteProvider(uintptr) error
 }
 
+var targetGuardReplaceMu sync.Mutex
+
 type windowsTargetGuardOperator struct{ Native targetGuardNative }
+
+func (o windowsTargetGuardOperator) usesSnapshotCache() bool {
+	return o.Native == nil
+}
 
 func (o windowsTargetGuardOperator) api() targetGuardNative {
 	if o.Native != nil {
@@ -349,6 +355,16 @@ func (dllTargetGuardAPI) AddSublayer(h uintptr, name string) error {
 func (dllTargetGuardAPI) AddFilter(h uintptr, f targetGuardFilter) error { return tgAdd(h, f) }
 
 func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error) {
+	// The production operator rewrites the shared provider/sublayer, which every
+	// data directory sees. Fakes used by tests bypass this check so they can
+	// exercise the replace flow without owning the real machine resources.
+	if o.Native == nil {
+		if err := requireNetworkResourceWriter(); err != nil {
+			return err
+		}
+		targetGuardReplaceMu.Lock()
+		defer targetGuardReplaceMu.Unlock()
+	}
 	// 保护集变化时先失效缓存；成功提交后立即写入新快照，避免下一次快速路径查询
 	// 再次触发枚举。
 	cacheUpdated := false
@@ -357,18 +373,11 @@ func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error
 			invalidateTargetGuardSnapshot()
 		}
 	}()
-	// The production operator rewrites the shared provider/sublayer, which every
-	// data directory sees. Fakes used by tests bypass this check so they can
-	// exercise the replace flow without owning the real machine resources.
-	if o.Native == nil {
-		if err := requireNetworkResourceWriter(); err != nil {
-			return err
-		}
-	}
 	plan, err = normalizeTargetGuardFilters(plan)
 	if err != nil {
 		return err
 	}
+	invalidateTargetGuardSnapshot()
 	api := o.api()
 	h, err := api.Open()
 	if err != nil {
@@ -414,11 +423,9 @@ func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error
 			desiredKeys[tgFilterKey(f)] = true
 		}
 		existingKeys := make(map[windows.GUID]bool, len(existing))
-		changed := false
 		for _, e := range existing {
 			existingKeys[e.Key] = true
 			if !desiredKeys[e.Key] {
-				changed = true
 				if err = api.DeleteFilter(h, e.Key); err != nil {
 					return err
 				}
@@ -431,7 +438,6 @@ func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error
 			}
 		}
 		if len(toAdd) > 0 {
-			changed = true
 			const name = "Net Router target guard v1"
 			if err = api.AddProvider(h, name); err != nil {
 				return err
@@ -444,17 +450,6 @@ func (o windowsTargetGuardOperator) Replace(plan []targetGuardFilter) (err error
 					return err
 				}
 			}
-		}
-		if !changed {
-			if err = api.Commit(h); err != nil {
-				return err
-			}
-			committed = true
-			if o.Native == nil {
-				setTargetGuardSnapshotCache(plan)
-				cacheUpdated = true
-			}
-			return nil
 		}
 	}
 	// Commit 开始前先失效一次：阻止并发快速路径在提交瞬间读到旧缓存；

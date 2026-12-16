@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"net-router/internal/network"
@@ -110,24 +111,51 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 			add("扩展备用网卡", "info", fmt.Sprintf("共 %d 块（%d 块已联网，%d 块待机）", extraTotal, extraOnline, extraTotal-extraOnline))
 		}
 	}
+	// Run independent network-I/O probes (adapter DNS lookups + proxy controller
+	// /configs) concurrently while local routing/IPv6 checks run synchronously,
+	// then append items in the exact deterministic order.
+	var (
+		probeWG       sync.WaitGroup
+		dnsReport     DiagnosticReport
+		ctrlConfig    map[string]json.RawMessage
+		controllerErr error
+	)
+	probeWG.Add(1)
+	go func() {
+		defer probeWG.Done()
+		checkDNS(&dnsReport, snapshot, resolvedScheme, settings)
+	}()
+	if !settings.ProxyCoreDisabled {
+		probeWG.Add(1)
+		go func() {
+			defer probeWG.Done()
+			_, ctrlConfig, controllerErr = controllerConfig(dataRoot)
+		}()
+	}
+
 	checkIPv6(&report, dataRoot, snapshot, resolvedScheme, settings)
-	checkDNS(&report, snapshot, resolvedScheme, settings)
-	checkManagedRoutes(&report, dataRoot, snapshot)
+	var managedRoutesReport DiagnosticReport
+	checkManagedRoutes(&managedRoutesReport, dataRoot, snapshot)
+	var conflicts []NetworkConflict
+	if resolvedScheme != nil {
+		conflicts = DetectNetworkConflictsWithSettings(dataRoot, snapshot, *resolvedScheme, settings)
+	}
+
+	probeWG.Wait()
+	report.Items = append(report.Items, dnsReport.Items...)
+	report.Items = append(report.Items, managedRoutesReport.Items...)
 	if settings.ProxyCoreDisabled {
 		add("代理内核", "ok", "已关闭联动（纯路由模式）")
 	} else {
-		_, config, controllerErr := controllerConfig(dataRoot)
 		if controllerErr != nil {
 			add("代理内核控制器", "warn", controllerErr.Error())
 		} else {
 			add("代理内核控制器", "ok", "控制器可访问")
 		}
-		checkFakeIPFromConfig(&report, config, controllerErr)
+		checkFakeIPFromConfig(&report, ctrlConfig, controllerErr)
 	}
-	if resolvedScheme != nil {
-		for _, conflict := range DetectNetworkConflictsWithSettings(dataRoot, snapshot, *resolvedScheme, settings) {
-			add("VPN / TUN 冲突", conflict.Severity, conflict.Adapter+"："+conflict.Detail)
-		}
+	for _, conflict := range conflicts {
+		add("VPN / TUN 冲突", conflict.Severity, conflict.Adapter+"："+conflict.Detail)
 	}
 	if !settings.ProxyCoreDisabled {
 		add("TUN MTU", "info", fmt.Sprintf("配置 MTU=%s，栈=%s；请结合下方路径 MTU 探测判断是否过大", tunMTUText(settings), tunStackText(settings)))
@@ -232,8 +260,14 @@ func checkDNS(report *DiagnosticReport, snapshot network.Snapshot, scheme *Deskt
 	if scheme != nil {
 		ids = append(ids, scheme.WiredID, scheme.WifiID)
 	}
+	type dnsSlot struct {
+		present bool
+		item    DiagnosticItem
+	}
+	slots := make([]dnsSlot, len(ids))
 	checked := 0
-	for _, id := range ids {
+	var wg sync.WaitGroup
+	for i, id := range ids {
 		adapter, err := snapshot.Adapter(id)
 		if err != nil {
 			continue
@@ -242,18 +276,43 @@ func checkDNS(report *DiagnosticReport, snapshot network.Snapshot, scheme *Deskt
 		// diagnostic checks the resolver the apply actually uses.
 		server := firstUsableIPv4DNS(adapter.DNS)
 		if server == "" {
-			report.Items = append(report.Items, DiagnosticItem{Name: "DNS · " + adapter.Name, Status: "warn", Detail: "没有配置 IPv4 DNS"})
+			slots[i] = dnsSlot{
+				present: true,
+				item:    DiagnosticItem{Name: "DNS · " + adapter.Name, Status: "warn", Detail: "没有配置 IPv4 DNS"},
+			}
 			continue
 		}
 		checked++
-		lookup, elapsed, err := lookupWithDNS(probeHost, server)
-		if err != nil {
-			report.Items = append(report.Items, DiagnosticItem{Name: "DNS · " + adapter.Name, Status: "error",
-				Detail: fmt.Sprintf("%s 解析失败：%v（%s）；查询未绑定网卡", server, err, elapsed)})
-			continue
+		wg.Add(1)
+		go func(idx int, adapterName, dnsServer string) {
+			defer wg.Done()
+			lookup, elapsed, lookupErr := lookupWithDNS(probeHost, dnsServer)
+			if lookupErr != nil {
+				slots[idx] = dnsSlot{
+					present: true,
+					item: DiagnosticItem{
+						Name:   "DNS · " + adapterName,
+						Status: "error",
+						Detail: fmt.Sprintf("%s 解析失败：%v（%s）；查询未绑定网卡", dnsServer, lookupErr, elapsed),
+					},
+				}
+				return
+			}
+			slots[idx] = dnsSlot{
+				present: true,
+				item: DiagnosticItem{
+					Name:   "DNS · " + adapterName,
+					Status: "ok",
+					Detail: fmt.Sprintf("%s 解析 %s → %s（%s）；请求未绑定 %s 网卡", dnsServer, probeHost, strings.Join(lookup, ","), elapsed, adapterName),
+				},
+			}
+		}(i, adapter.Name, server)
+	}
+	wg.Wait()
+	for _, slot := range slots {
+		if slot.present {
+			report.Items = append(report.Items, slot.item)
 		}
-		report.Items = append(report.Items, DiagnosticItem{Name: "DNS · " + adapter.Name, Status: "ok",
-			Detail: fmt.Sprintf("%s 解析 %s → %s（%s）；请求未绑定 %s 网卡", server, probeHost, strings.Join(lookup, ","), elapsed, adapter.Name)})
 	}
 	if checked == 0 {
 		report.Items = append(report.Items, DiagnosticItem{Name: "DNS", Status: "warn", Detail: "没有可用的 IPv4 DNS 服务器"})
@@ -274,9 +333,10 @@ func lookupWithDNS(name, server string) ([]string, string, error) {
 
 func checkManagedRoutes(report *DiagnosticReport, dataRoot string, snapshot network.Snapshot) {
 	state := peekProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName))
+	snapshotRoutes := buildRouteSnapshotIndex(snapshot)
 	missing := 0
 	for _, route := range state.Routes {
-		if !routeInSnapshot(snapshot, route) {
+		if !snapshotRoutes.contains(route) {
 			missing++
 		}
 	}
@@ -368,7 +428,21 @@ func classifyMTUStatus(status uint32) mtuProbeOutcome {
 	}
 }
 
+// newMTUProbeSessionHook is optionally registered by platform-specific init()
+// to resolve the target IPv4 address and open the OS ICMP handle once per probe.
+var newMTUProbeSessionHook func(ctx context.Context, host string) (probe func(context.Context, string, int) (mtuProbeOutcome, error), closeFn func(), err error)
+
 func ProbePathMTU(ctx context.Context, host string, min, max int) (int, error) {
+	if newMTUProbeSessionHook != nil {
+		probe, closeFn, err := newMTUProbeSessionHook(ctx, host)
+		if err != nil {
+			return 0, err
+		}
+		if closeFn != nil {
+			defer closeFn()
+		}
+		return probePathMTU(ctx, host, min, max, probe)
+	}
 	return probePathMTU(ctx, host, min, max, runMTUPing)
 }
 
@@ -376,45 +450,75 @@ func probePathMTU(ctx context.Context, host string, min, max int, probe func(con
 	if min < 576 {
 		min = 576
 	}
-	if max > 9000 || max < min {
-		max = 1500
+	if min > 9000 {
+		min = 9000
+	}
+	if max > 9000 {
+		max = 9000
+	}
+	if max < min {
+		if min <= 1500 {
+			max = 1500
+		} else {
+			max = min
+		}
 	}
 	best := 0
 	silentDrops := 0
+	tryMTU := func(mtu int) (bool, error) {
+		outcome, err := probe(ctx, host, mtu)
+		if err != nil {
+			return false, err
+		}
+		if outcome == mtuProbeReply {
+			return true, nil
+		}
+		if outcome == mtuProbeTooBig {
+			return false, nil
+		}
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		// No reply: either a PMTU black hole silently dropped the large
+		// packet or the probe was lost. Retry once to tell a lost reply
+		// apart, then treat the size as too large and keep narrowing.
+		if outcome == mtuProbeUnreachable {
+			return false, fmt.Errorf("ICMP destination unreachable: %s", host)
+		}
+		retry, retryErr := probe(ctx, host, mtu)
+		if retryErr != nil {
+			return false, retryErr
+		}
+		if retry == mtuProbeUnreachable {
+			return false, fmt.Errorf("ICMP destination unreachable: %s", host)
+		}
+		if retry == mtuProbeReply {
+			return true, nil
+		}
+		silentDrops++
+		return false, nil
+	}
+
+	// 1-RTT fast path: probe max MTU first (succeeds in 1 RTT on healthy Ethernet/Wi-Fi).
+	ok, err := tryMTU(max)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return max, nil
+	}
+	max--
+
 	for min <= max {
 		mtu := (min + max) / 2
-		outcome, err := probe(ctx, host, mtu)
+		ok, err := tryMTU(mtu)
 		if err != nil {
 			return 0, err
 		}
-		if outcome == mtuProbeReply {
+		if ok {
 			best = mtu
 			min = mtu + 1
-		} else if outcome == mtuProbeTooBig {
-			max = mtu - 1
 		} else {
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			// No reply: either a PMTU black hole silently dropped the large
-			// packet or the probe was lost. Retry once to tell a lost reply
-			// apart, then treat the size as too large and keep narrowing.
-			if outcome == mtuProbeUnreachable {
-				return 0, fmt.Errorf("ICMP destination unreachable: %s", host)
-			}
-			retry, retryErr := probe(ctx, host, mtu)
-			if retryErr != nil {
-				return 0, retryErr
-			}
-			if retry == mtuProbeUnreachable {
-				return 0, fmt.Errorf("ICMP destination unreachable: %s", host)
-			}
-			if retry == mtuProbeReply {
-				best = mtu
-				min = mtu + 1
-				continue
-			}
-			silentDrops++
 			max = mtu - 1
 		}
 	}

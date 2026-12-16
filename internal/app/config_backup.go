@@ -312,13 +312,23 @@ func restoreConfigurationFilesWithWriter(root string, files map[string][]byte, w
 		if !listed[name] {
 			continue
 		}
+		path := filepath.Join(root, name)
+		if name == appSettingsFileName {
+			invalidateAppSettingsCache(path)
+		}
 		body := files[name]
-		if err = write(filepath.Join(root, name), body); err != nil {
+		if err = write(path, body); err != nil {
+			if name == appSettingsFileName {
+				invalidateAppSettingsCache(path)
+			}
 			rollbackErr := rollbackConfigurationFiles(root, written, originals)
 			if rollbackErr != nil {
 				return safetyBackup, fmt.Errorf("恢复配置 %s 失败：%w；自动回滚失败：%v；请从安全备份恢复", name, err, rollbackErr)
 			}
 			return safetyBackup, fmt.Errorf("恢复配置 %s 失败：%w；已自动回滚", name, err)
+		}
+		if name == appSettingsFileName {
+			invalidateAppSettingsCache(path)
 		}
 		written = append(written, name)
 	}
@@ -336,14 +346,23 @@ func rollbackConfigurationFiles(root string, written []string, originals map[str
 		name := written[index]
 		original := originals[name]
 		path := filepath.Join(root, name)
+		if name == appSettingsFileName {
+			invalidateAppSettingsCache(path)
+		}
 		if original.Exists {
 			if err := storage.WritePrivateFileAtomic(path, original.Body); err != nil {
 				rollbackErrs = append(rollbackErrs, fmt.Sprintf("%s: %v", name, err))
+			}
+			if name == appSettingsFileName {
+				invalidateAppSettingsCache(path)
 			}
 			continue
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			rollbackErrs = append(rollbackErrs, fmt.Sprintf("%s: %v", name, err))
+		}
+		if name == appSettingsFileName {
+			invalidateAppSettingsCache(path)
 		}
 	}
 	if len(rollbackErrs) > 0 {

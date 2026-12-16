@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
+	"net-router/internal/network"
 )
 
 func (a *App) view(c *ui.Context) {
@@ -44,10 +45,11 @@ func (a *App) sidebar(c *ui.Context, bar ui.TitleBar) {
 	side := ui.Column(c).Width(sidebarWidth).FillHeight().Shrink(0)
 	alpha := a.overlayAlpha()
 	if c.Vibrancy() {
-		side.LinearGradient(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-			{Color: sidebarTop.Alpha(alpha * 0.78), At: 0},
-			{Color: sidebarBottom.Alpha(alpha * 0.86), At: 1},
-		}})
+		side.LinearGradient(ui.LinearGradient{
+			Angle: 180,
+			From:  sidebarTop.Alpha(alpha * 0.78),
+			To:    sidebarBottom.Alpha(alpha * 0.86),
+		})
 	} else {
 		side.Background(sidebarBottom.Alpha(max(0.78, alpha)))
 	}
@@ -269,101 +271,402 @@ func (a *App) topBar(c *ui.Context, bar ui.TitleBar) {
 	})
 }
 
-// topBarLinePills renders multi-NIC-aware status pills in the top title bar
-// using the actual physical adapter names from the user's priority order,
-// avoiding hardcoded "主线路 / 无线" assumptions and alarming red states for
-// unused standby backup adapters.
-func (a *App) topBarLinePills(c *ui.Context) {
-	order := a.settingsPhysicalPriorityOrder()
-	if len(order) == 0 {
-		connectionPillWithHealth(c, "未连接网络", false, false)
-		return
+const (
+	uiCacheFNVOffset uint64 = 14695981039346656037
+	uiCacheFNVPrime  uint64 = 1099511628211
+)
+
+func uiCacheHashByte(h uint64, b byte) uint64 {
+	return (h ^ uint64(b)) * uiCacheFNVPrime
+}
+
+func uiCacheHashU64(h, v uint64) uint64 {
+	h = (h ^ (v & 0xff)) * uiCacheFNVPrime
+	h = (h ^ ((v >> 8) & 0xff)) * uiCacheFNVPrime
+	h = (h ^ ((v >> 16) & 0xff)) * uiCacheFNVPrime
+	h = (h ^ ((v >> 24) & 0xff)) * uiCacheFNVPrime
+	h = (h ^ ((v >> 32) & 0xff)) * uiCacheFNVPrime
+	h = (h ^ ((v >> 40) & 0xff)) * uiCacheFNVPrime
+	h = (h ^ ((v >> 48) & 0xff)) * uiCacheFNVPrime
+	return (h ^ ((v >> 56) & 0xff)) * uiCacheFNVPrime
+}
+
+func uiCacheHashStr(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h = (h ^ uint64(s[i])) * uiCacheFNVPrime
 	}
-	var wiredDown bool
-	if a.scheme != nil {
-		wiredDown = a.lineGateways.isAdapterDown(a.snapshot, *a.scheme, order[0].ID)
+	return (h ^ 0xff) * uiCacheFNVPrime
+}
+
+func uiCacheHashBool(h uint64, b bool) uint64 {
+	if b {
+		return uiCacheHashByte(h, 1)
 	}
-	adapterInfo := func(pref EgressPreference) (displayName, osName, kind string, up, hasDefault bool) {
-		osName = pref.Name
-		kind = "物理网卡"
-		if ad, err := a.snapshot.Adapter(pref.ID); err == nil {
+	return uiCacheHashByte(h, 0)
+}
+
+func uiCacheHashRoute(h uint64, r network.Route) uint64 {
+	h = uiCacheHashStr(h, r.InterfaceID)
+	h = uiCacheHashStr(h, r.Prefix)
+	h = uiCacheHashStr(h, r.NextHop)
+	return uiCacheHashU64(h, uint64(r.Metric))
+}
+
+func uiCacheSnapshotHash(s network.Snapshot) uint64 {
+	h := uiCacheFNVOffset
+	h = uiCacheHashBool(h, s.Elevated)
+	h = uiCacheHashU64(h, uint64(len(s.Adapters)))
+	h = uiCacheHashU64(h, uint64(len(s.Routes)))
+	for i := range s.Adapters {
+		ad := &s.Adapters[i]
+		h = uiCacheHashStr(h, ad.ID)
+		h = uiCacheHashStr(h, ad.Name)
+		h = uiCacheHashStr(h, ad.Description)
+		h = uiCacheHashStr(h, ad.Kind)
+		h = uiCacheHashU64(h, uint64(ad.IfType))
+		h = uiCacheHashBool(h, ad.Up)
+		h = uiCacheHashBool(h, ad.Tunnel)
+		h = uiCacheHashBool(h, ad.Loopback)
+		h = uiCacheHashU64(h, uint64(ad.Metric))
+		h = uiCacheHashU64(h, uint64(ad.Index))
+		h = uiCacheHashU64(h, ad.LUID)
+		h = uiCacheHashU64(h, uint64(len(ad.Addresses)))
+		for _, addr := range ad.Addresses {
+			h = uiCacheHashStr(h, addr)
+		}
+	}
+	for i := range s.Routes {
+		h = uiCacheHashRoute(h, s.Routes[i])
+	}
+	return h
+}
+
+func uiCacheEgressHash(list []EgressPreference) uint64 {
+	if len(list) == 0 {
+		return 0
+	}
+	h := uiCacheFNVOffset
+	for i := range list {
+		h = uiCacheHashStr(h, list[i].ID)
+		h = uiCacheHashStr(h, list[i].Name)
+	}
+	return h
+}
+
+func uiCacheStringMapHash(m map[string]string) uint64 {
+	if len(m) == 0 {
+		return 0
+	}
+	var acc uint64
+	for k, v := range m {
+		h := uiCacheHashStr(uiCacheFNVOffset, k)
+		h = uiCacheHashStr(h, v)
+		acc ^= h
+	}
+	return acc
+}
+
+type detectedEnvCacheKey struct {
+	lastRefresh       string
+	snapHash          uint64
+	adaptersLen       int
+	routesLen         int
+	elevated          bool
+	proxyCoreDisabled bool
+	settingsProxyOff  bool
+	tunnelState       ProxyTunnelState
+	tunnelAdapterID   string
+	tunnelAdapterName string
+	tunnelAdapterLUID uint64
+	probeExe          string
+	probeCtrlOK       bool
+	probeProbedAt     int64
+}
+
+func (a *App) cachedDetectedEnvironment() NetworkEnvironment {
+	tunnel := a.cachedProxyTunnel()
+	key := detectedEnvCacheKey{
+		lastRefresh:       a.lastRefresh,
+		snapHash:          uiCacheSnapshotHash(a.snapshot),
+		adaptersLen:       len(a.snapshot.Adapters),
+		routesLen:         len(a.snapshot.Routes),
+		elevated:          a.snapshot.Elevated,
+		proxyCoreDisabled: a.proxyCoreDisabled,
+		settingsProxyOff:  a.appSettings.ProxyCoreDisabled,
+		tunnelState:       tunnel.State,
+		tunnelAdapterID:   tunnel.Adapter.ID,
+		tunnelAdapterName: tunnel.Adapter.Name,
+		tunnelAdapterLUID: tunnel.Adapter.LUID,
+		probeExe:          a.envProbe.ExecutablePath,
+		probeCtrlOK:       a.envProbe.ControllerOK,
+		probeProbedAt:     a.envProbe.ProbedAt.UnixNano(),
+	}
+	if a.detectedEnvCacheValid && a.detectedEnvCacheKey == key {
+		return a.detectedEnvCache
+	}
+	env := EvaluateNetworkEnvironmentWithTunnel(a.snapshot, a.appSettings, tunnel, a.envProbe)
+	a.detectedEnvCacheKey = key
+	a.detectedEnvCache = env
+	a.detectedEnvCacheValid = true
+	return env
+}
+
+type physicalLineOrderCacheKey struct {
+	lastRefresh      string
+	snapHash         uint64
+	adaptersLen      int
+	routesLen        int
+	workingLen       int
+	workingHash      uint64
+	schemeEgressLen  int
+	schemeEgressHash uint64
+}
+
+type cachedPhysicalLine struct {
+	pref       EgressPreference
+	found      bool
+	osName     string
+	desc       string
+	kindLabel  string
+	online     bool
+	hasDefault bool
+}
+
+func (a *App) cachedPhysicalLines() ([]cachedPhysicalLine, []EgressPreference) {
+	key := physicalLineOrderCacheKey{
+		lastRefresh: a.lastRefresh,
+		snapHash:    uiCacheSnapshotHash(a.snapshot),
+		adaptersLen: len(a.snapshot.Adapters),
+		routesLen:   len(a.snapshot.Routes),
+	}
+	if a.egressEdit != nil && len(a.egressEdit.Working) > 0 {
+		key.workingLen = len(a.egressEdit.Working)
+		key.workingHash = uiCacheEgressHash(a.egressEdit.Working)
+	} else if a.scheme != nil && len(a.scheme.DefaultEgress) > 0 {
+		key.schemeEgressLen = len(a.scheme.DefaultEgress)
+		key.schemeEgressHash = uiCacheEgressHash(a.scheme.DefaultEgress)
+	}
+	if a.physicalLineCacheValid && a.physicalLineCacheKey == key {
+		return a.physicalLineCache, a.physicalOrderCache
+	}
+
+	var raw []EgressPreference
+	if a.egressEdit != nil && len(a.egressEdit.Working) > 0 {
+		raw = EffectiveEgressOrder(a.snapshot, a.egressEdit.Working)
+	} else if a.scheme != nil && len(a.scheme.DefaultEgress) > 0 {
+		raw = EffectiveEgressOrder(a.snapshot, a.scheme.DefaultEgress)
+	} else {
+		raw = RecommendedPhysicalOrder(a.snapshot)
+	}
+	lines := make([]cachedPhysicalLine, 0, len(raw))
+	order := make([]EgressPreference, 0, len(raw))
+	for _, pref := range raw {
+		ad, err := a.snapshot.Adapter(pref.ID)
+		found := err == nil
+		if found && !isPhysicalAdapter(ad) {
+			continue
+		}
+		osName := pref.Name
+		kindLabel := "物理网卡"
+		desc := ""
+		online := false
+		hasDefault := false
+		if found {
 			if ad.Name != "" {
 				osName = ad.Name
 			}
 			switch ad.Kind {
 			case "Ethernet":
-				kind = "有线"
+				kindLabel = "有线"
 			case "Wi-Fi":
-				kind = "无线"
+				kindLabel = "无线"
 			}
-			up = ad.Up
-			hasDefault = up && egressHasDefaultRoute(a.snapshot, ad.ID)
+			desc = strings.TrimSpace(ad.Description)
+			online = ad.Up
+			hasDefault = online && egressHasDefaultRoute(a.snapshot, ad.ID)
 		}
 		if osName == "" {
 			osName = pref.ID
 		}
-		displayName = a.adapterDisplayNameByID(pref.ID, osName)
-		return
+		lines = append(lines, cachedPhysicalLine{
+			pref:       pref,
+			found:      found,
+			osName:     osName,
+			desc:       desc,
+			kindLabel:  kindLabel,
+			online:     online,
+			hasDefault: hasDefault,
+		})
+		order = append(order, pref)
+	}
+	a.physicalLineCacheKey = key
+	a.physicalLineCache = lines
+	a.physicalOrderCache = order
+	a.physicalLineCacheValid = true
+	return lines, order
+}
+
+type topBarLinePill struct {
+	label string
+	color ui.Color
+	tip   string
+}
+
+type topBarPillsCacheKey struct {
+	skinID           string
+	lastRefresh      string
+	snapHash         uint64
+	adaptersLen      int
+	routesLen        int
+	workingLen       int
+	workingHash      uint64
+	hasScheme        bool
+	schemeMode       string
+	schemeEnabled    bool
+	schemeWiredID    string
+	schemeWiredName  string
+	schemeWifiID     string
+	schemeWifiName   string
+	schemeAutoAdapt  bool
+	schemeEgressLen  int
+	schemeEgressHash uint64
+	gatewayStamp     uint64
+	wired            string
+	wifi             string
+	wiredDisplay     string
+	wifiDisplay      string
+	adapterNamesRev  uint64
+	customNamesLen   int
+	customNamesHash  uint64
+}
+
+func (a *App) cachedTopBarLinePills() []topBarLinePill {
+	key := topBarPillsCacheKey{
+		skinID:          activeSkinID,
+		lastRefresh:     a.lastRefresh,
+		snapHash:        uiCacheSnapshotHash(a.snapshot),
+		adaptersLen:     len(a.snapshot.Adapters),
+		routesLen:       len(a.snapshot.Routes),
+		gatewayStamp:    a.lineGateways.stateStamp(),
+		wired:           a.wired,
+		wifi:            a.wifi,
+		wiredDisplay:    a.wiredDisplayName,
+		wifiDisplay:     a.wifiDisplayName,
+		adapterNamesRev: a.adapterNamesRev,
+		customNamesLen:  len(a.customAdapterNames),
+		customNamesHash: uiCacheStringMapHash(a.customAdapterNames),
+	}
+	if a.egressEdit != nil && len(a.egressEdit.Working) > 0 {
+		key.workingLen = len(a.egressEdit.Working)
+		key.workingHash = uiCacheEgressHash(a.egressEdit.Working)
+	}
+	if a.scheme != nil {
+		key.hasScheme = true
+		key.schemeMode = a.scheme.Mode
+		key.schemeEnabled = a.scheme.Enabled
+		key.schemeWiredID = a.scheme.WiredID
+		key.schemeWiredName = a.scheme.WiredName
+		key.schemeWifiID = a.scheme.WifiID
+		key.schemeWifiName = a.scheme.WifiName
+		key.schemeAutoAdapt = a.scheme.AutoAdaptNICs
+		key.schemeEgressLen = len(a.scheme.DefaultEgress)
+		key.schemeEgressHash = uiCacheEgressHash(a.scheme.DefaultEgress)
+	}
+	if a.topBarPillsCacheValid && a.topBarPillsCacheKey == key {
+		return a.topBarPillsCache
 	}
 
-	pName, pOS, pKind, pUp, pDefault := adapterInfo(order[0])
+	lines, _ := a.cachedPhysicalLines()
+	if len(lines) == 0 {
+		a.topBarPillsCacheKey = key
+		a.topBarPillsCache = nil
+		a.topBarPillsCacheValid = true
+		return nil
+	}
+	var wiredDown bool
+	if a.scheme != nil {
+		wiredDown = a.lineGateways.isAdapterDown(a.snapshot, *a.scheme, lines[0].pref.ID)
+	}
+
+	pills := make([]topBarLinePill, 0, 2)
+	pLine := lines[0]
+	pName := a.adapterDisplayNameByID(pLine.pref.ID, pLine.osName)
 	pColor := danger
 	pState := "未连接"
 	switch {
-	case pUp && !wiredDown && pDefault:
+	case pLine.online && !wiredDown && pLine.hasDefault:
 		pColor = healthyGreen
 		pState = "已联网"
-	case pUp && !wiredDown:
+	case pLine.online && !wiredDown:
 		pColor = warning
 		pState = "仅内网（无默认网关）"
-	case pUp && wiredDown:
+	case pLine.online && wiredDown:
 		pColor = warning
 		pState = "网关无应答（已自动绕开）"
 	}
-	pTip := fmt.Sprintf("#1 主线路：%s（%s）· %s", pName, pKind, pState)
-	if pName != pOS {
-		pTip = fmt.Sprintf("#1 主线路：%s（系统名：%s · %s）· %s", pName, pOS, pKind, pState)
+	pTip := fmt.Sprintf("#1 主线路：%s（%s）· %s", pName, pLine.kindLabel, pState)
+	if pName != pLine.osName {
+		pTip = fmt.Sprintf("#1 主线路：%s（系统名：%s · %s）· %s", pName, pLine.osName, pLine.kindLabel, pState)
 	}
-	a.renderStatusPill(c, "主 · "+pName, pColor, pTip)
+	pills = append(pills, topBarLinePill{label: "主 · " + pName, color: pColor, tip: pTip})
 
-	if len(order) < 2 {
+	if len(lines) >= 2 {
+		backupTotal := len(lines) - 1
+		backupOnline := 0
+		firstOnlineName := ""
+		tipLines := make([]string, 0, backupTotal)
+		for idx, bLine := range lines[1:] {
+			bName := a.adapterDisplayNameByID(bLine.pref.ID, bLine.osName)
+			bState := "未连接"
+			if bLine.online && bLine.hasDefault {
+				bState = "已联网"
+				backupOnline++
+				if firstOnlineName == "" {
+					firstOnlineName = bName
+				}
+			} else if bLine.online {
+				bState = "仅内网"
+			}
+			if bName != bLine.osName {
+				tipLines = append(tipLines, fmt.Sprintf("#%d 备用：%s（%s · %s）· %s", idx+2, bName, bLine.osName, bLine.kindLabel, bState))
+			} else {
+				tipLines = append(tipLines, fmt.Sprintf("#%d 备用：%s（%s）· %s", idx+2, bName, bLine.kindLabel, bState))
+			}
+		}
+		bTip := strings.Join(tipLines, "\n")
+		primaryHealthy := pLine.online && !wiredDown && pLine.hasDefault
+		switch {
+		case !primaryHealthy && firstOnlineName != "":
+			pills = append(pills, topBarLinePill{label: "接管 · " + firstOnlineName, color: blue, tip: "主线路不可用，当前由备用线路接管：\n" + bTip})
+		case backupOnline == 1 && backupTotal == 1:
+			pills = append(pills, topBarLinePill{label: "备 · " + firstOnlineName, color: healthyGreen, tip: bTip})
+		case backupOnline > 0:
+			pills = append(pills, topBarLinePill{label: fmt.Sprintf("备用 %d/%d", backupOnline, backupTotal), color: healthyGreen, tip: bTip})
+		case backupTotal == 1:
+			pills = append(pills, topBarLinePill{label: "备用 · 待机", color: muted, tip: bTip})
+		default:
+			pills = append(pills, topBarLinePill{label: fmt.Sprintf("备用 0/%d", backupTotal), color: muted, tip: bTip})
+		}
+	}
+
+	a.topBarPillsCacheKey = key
+	a.topBarPillsCache = pills
+	a.topBarPillsCacheValid = true
+	return pills
+}
+
+// topBarLinePills renders multi-NIC-aware status pills in the top title bar
+// using the actual physical adapter names from the user's priority order,
+// avoiding hardcoded "主线路 / 无线" assumptions and alarming red states for
+// unused standby backup adapters.
+func (a *App) topBarLinePills(c *ui.Context) {
+	pills := a.cachedTopBarLinePills()
+	if len(pills) == 0 {
+		connectionPillWithHealth(c, "未连接网络", false, false)
 		return
 	}
-	backupTotal := len(order) - 1
-	backupOnline := 0
-	firstOnlineName := ""
-	var tipLines []string
-	for idx, pref := range order[1:] {
-		bName, bOS, bKind, bUp, bDefault := adapterInfo(pref)
-		bState := "未连接"
-		if bUp && bDefault {
-			bState = "已联网"
-			backupOnline++
-			if firstOnlineName == "" {
-				firstOnlineName = bName
-			}
-		} else if bUp {
-			bState = "仅内网"
-		}
-		if bName != bOS {
-			tipLines = append(tipLines, fmt.Sprintf("#%d 备用：%s（%s · %s）· %s", idx+2, bName, bOS, bKind, bState))
-		} else {
-			tipLines = append(tipLines, fmt.Sprintf("#%d 备用：%s（%s）· %s", idx+2, bName, bKind, bState))
-		}
-	}
-	bTip := strings.Join(tipLines, "\n")
-	primaryHealthy := pUp && !wiredDown && pDefault
-	switch {
-	case !primaryHealthy && firstOnlineName != "":
-		a.renderStatusPill(c, "接管 · "+firstOnlineName, blue, "主线路不可用，当前由备用线路接管：\n"+bTip)
-	case backupOnline == 1 && backupTotal == 1:
-		a.renderStatusPill(c, "备 · "+firstOnlineName, healthyGreen, bTip)
-	case backupOnline > 0:
-		a.renderStatusPill(c, fmt.Sprintf("备用 %d/%d", backupOnline, backupTotal), healthyGreen, bTip)
-	case backupTotal == 1:
-		a.renderStatusPill(c, "备用 · 待机", muted, bTip)
-	default:
-		a.renderStatusPill(c, fmt.Sprintf("备用 0/%d", backupTotal), muted, bTip)
+	for i := range pills {
+		a.renderStatusPill(c, pills[i].label, pills[i].color, pills[i].tip)
 	}
 }
 
@@ -561,14 +864,14 @@ func (a *App) overview(c *ui.Context) {
 				secondMetric()
 			})
 			ui.Row(c).FillWidth().Gap(10).Children(func() {
-				metric(c, "活动路由", fmt.Sprintf("%d", len(a.snapshot.Routes)), platformOSDisplayName()+" IPv4", blue)
+				metric(c, "活动路由", strconv.Itoa(len(a.snapshot.Routes)), platformOSDisplayName()+" IPv4", blue)
 				fourthMetric()
 			})
 		} else {
 			ui.Row(c).FillWidth().Gap(10).Children(func() {
 				metric(c, a.displayWiredName(), connectionText(upWired), a.wired, statusColor(upWired))
 				secondMetric()
-				metric(c, "活动路由", fmt.Sprintf("%d", len(a.snapshot.Routes)), platformOSDisplayName()+" IPv4", blue)
+				metric(c, "活动路由", strconv.Itoa(len(a.snapshot.Routes)), platformOSDisplayName()+" IPv4", blue)
 				fourthMetric()
 			})
 		}
@@ -711,9 +1014,10 @@ func (a *App) subscriptionFormPanel(c *ui.Context) {
 
 func (a *App) subscriptionCard(c *ui.Context) {
 	env := a.detectedEnvironment()
+	pendingRules := a.RulePendingChanges()
 	if !a.envProbe.ProbedAt.IsZero() && env.ProxyState == EnvProxyNotInstalled &&
 		len(a.subscriptions) == 0 && !a.subscriptionCardExpanded && !a.subscriptionFormOpen &&
-		a.ruleFormError == "" && a.ruleFormNotice == "" && a.RulePendingChanges() == 0 {
+		a.ruleFormError == "" && a.ruleFormNotice == "" && pendingRules == 0 {
 		cardPanel(c, 16, 10).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Box(c).Width(3).Height(14).Radius(2).Background(muted)
@@ -794,7 +1098,7 @@ func (a *App) subscriptionCard(c *ui.Context) {
 		if addingNew {
 			a.subscriptionFormPanel(c)
 		}
-		if a.RulePendingChanges() > 0 || a.rulePreviewOpen || a.ruleFormError != "" || a.ruleFormNotice != "" {
+		if pendingRules > 0 || a.rulePreviewOpen || a.ruleFormError != "" || a.ruleFormNotice != "" {
 			a.ruleDraftBar(c)
 		}
 		if a.subscriptionInfo != "" {
@@ -1110,24 +1414,8 @@ func (a *App) ensureEgressEditor() *DefaultEgressEditor {
 }
 
 func (a *App) settingsPhysicalPriorityOrder() []EgressPreference {
-	var raw []EgressPreference
-	if a.egressEdit != nil && len(a.egressEdit.Working) > 0 {
-		raw = EffectiveEgressOrder(a.snapshot, a.egressEdit.Working)
-	} else if a.scheme != nil && len(a.scheme.DefaultEgress) > 0 {
-		raw = EffectiveEgressOrder(a.snapshot, a.scheme.DefaultEgress)
-	} else {
-		raw = RecommendedPhysicalOrder(a.snapshot)
-	}
-	// Display physical adapters (and retained offline physical slots); VPNs
-	// stay managed separately so the primary-line list stays crystal clear.
-	out := make([]EgressPreference, 0, len(raw))
-	for _, pref := range raw {
-		if ad, err := a.snapshot.Adapter(pref.ID); err == nil && !isPhysicalAdapter(ad) {
-			continue
-		}
-		out = append(out, pref)
-	}
-	return out
+	_, order := a.cachedPhysicalLines()
+	return order
 }
 
 func (a *App) applySettingsNICOrder() {
@@ -1159,10 +1447,15 @@ func (a *App) applySettingsNICOrder() {
 func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 	width, _ := c.Size()
 	compactRow := width < 920
-	order := a.settingsPhysicalPriorityOrder()
+	lines, order := a.cachedPhysicalLines()
 	subtitle := "排第 1 的是默认主线路，断线时按顺序自动切换，恢复后自动切回（支持拖拽、上下移动或一键设为主线路）。"
 	if a.scheme == nil || len(a.scheme.DefaultEgress) == 0 {
-		subtitle = onboardingTopologySummary(DetectNetworkTopology(a.snapshot))
+		env := a.detectedEnvironment()
+		subtitle = onboardingTopologySummary(NetworkTopology{
+			PhysicalCount: env.PhysicalCount,
+			EthernetCount: env.EthernetCount,
+			WiFiCount:     env.WiFiCount,
+		})
 	}
 	dirty := a.egressEdit != nil && a.egressEdit.Dirty
 	secondaryCard(c, iconLines, "主线路与多网卡优先级", subtitle, func() {
@@ -1181,30 +1474,15 @@ func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 			return
 		}
 		ui.Column(c).FillWidth().Gap(6).Children(func() {
-			for idx, pref := range order {
-				idx, pref := idx, pref
-				ad, err := a.snapshot.Adapter(pref.ID)
-				found := err == nil
-				osName := pref.Name
-				if found && ad.Name != "" {
-					osName = ad.Name
-				}
-				if osName == "" {
-					osName = pref.ID
-				}
+			for idx, item := range lines {
+				idx, pref := idx, item.pref
+				found := item.found
+				osName := item.osName
 				name := a.adapterDisplayNameByID(pref.ID, osName)
 				hasCustomName := a.adapterCustomName(pref.ID) != ""
-				kindLabel := "物理网卡"
-				if found {
-					switch ad.Kind {
-					case "Ethernet":
-						kindLabel = "有线"
-					case "Wi-Fi":
-						kindLabel = "无线"
-					}
-				}
-				online := found && ad.Up
-				hasDefault := online && egressHasDefaultRoute(a.snapshot, ad.ID)
+				kindLabel := item.kindLabel
+				online := item.online
+				hasDefault := item.hasDefault
 				stateText, stateColor := "未连接", muted
 				if !found {
 					stateText, stateColor = "已移除", warning
@@ -1214,8 +1492,8 @@ func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 					stateText, stateColor = "仅内网", warning
 				}
 				nameTip := name + "\n系统网卡：" + osName + "\n" + pref.ID
-				if found && strings.TrimSpace(ad.Description) != "" {
-					nameTip = name + "\n系统网卡：" + osName + "\n" + ad.Description + "\n" + pref.ID
+				if found && item.desc != "" {
+					nameTip = name + "\n系统网卡：" + osName + "\n" + item.desc + "\n" + pref.ID
 				}
 				isPrimary := idx == 0
 				isRenaming := a.renamingAdapterID == pref.ID
@@ -1253,7 +1531,7 @@ func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 								handle.Drag(settingsNICDrag{ID: pref.ID})
 							}
 						}
-						badge := fmt.Sprintf("#%d 备用", idx+1)
+						badge := "#" + strconv.Itoa(idx+1) + " 备用"
 						badgeColor := muted
 						if isPrimary {
 							badge = "#1 主线路"

@@ -345,6 +345,7 @@ func (a *App) applyRuleEditorUI(snapshot RuleEditSnapshot, networkSnapshot netwo
 	a.domainRules = append([]DomainRule(nil), session.Working.DomainRules...)
 	a.programs = append([]ProgramRule(nil), session.Working.ProgramRules...)
 	a.subscriptions = append([]SubscriptionSource(nil), session.Working.Subscriptions...)
+	a.topo.rulesRev++
 	a.ruleEditMu.Unlock()
 }
 
@@ -370,6 +371,7 @@ func (a *App) publishRuleEditorLocked() {
 	a.domainRules = append([]DomainRule(nil), session.Working.DomainRules...)
 	a.programs = append([]ProgramRule(nil), session.Working.ProgramRules...)
 	a.subscriptions = append([]SubscriptionSource(nil), session.Working.Subscriptions...)
+	a.topo.rulesRev++
 }
 
 // RuleEditorSnapshot returns the cached UI state. It performs no diff, disk

@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -459,20 +458,6 @@ func probeLocalProxyControllerFast(dataRoot string) bool {
 	if err != nil || parsed.Hostname() == "" {
 		return false
 	}
-	port := parsed.Port()
-	if port == "" {
-		if strings.EqualFold(parsed.Scheme, "https") {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	hostPort := net.JoinHostPort(parsed.Hostname(), port)
-	conn, dialErr := net.DialTimeout("tcp", hostPort, 250*time.Millisecond)
-	if dialErr != nil {
-		return false
-	}
-	_ = conn.Close()
 
 	// Verify it actually speaks the Clash/Mihomo controller API (/version) so an
 	// unrelated process on port 9090 is not misclassified as a proxy core.

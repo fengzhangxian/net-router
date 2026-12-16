@@ -177,9 +177,30 @@ type App struct {
 	proxyTunnelCacheIface       string
 	proxyTunnelCacheFakeIPs     []string
 	proxyTunnelCache            ProxyTunnelResolution
-	profileOverridesCacheInput  string
-	profileOverridesCacheValid  bool
-	profileOverridesCacheErr    error
+	profileOverridesCacheInput      string
+	profileOverridesCacheValid      bool
+	profileOverridesCacheErr        error
+	detectedEnvCacheKey             detectedEnvCacheKey
+	detectedEnvCacheValid           bool
+	detectedEnvCache                NetworkEnvironment
+	physicalLineCacheKey            physicalLineOrderCacheKey
+	physicalLineCacheValid          bool
+	physicalLineCache               []cachedPhysicalLine
+	physicalOrderCache              []EgressPreference
+	topBarPillsCacheKey             topBarPillsCacheKey
+	topBarPillsCacheValid           bool
+	topBarPillsCache                []topBarLinePill
+	settingsValCacheKey             settingsValidationCacheKey
+	settingsValCacheValid           bool
+	settingsValCacheAt              time.Time
+	settingsValCache                []settingsIssue
+	settingsDirtyCacheKey           settingsDirtyCacheKey
+	settingsDirtyCacheValid         bool
+	settingsDirtyCacheVal           bool
+	settingsDirtyCacheAppLineProbe  []string
+	settingsDirtyCacheAppFakeIPs    []string
+	settingsDirtyCacheBaseLineProbe []string
+	settingsDirtyCacheBaseFakeIPs   []string
 	controllerURL               string
 	controllerSecret            string
 	controllerTest              string
@@ -880,11 +901,6 @@ func (a *App) bindRuleDefaults() {
 
 func firstIPv4DNS(adapter network.Adapter) string {
 	return firstUsableIPv4DNS(adapter.DNS)
-}
-
-func cloneAppSettings(s AppSettings) AppSettings {
-	s.AdapterDisplayNames = cloneStringMap(s.AdapterDisplayNames)
-	return s
 }
 
 func (a *App) applyAppSettings(settings AppSettings) {
@@ -1921,7 +1937,7 @@ func (a *App) testControllerConnection() {
 }
 
 func (a *App) detectedEnvironment() NetworkEnvironment {
-	return EvaluateNetworkEnvironmentWithTunnel(a.snapshot, a.appSettings, a.cachedProxyTunnel(), a.envProbe)
+	return a.cachedDetectedEnvironment()
 }
 
 func (a *App) autoDetectNICs() {

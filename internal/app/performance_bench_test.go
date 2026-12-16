@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
@@ -417,6 +418,130 @@ func BenchmarkCompactFlClashRuntime(b *testing.B) {
 	}
 }
 
+func BenchmarkDetectInstalledProxyClients(b *testing.B) {
+	settings := defaultAppSettings()
+	root := b.TempDir()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		clients := detectInstalledProxyClients(root, settings)
+		if len(clients) == 0 {
+			b.Fatal("empty catalog")
+		}
+	}
+}
+
+func BenchmarkAppSettingsStoreLoadCached(b *testing.B) {
+	root := b.TempDir()
+	store := AppSettingsStore{Root: root}
+	if err := store.Save(defaultAppSettings()); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := store.Load(); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := store.Load(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkConfigurationHistoryRefreshCached20(b *testing.B) {
+	root := b.TempDir()
+	runner := newSerialRunner()
+	defer runner.Close()
+	h, err := NewConfigurationHistory(root, runner, 50)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := (AppSettingsStore{Root: root}).Save(defaultAppSettings()); err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		if _, err := h.SaveBeforeApplyLocked(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := h.Refresh(); err != nil || len(h.CachedList()) == 0 {
+		b.Fatalf("warm refresh: %d err=%v", len(h.CachedList()), err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := h.refreshLocked(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkComputeSubscriptionDiff120Nodes(b *testing.B) {
+	var prevSB, nextSB strings.Builder
+	prevSB.WriteString("proxies:\n")
+	nextSB.WriteString("proxies:\n")
+	for i := 0; i < 120; i++ {
+		fmt.Fprintf(&prevSB, "  - {name: node-%03d, type: ss, server: 198.51.100.%d, port: 443, cipher: aes-128-gcm, password: secret}\n", i, (i%250)+1)
+		port := 443
+		if i == 10 {
+			port = 8443
+		}
+		fmt.Fprintf(&nextSB, "  - {name: node-%03d, type: ss, server: 198.51.100.%d, port: %d, cipher: aes-128-gcm, password: secret}\n", i, (i%250)+1, port)
+	}
+	prevSB.WriteString("proxy-groups:\n  - {name: Proxy, type: select, proxies: [node-000, node-001]}\nrules:\n")
+	nextSB.WriteString("proxy-groups:\n  - {name: Proxy, type: select, proxies: [node-000, node-001]}\nrules:\n")
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&prevSB, "  - DOMAIN-SUFFIX,svc%d.example.com,Proxy\n", i)
+		fmt.Fprintf(&nextSB, "  - DOMAIN-SUFFIX,svc%d.example.com,Proxy\n", i)
+	}
+	prevRaw := []byte(prevSB.String())
+	nextRaw := []byte(nextSB.String())
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		diff := computeSubscriptionDiff(prevRaw, nextRaw)
+		if len(diff.ChangedProxies) != 1 {
+			b.Fatalf("unexpected diff: %+v", diff)
+		}
+	}
+}
+
+func BenchmarkRouteSnapshotLookupLinear2000(b *testing.B) {
+	snap := fixture()
+	for i := 0; i < 2000; i++ {
+		snap.Routes = append(snap.Routes, network.Route{
+			InterfaceID: snap.Adapters[0].ID,
+			Prefix:      fmt.Sprintf("10.%d.%d.0/24", i/250, i%250),
+			NextHop:     "192.168.1.1",
+			Metric:      10,
+		})
+	}
+	target := ManagedNetworkRoute{InterfaceID: snap.Adapters[0].ID, Prefix: "10.7.240.0/24", NextHop: "192.168.1.1"}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !routeInSnapshot(snap, target) {
+			b.Fatal("expected hit")
+		}
+	}
+}
+
+func BenchmarkRouteSnapshotLookupIndexed2000(b *testing.B) {
+	snap := fixture()
+	for i := 0; i < 2000; i++ {
+		snap.Routes = append(snap.Routes, network.Route{
+			InterfaceID: snap.Adapters[0].ID,
+			Prefix:      fmt.Sprintf("10.%d.%d.0/24", i/250, i%250),
+			NextHop:     "192.168.1.1",
+			Metric:      10,
+		})
+	}
+	target := ManagedNetworkRoute{InterfaceID: snap.Adapters[0].ID, Prefix: "10.7.240.0/24", NextHop: "192.168.1.1"}
+	idx := buildRouteSnapshotIndex(snap)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !idx.contains(target) {
+			b.Fatal("expected hit")
+		}
+	}
+}
+
 func TestZeroMemoryAndGoroutineLeakStress(t *testing.T) {
 	a := benchmarkTopologyApp1200Routes(t)
 	defer a.stopBackground()
@@ -491,5 +616,163 @@ func TestZeroMemoryAndGoroutineLeakStress(t *testing.T) {
 	afterG := runtime.NumGoroutine()
 	if afterG > baseG+2 {
 		t.Fatalf("goroutine leak detected: before=%d after=%d", baseG, afterG)
+	}
+}
+
+func TestAuditFixesCompactFlClashRuntimeInvalidUTF8(t *testing.T) {
+	// Raw GBK bytes (invalid UTF-8) inside a YAML comment must still yield valid JSON.
+	raw := append([]byte("mixed-port: 7890\n# "), 0xc4, 0xe3, 0xba, 0xc3, '\n')
+	body, err := compactFlClashRuntime(raw)
+	if err != nil {
+		t.Fatalf("compactFlClashRuntime: %v", err)
+	}
+	var decoded struct {
+		Payload string `json:"payload"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("invalid JSON emitted for non-UTF-8 input: %v; body=%q", err, string(body))
+	}
+	if !strings.Contains(decoded.Payload, "\ufffd") {
+		t.Fatalf("expected invalid UTF-8 bytes replaced with U+FFFD, got %q", decoded.Payload)
+	}
+}
+
+func TestAuditFixesValidateProfileOverridesYAMLHardening(t *testing.T) {
+	// 1. Invalid typed scalar must be rejected.
+	if err := validateProfileOverridesYAML("port: !!int notanumber\n"); err == nil {
+		t.Fatal("expected invalid !!int scalar to fail validation")
+	}
+	// 2. Invalid merge key must be rejected.
+	if err := validateProfileOverridesYAML("<<: 123\n"); err == nil {
+		t.Fatal("expected invalid << merge key to fail validation")
+	}
+	// 3. Duplicate mapping keys must be rejected.
+	if err := validateProfileOverridesYAML("mixed-port: 7890\nmixed-port: 7891\n"); err == nil {
+		t.Fatal("expected duplicate mapping keys to fail validation")
+	}
+	// 4. Exponential DAG alias bomb must not hang (yaml.v3 rejects alias-ratio DoS quickly).
+	var bomb strings.Builder
+	bomb.WriteString("a: &a [1, 1]\n")
+	for i := 1; i < 26; i++ {
+		prev := byte('a' + i - 1)
+		cur := byte('a' + i)
+		fmt.Fprintf(&bomb, "%c: &%c [*%c, *%c]\n", cur, cur, prev, prev)
+	}
+	start := time.Now()
+	_ = validateProfileOverridesYAML(bomb.String())
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("alias bomb validation took %v (expected fast rejection)", elapsed)
+	}
+}
+
+func TestAuditFixesComputeSubscriptionDiffMergeKeysAndNumerics(t *testing.T) {
+	withMerge := []byte(`
+x-base: &base
+  type: ss
+  server: 198.51.100.10
+  port: 0x1bb
+  cipher: aes-128-gcm
+  password: secret
+proxies:
+  - <<: *base
+    name: HK-1
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [HK-1]
+rules:
+  - MATCH,Proxy
+`)
+	inlined := []byte(`
+proxies:
+  - name: HK-1
+    type: ss
+    server: 198.51.100.10
+    port: 443
+    cipher: aes-128-gcm
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [HK-1]
+rules:
+  - MATCH,Proxy
+`)
+	diff := computeSubscriptionDiff(withMerge, inlined)
+	if len(diff.ChangedProxies) != 0 || len(diff.AddedProxies) != 0 || len(diff.RemovedProxies) != 0 {
+		t.Fatalf("expected equivalent merged vs inlined subscription to have zero proxy diff, got %+v", diff)
+	}
+}
+
+func TestAuditFixesStoreInventoryDetectsInPlaceCorruption(t *testing.T) {
+	root := t.TempDir()
+	store := Store{Root: root}
+	id := "20261216-010203.123456789"
+	if err := store.Save(Backup{
+		Version: 1, ID: id, Kind: "metric", Created: time.Now().Format(time.RFC3339), State: "applied",
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	backups, skipped, err := store.Inventory()
+	if err != nil || len(backups) != 1 || skipped != 0 {
+		t.Fatalf("initial Inventory: backups=%d skipped=%d err=%v", len(backups), skipped, err)
+	}
+	// Corrupt existing file in place (same directory, parent dir mtime unchanged on NTFS).
+	if err := os.WriteFile(filepath.Join(root, id+".json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	backups2, skipped2, err := store.Inventory()
+	if err != nil {
+		t.Fatalf("Inventory after corruption: %v", err)
+	}
+	if len(backups2) != 0 || skipped2 != 1 {
+		t.Fatalf("expected in-place corruption detected (backups=0 skipped=1), got backups=%d skipped=%d", len(backups2), skipped2)
+	}
+}
+
+func TestAuditFixesProbePathMTUClampMinAbove1500(t *testing.T) {
+	var probed []int
+	mtu, err := probePathMTU(context.Background(), "1.1.1.1", 2000, 1800, func(_ context.Context, _ string, size int) (mtuProbeOutcome, error) {
+		probed = append(probed, size)
+		return mtuProbeReply, nil
+	})
+	if err != nil {
+		t.Fatalf("probePathMTU: %v", err)
+	}
+	if mtu != 2000 {
+		t.Fatalf("expected clamped mtu=2000, got %d (probed=%v)", mtu, probed)
+	}
+	for _, s := range probed {
+		if s < 2000 {
+			t.Fatalf("probed below min=2000: %v", probed)
+		}
+	}
+}
+
+func TestAuditFixesBuildFlowGraphMiddleRouteChangeInvalidates(t *testing.T) {
+	a := benchmarkTopologyApp1200Routes(t)
+	g1 := a.BuildFlowGraph()
+	beforeCount := -1
+	for _, v := range g1.VPNs {
+		if v.ID == "vpn-1" {
+			beforeCount = v.RouteCount
+		}
+	}
+	if beforeCount <= 0 {
+		t.Fatalf("expected vpn-1 in benchmark topology, got %d", beforeCount)
+	}
+	// Mutate a middle route in place (index 601, well outside first 8 / last 8,
+	// currently owned by Ethernet) to vpn-1 without changing len(Routes) or lastRefresh.
+	a.snapshot.Routes[601].InterfaceID = "vpn-1"
+	a.snapshot.Routes[601].Prefix = "10.250.250.0/24"
+	g2 := a.BuildFlowGraph()
+	afterCount := -1
+	for _, v := range g2.VPNs {
+		if v.ID == "vpn-1" {
+			afterCount = v.RouteCount
+		}
+	}
+	if afterCount != beforeCount+1 {
+		t.Fatalf("BuildFlowGraph served stale cache after middle route mutation: before=%d after=%d", beforeCount, afterCount)
 	}
 }

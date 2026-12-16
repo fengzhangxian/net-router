@@ -87,53 +87,71 @@ func runningProxyExecutable(name string) string {
 	return runningProxyExecutableAny([]string{name})
 }
 
-func runningProxyExecutableAny(names []string) string {
+// runningProxyExecutablesMap takes a single process snapshot and resolves full
+// executable paths for every matching exe name (keyed by lowercase exe name).
+func runningProxyExecutablesMap(names []string) map[string]string {
 	if len(names) == 0 {
-		return ""
+		return nil
+	}
+	want := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if lower := strings.ToLower(strings.TrimSpace(name)); lower != "" {
+			want[lower] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return nil
 	}
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer windows.CloseHandle(snapshot)
-	bestRank := len(names)
-	bestPath := ""
+	found := make(map[string]string, len(want))
+	var buffer []uint16
 	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
-		exe := windows.UTF16ToString(entry.ExeFile[:])
-		rank := -1
-		for i, want := range names {
-			if i >= bestRank {
-				break
-			}
-			if strings.EqualFold(exe, want) {
-				rank = i
-				break
-			}
+		exeLower := strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))
+		if _, ok := want[exeLower]; !ok {
+			continue
 		}
-		if rank < 0 {
+		if _, already := found[exeLower]; already {
 			continue
 		}
 		handle, openErr := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID)
 		if openErr != nil {
 			continue
 		}
-		buffer := make([]uint16, 32768)
+		if buffer == nil {
+			buffer = make([]uint16, 32768)
+		}
 		size := uint32(len(buffer))
 		queryErr := windows.QueryFullProcessImageName(handle, 0, &buffer[0], &size)
 		windows.CloseHandle(handle)
 		if queryErr == nil {
 			path := windows.UTF16ToString(buffer[:size])
 			if isExecutableFile(path) {
-				bestRank = rank
-				bestPath = path
-				if bestRank == 0 {
-					return bestPath
+				found[exeLower] = path
+				if len(found) == len(want) {
+					break
 				}
 			}
 		}
 	}
-	return bestPath
+	return found
+}
+
+func runningProxyExecutableAny(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	found := runningProxyExecutablesMap(names)
+	for _, want := range names {
+		if path := found[strings.ToLower(strings.TrimSpace(want))]; path != "" {
+			return path
+		}
+	}
+	return ""
 }
 
 func installedProxyExecutable(name string) string {
@@ -178,21 +196,39 @@ func installedProxyExecutableAny(names []string) string {
 				location, _, _ := item.GetStringValue("InstallLocation")
 				icon, _, _ := item.GetStringValue("DisplayIcon")
 				item.Close()
-				expandedLoc := expandProxyRegistryPath(location)
+				if location == "" && icon == "" {
+					continue
+				}
+				expandedLoc := ""
+				if location != "" {
+					expandedLoc = expandProxyRegistryPath(location)
+				}
+				cleanedIcon := ""
+				if icon != "" {
+					cleanedIcon = cleanProxyRegistryPath(icon)
+				}
 				for i, name := range names {
 					if i >= bestRank {
 						break
 					}
-					for _, value := range []string{filepath.Join(expandedLoc, name), icon} {
-						if path := proxyRegistryExecutable(value, name); path != "" {
-							bestRank = i
-							bestPath = path
-							if bestRank == 0 {
-								key.Close()
-								return bestPath
-							}
-							break
+					var matched string
+					if expandedLoc != "" {
+						candidate := filepath.Join(expandedLoc, name)
+						if strings.EqualFold(filepath.Base(candidate), name) && isExecutableFile(candidate) {
+							matched = candidate
 						}
+					}
+					if matched == "" && cleanedIcon != "" && strings.EqualFold(filepath.Base(cleanedIcon), name) && isExecutableFile(cleanedIcon) {
+						matched = cleanedIcon
+					}
+					if matched != "" {
+						bestRank = i
+						bestPath = matched
+						if bestRank == 0 {
+							key.Close()
+							return bestPath
+						}
+						break
 					}
 				}
 			}
@@ -204,14 +240,20 @@ func installedProxyExecutableAny(names []string) string {
 
 func expandProxyRegistryPath(value string) string {
 	value = strings.Trim(strings.TrimSpace(value), `"`)
+	if value == "" || !strings.ContainsRune(value, '%') {
+		return value
+	}
 	if expanded, err := registry.ExpandString(value); err == nil {
 		return expanded
 	}
 	return value
 }
 
-func proxyRegistryExecutable(value, name string) string {
+func cleanProxyRegistryPath(value string) string {
 	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
 	if strings.HasPrefix(value, `"`) {
 		if end := strings.Index(value[1:], `"`); end >= 0 {
 			value = value[1 : end+1]
@@ -221,8 +263,12 @@ func proxyRegistryExecutable(value, name string) string {
 			value = value[:comma]
 		}
 	}
-	path := expandProxyRegistryPath(value)
-	if strings.EqualFold(filepath.Base(path), name) && isExecutableFile(path) {
+	return expandProxyRegistryPath(value)
+}
+
+func proxyRegistryExecutable(value, name string) string {
+	path := cleanProxyRegistryPath(value)
+	if path != "" && strings.EqualFold(filepath.Base(path), name) && isExecutableFile(path) {
 		return path
 	}
 	return ""

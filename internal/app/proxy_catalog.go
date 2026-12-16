@@ -277,9 +277,16 @@ func applyGitHubMirror(rawURL, mirrorPrefix string) string {
 	return strings.TrimRight(mirror, "/") + "/" + rawURL
 }
 
+// batchDetectProxyClientsHook is optionally set by platform-specific init()
+// to scan all open-source proxy clients in a single OS/registry pass.
+var batchDetectProxyClientsHook func(specs []ProxyClientSpec, dataRoot string, settings AppSettings, managed managedProxyInstallState) []ProxyClientStatus
+
 // detectInstalledProxyClients scans all open-source proxy clients on the machine.
 func detectInstalledProxyClients(dataRoot string, settings AppSettings) []ProxyClientStatus {
 	managed := loadManagedProxyInstallState(dataRoot)
+	if batchDetectProxyClientsHook != nil {
+		return batchDetectProxyClientsHook(OpenSourceProxyCatalog, dataRoot, settings, managed)
+	}
 	out := make([]ProxyClientStatus, 0, len(OpenSourceProxyCatalog))
 	for _, spec := range OpenSourceProxyCatalog {
 		st := detectSingleProxyClient(spec, dataRoot, settings, managed.Clients[spec.ID])

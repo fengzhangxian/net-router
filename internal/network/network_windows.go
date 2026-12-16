@@ -16,7 +16,13 @@ func DefaultNetwork() Network { return WindowsNetwork{} }
 
 func (WindowsNetwork) Snapshot() (Snapshot, error) {
 	s := Snapshot{Elevated: windows.GetCurrentProcessToken().IsElevated()}
-	list, err := winipcfg.GetAdaptersAddresses(windows.AF_INET, winipcfg.GAAFlagIncludeAllInterfaces)
+	// Unicast addresses are bulk-fetched via GetUnicastIPAddressTable below,
+	// and anycast/multicast lists are unused; skip them to cut iphlpapi work.
+	const snapshotGAAFlags = winipcfg.GAAFlagIncludeAllInterfaces |
+		winipcfg.GAAFlagSkipUnicast |
+		winipcfg.GAAFlagSkipAnycast |
+		winipcfg.GAAFlagSkipMulticast
+	list, err := winipcfg.GetAdaptersAddresses(windows.AF_INET, snapshotGAAFlags)
 	if err != nil {
 		return s, err
 	}
@@ -280,8 +286,15 @@ func (WindowsNetwork) SetIPv6IgnoreDefaultRoutes(id string, ignore bool) error {
 	return row.Set()
 }
 
+func resolveRouteLUID(r Route) (winipcfg.LUID, error) {
+	if r.LUID != 0 {
+		return winipcfg.LUID(r.LUID), nil
+	}
+	return ResolveLUID(r.InterfaceID)
+}
+
 func (WindowsNetwork) AddRoute(r Route) error {
-	luid, err := ResolveLUID(r.InterfaceID)
+	luid, err := resolveRouteLUID(r)
 	if err != nil {
 		return err
 	}
@@ -308,7 +321,7 @@ func (WindowsNetwork) AddRoute(r Route) error {
 }
 
 func (WindowsNetwork) DeleteRoute(r Route) error {
-	luid, err := ResolveLUID(r.InterfaceID)
+	luid, err := resolveRouteLUID(r)
 	if err != nil {
 		return err
 	}

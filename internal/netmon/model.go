@@ -1,7 +1,7 @@
 package netmon
 
 import (
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
@@ -11,7 +11,7 @@ const (
 	MinRetentionDays     = 1
 	MaxRetentionDays     = 90
 	DefaultMaxLiveEvents = 2000
-	DefaultFlushInterval = 5 * time.Second
+	DefaultFlushInterval = 30 * time.Second
 )
 
 const (
@@ -22,6 +22,18 @@ const (
 	SourceUDP53    = "UDP53"
 	SourceHosts    = "Hosts"
 )
+
+const (
+	protoTCP uint8 = 6
+	protoUDP uint8 = 17
+)
+
+func protoToCode(proto string) uint8 {
+	if proto == "UDP" {
+		return protoUDP
+	}
+	return protoTCP
+}
 
 // Config controls the standalone local network request monitor.
 // It has zero dependency on any proxy client or proxy kernel.
@@ -94,6 +106,166 @@ type Filter struct {
 	DomainOnly bool
 }
 
+type compiledFilter struct {
+	queryLower   string
+	queryHasPort bool
+	proto        string
+	domainOnly   bool
+	asciiQuery   bool
+}
+
+func compileFilter(f Filter) compiledFilter {
+	q := strings.ToLower(strings.TrimSpace(f.Query))
+	hasPort := false
+	ascii := true
+	for i := 0; i < len(q); i++ {
+		c := q[i]
+		if c >= 0x80 {
+			ascii = false
+		}
+		if (c >= '0' && c <= '9') || c == ':' {
+			hasPort = true
+		}
+	}
+	return compiledFilter{
+		queryLower:   q,
+		queryHasPort: hasPort,
+		proto:        strings.ToUpper(strings.TrimSpace(f.Protocol)),
+		domainOnly:   f.DomainOnly,
+		asciiQuery:   ascii,
+	}
+}
+
+func (cf compiledFilter) matches(process, processPath, proto, domain, dstIP string, dstPort uint16) bool {
+	if cf.proto != "" && !strings.EqualFold(proto, cf.proto) {
+		return false
+	}
+	if cf.domainOnly && domain == "" {
+		return false
+	}
+	if cf.queryLower == "" {
+		return true
+	}
+	if cf.asciiQuery {
+		if containsLowerASCII(process, cf.queryLower) ||
+			containsLowerASCII(domain, cf.queryLower) ||
+			containsLowerASCII(dstIP, cf.queryLower) ||
+			containsLowerASCII(processPath, cf.queryLower) {
+			return true
+		}
+		if cf.queryHasPort && dstPort > 0 {
+			var buf [64]byte
+			n := copy(buf[:], dstIP)
+			if n < len(buf)-6 {
+				buf[n] = ':'
+				n += 1 + appendUint16(buf[n+1:], dstPort)
+				if containsLowerASCIIBytes(buf[:n], cf.queryLower) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if strings.Contains(strings.ToLower(process), cf.queryLower) ||
+		strings.Contains(strings.ToLower(processPath), cf.queryLower) ||
+		strings.Contains(strings.ToLower(domain), cf.queryLower) ||
+		strings.Contains(strings.ToLower(dstIP), cf.queryLower) {
+		return true
+	}
+	return false
+}
+
+// containsLowerASCII checks whether s contains lowerNeedle (already ASCII-lowercased)
+// with zero heap allocations.
+func containsLowerASCII(s, lowerNeedle string) bool {
+	nl := len(lowerNeedle)
+	sl := len(s)
+	if nl == 0 {
+		return true
+	}
+	if nl > sl {
+		return false
+	}
+	first := lowerNeedle[0]
+	limit := sl - nl
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < nl; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func containsLowerASCIIBytes(s []byte, lowerNeedle string) bool {
+	nl := len(lowerNeedle)
+	sl := len(s)
+	if nl == 0 {
+		return true
+	}
+	if nl > sl {
+		return false
+	}
+	first := lowerNeedle[0]
+	limit := sl - nl
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < nl; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUint16(dst []byte, v uint16) int {
+	if v == 0 {
+		dst[0] = '0'
+		return 1
+	}
+	var tmp [5]byte
+	i := len(tmp)
+	for v > 0 {
+		i--
+		tmp[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return copy(dst, tmp[i:])
+}
+
 // Status describes the current runtime state and counters of the monitor.
 type Status struct {
 	Supported       bool
@@ -112,6 +284,7 @@ type Status struct {
 
 // LiveSnapshot is a consistent point-in-time view of in-memory monitoring data.
 type LiveSnapshot struct {
+	Revision uint64
 	Status   Status
 	Events   []Event
 	Records  []AggregatedRecord
@@ -127,32 +300,12 @@ type HistorySnapshot struct {
 }
 
 func matchesFilter(process, processPath, proto, domain, dstIP string, dstPort uint16, f Filter) bool {
-	if f.Protocol != "" && !strings.EqualFold(proto, f.Protocol) {
-		return false
-	}
-	if f.DomainOnly && strings.TrimSpace(domain) == "" {
-		return false
-	}
-	q := strings.ToLower(strings.TrimSpace(f.Query))
-	if q == "" {
-		return true
-	}
-	target := dstIP
-	if dstPort > 0 {
-		target = dstIP + ":" + uint16String(dstPort)
-	}
-	if strings.Contains(strings.ToLower(process), q) ||
-		strings.Contains(strings.ToLower(processPath), q) ||
-		strings.Contains(strings.ToLower(domain), q) ||
-		strings.Contains(strings.ToLower(target), q) {
-		return true
-	}
-	return false
+	return compileFilter(f).matches(process, processPath, proto, domain, dstIP, dstPort)
 }
 
 // consolidateEmptyDomainRecords merges a domainless ("仅 IP") row into a named
-// domain row when the same (process, protocol, dstIP, dstPort) tuple has
-// exactly one unambiguous domain. Multi-domain shared CDN IPs are left untouched.
+// domain row in place when the same (process, protocol, dstIP, dstPort) tuple
+// has exactly one unambiguous domain. Multi-domain shared CDN IPs stay separate.
 func consolidateEmptyDomainRecords(records []AggregatedRecord) []AggregatedRecord {
 	if len(records) <= 1 {
 		return records
@@ -163,10 +316,13 @@ func consolidateEmptyDomainRecords(records []AggregatedRecord) []AggregatedRecor
 		ip    string
 		port  uint16
 	}
+	// namedIdx maps targetKey -> index of sole named record, or -1 if ambiguous (2+ domains).
 	namedIdx := make(map[targetKey]int, len(records))
-	namedCount := make(map[targetKey]int, len(records))
-	for i, r := range records {
-		if strings.TrimSpace(r.Domain) == "" {
+	hasEmpty := false
+	for i := range records {
+		r := &records[i]
+		if r.Domain == "" {
+			hasEmpty = true
 			continue
 		}
 		k := targetKey{
@@ -175,17 +331,19 @@ func consolidateEmptyDomainRecords(records []AggregatedRecord) []AggregatedRecor
 			ip:    r.DstIP,
 			port:  r.DstPort,
 		}
-		namedCount[k]++
-		namedIdx[k] = i
+		if _, exists := namedIdx[k]; exists {
+			namedIdx[k] = -1
+		} else {
+			namedIdx[k] = i
+		}
+	}
+	if !hasEmpty || len(namedIdx) == 0 {
+		return records
 	}
 
-	out := make([]AggregatedRecord, len(records))
-	copy(out, records)
-	dropped := make([]bool, len(out))
-	anyDropped := false
-
-	for i, r := range out {
-		if strings.TrimSpace(r.Domain) != "" {
+	for i := range records {
+		r := &records[i]
+		if r.Domain != "" {
 			continue
 		}
 		k := targetKey{
@@ -194,34 +352,33 @@ func consolidateEmptyDomainRecords(records []AggregatedRecord) []AggregatedRecor
 			ip:    r.DstIP,
 			port:  r.DstPort,
 		}
-		if namedCount[k] != 1 {
-			continue
+		if dstIdx, ok := namedIdx[k]; ok && dstIdx >= 0 {
+			dst := &records[dstIdx]
+			dst.Count += r.Count
+			if dst.ProcessPath == "" && r.ProcessPath != "" {
+				dst.ProcessPath = r.ProcessPath
+			}
+			if !r.FirstSeen.IsZero() && (dst.FirstSeen.IsZero() || r.FirstSeen.Before(dst.FirstSeen)) {
+				dst.FirstSeen = r.FirstSeen
+			}
+			if r.LastSeen.After(dst.LastSeen) {
+				dst.LastSeen = r.LastSeen
+			}
+			r.Count = -1 // mark merged for compaction
 		}
-		dstIdx := namedIdx[k]
-		out[dstIdx].Count += r.Count
-		if out[dstIdx].ProcessPath == "" && r.ProcessPath != "" {
-			out[dstIdx].ProcessPath = r.ProcessPath
-		}
-		if !r.FirstSeen.IsZero() && (out[dstIdx].FirstSeen.IsZero() || r.FirstSeen.Before(out[dstIdx].FirstSeen)) {
-			out[dstIdx].FirstSeen = r.FirstSeen
-		}
-		if r.LastSeen.After(out[dstIdx].LastSeen) {
-			out[dstIdx].LastSeen = r.LastSeen
-		}
-		dropped[i] = true
-		anyDropped = true
 	}
 
-	if !anyDropped {
-		return out
-	}
-	filtered := make([]AggregatedRecord, 0, len(out))
-	for i, r := range out {
-		if !dropped[i] {
-			filtered = append(filtered, r)
+	writeIdx := 0
+	for i := range records {
+		if records[i].Count < 0 {
+			continue
 		}
+		if writeIdx != i {
+			records[writeIdx] = records[i]
+		}
+		writeIdx++
 	}
-	return filtered
+	return records[:writeIdx]
 }
 
 // sourcePriority ranks domain evidence so direct per-connection SNI/HTTP beats
@@ -245,32 +402,56 @@ func sourcePriority(src string) int {
 	}
 }
 
+func compareAggRecords(a, b AggregatedRecord) int {
+	if !a.LastSeen.Equal(b.LastSeen) {
+		if a.LastSeen.After(b.LastSeen) {
+			return -1
+		}
+		return 1
+	}
+	if a.Count != b.Count {
+		if a.Count > b.Count {
+			return -1
+		}
+		return 1
+	}
+	if a.Domain != b.Domain {
+		return strings.Compare(a.Domain, b.Domain)
+	}
+	if a.DstIP != b.DstIP {
+		return strings.Compare(a.DstIP, b.DstIP)
+	}
+	return strings.Compare(a.Process, b.Process)
+}
+
 func buildProgramSummaries(records []AggregatedRecord) []ProgramSummary {
 	if len(records) == 0 {
 		return nil
 	}
 	type group struct {
-		summary ProgramSummary
-		domains map[string]struct{}
-		ips     map[string]struct{}
+		procLower string
+		summary   ProgramSummary
+		domains   map[string]struct{}
+		ips       map[string]struct{}
 	}
-	byProc := make(map[string]*group, 16)
-	order := make([]string, 0, 16)
+	byProc := make(map[string]*group, 24)
+	groups := make([]*group, 0, 24)
 	for _, r := range records {
 		key := strings.ToLower(r.Process)
 		g, ok := byProc[key]
 		if !ok {
 			g = &group{
+				procLower: key,
 				summary: ProgramSummary{
 					Process:     r.Process,
 					ProcessPath: r.ProcessPath,
 					LastSeen:    r.LastSeen,
 				},
-				domains: make(map[string]struct{}),
-				ips:     make(map[string]struct{}),
+				domains: make(map[string]struct{}, 4),
+				ips:     make(map[string]struct{}, 4),
 			}
 			byProc[key] = g
-			order = append(order, key)
+			groups = append(groups, g)
 		}
 		if g.summary.ProcessPath == "" && r.ProcessPath != "" {
 			g.summary.ProcessPath = r.ProcessPath
@@ -280,7 +461,7 @@ func buildProgramSummaries(records []AggregatedRecord) []ProgramSummary {
 			g.summary.LastSeen = r.LastSeen
 		}
 		if r.Domain != "" {
-			g.domains[strings.ToLower(r.Domain)] = struct{}{}
+			g.domains[r.Domain] = struct{}{}
 		}
 		if r.DstIP != "" {
 			g.ips[r.DstIP] = struct{}{}
@@ -288,35 +469,28 @@ func buildProgramSummaries(records []AggregatedRecord) []ProgramSummary {
 		g.summary.Items = append(g.summary.Items, r)
 	}
 
-	out := make([]ProgramSummary, 0, len(order))
-	for _, key := range order {
-		g := byProc[key]
+	slices.SortFunc(groups, func(a, b *group) int {
+		if !a.summary.LastSeen.Equal(b.summary.LastSeen) {
+			if a.summary.LastSeen.After(b.summary.LastSeen) {
+				return -1
+			}
+			return 1
+		}
+		if a.summary.RequestCount != b.summary.RequestCount {
+			if a.summary.RequestCount > b.summary.RequestCount {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.procLower, b.procLower)
+	})
+
+	out := make([]ProgramSummary, len(groups))
+	for i, g := range groups {
 		g.summary.UniqueDomains = len(g.domains)
 		g.summary.UniqueIPs = len(g.ips)
-		sort.Slice(g.summary.Items, func(i, j int) bool {
-			a, b := g.summary.Items[i], g.summary.Items[j]
-			if !a.LastSeen.Equal(b.LastSeen) {
-				return a.LastSeen.After(b.LastSeen)
-			}
-			if a.Count != b.Count {
-				return a.Count > b.Count
-			}
-			if a.Domain != b.Domain {
-				return a.Domain < b.Domain
-			}
-			return a.DstIP < b.DstIP
-		})
-		out = append(out, g.summary)
+		slices.SortFunc(g.summary.Items, compareAggRecords)
+		out[i] = g.summary
 	}
-
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].LastSeen.Equal(out[j].LastSeen) {
-			return out[i].LastSeen.After(out[j].LastSeen)
-		}
-		if out[i].RequestCount != out[j].RequestCount {
-			return out[i].RequestCount > out[j].RequestCount
-		}
-		return strings.ToLower(out[i].Process) < strings.ToLower(out[j].Process)
-	})
 	return out
 }

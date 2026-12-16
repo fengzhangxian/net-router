@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -164,7 +166,7 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 					ui.Row(c).Shrink(0).Gap(5).Padding(4, 9).Radius(8).
 						Background(warning.Alpha(0.12)).Border(1, warning.Alpha(0.38)).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Size(6, 6).Radius(3).Background(warning)
-						ui.Text(c, fmt.Sprintf("待应用 %d 项", count)).FontSize(fontCaption).TextColor(warning).SingleLine()
+						ui.Text(c, "待应用 "+strconv.Itoa(count)+" 项").FontSize(fontCaption).TextColor(warning).SingleLine()
 					})
 					primaryButtonState(c, "应用变更", a.busy).OnClick(a.applyTopologyDraft)
 					ui.Button(c, "撤销").Disabled(a.busy).OnClick(func() {
@@ -245,7 +247,7 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 	canvas.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.topo.CanvasOriginX = r.X
 		a.topo.CanvasOriginY = r.Y
-		drawCanvasDotGrid(p, r, 24, glassDotGrid)
+		drawCanvasDotGrid(p, r, 36, glassDotGrid)
 		a.drawTopologyEdges(p, r, graph)
 	})
 	canvas.DrawOver(func(p *ui.Painter, r ui.Rect) {
@@ -308,15 +310,16 @@ func (a *App) topologyFlowCanvas(c *ui.Context, graph FlowGraph, compact, tall b
 								a.topoNICCard(c, graph, nic, compact)
 							}
 						}
-						toggleText := fmt.Sprintf("已断开网卡 (%d) · 点击展开", len(offlineNICs))
+						offlineCountText := strconv.Itoa(len(offlineNICs))
+						toggleText := "已断开网卡 (" + offlineCountText + ") · 点击展开"
 						if compact {
-							toggleText = fmt.Sprintf("已断开网卡 (%d)", len(offlineNICs))
+							toggleText = "已断开网卡 (" + offlineCountText + ")"
 						}
 						toggleIcon := iconDown
 						if a.topo.ShowOfflineNICs {
-							toggleText = fmt.Sprintf("收起已断开网卡 (%d)", len(offlineNICs))
+							toggleText = "收起已断开网卡 (" + offlineCountText + ")"
 							if compact {
-								toggleText = fmt.Sprintf("收起 (%d)", len(offlineNICs))
+								toggleText = "收起 (" + offlineCountText + ")"
 							}
 							toggleIcon = iconUp
 						}
@@ -375,10 +378,10 @@ func (a *App) topologyCanvasFooter(c *ui.Context, graph FlowGraph, compact bool)
 		}
 		ui.Box(c).Grow(1)
 		if compact {
-			summary := fmt.Sprintf("%d 路由 · %d 程序 · %d 规则", len(a.snapshot.Routes), graph.TotalPrograms, graph.TotalRules)
+			summary := strconv.Itoa(len(a.snapshot.Routes)) + " 路由 · " + strconv.Itoa(graph.TotalPrograms) + " 程序 · " + strconv.Itoa(graph.TotalRules) + " 规则"
 			ui.Text(c, summary).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted.Alpha(0.88)).SingleLine().Shrink(0)
 		} else {
-			summary := fmt.Sprintf("%d 条 IPv4 路由 · %d 程序 · %d 规则", len(a.snapshot.Routes), graph.TotalPrograms, graph.TotalRules)
+			summary := strconv.Itoa(len(a.snapshot.Routes)) + " 条 IPv4 路由 · " + strconv.Itoa(graph.TotalPrograms) + " 程序 · " + strconv.Itoa(graph.TotalRules) + " 规则"
 			ui.Text(c, summary).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted.Alpha(0.92)).SingleLine().Shrink(0)
 		}
 	})
@@ -469,7 +472,11 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 	noteText := ""
 	if proxyActive {
 		accent = topoFlowColor("proxy")
-		targetText = a.activeProxyNodeTitle()
+		if graph.ProxyNodeTitle != "" {
+			targetText = graph.ProxyNodeTitle
+		} else {
+			targetText = a.activeProxyNodeTitle()
+		}
 	} else if graph.ProxyEnabled && !graph.ProxyOnline && graph.EffectiveMode != "wired" {
 		noteText = "待开启代理 TUN"
 	}
@@ -549,7 +556,7 @@ func (a *App) topoProgramsSourceCard(c *ui.Context, graph FlowGraph, maxChips in
 			} else {
 				glassIconWell(c, iconApp, topoFlowColor("direct"), 22)
 			}
-			ui.Text(c, fmt.Sprintf("程序分流 (%d)", graph.TotalPrograms)).FontSize(titleSize).Bold().Grow(1).MinWidth(0).SingleLine()
+			ui.Text(c, "程序分流 ("+strconv.Itoa(graph.TotalPrograms)+")").FontSize(titleSize).Bold().Grow(1).MinWidth(0).SingleLine()
 			if compact {
 				ui.Button(c, "+").Width(22).Height(22).Padding(0).Radius(6).Shrink(0).
 					Background(glassPillBg).Border(1, glassPillBorder).
@@ -609,7 +616,7 @@ func (a *App) topoRulesSourceCard(c *ui.Context, graph FlowGraph, maxChips int, 
 			} else {
 				glassIconWell(c, iconShield, topoFlowColor("direct"), 22)
 			}
-			ui.Text(c, fmt.Sprintf("域名与网段 (%d)", graph.TotalRules)).FontSize(titleSize).Bold().Grow(1).MinWidth(0).SingleLine()
+			ui.Text(c, "域名与网段 ("+strconv.Itoa(graph.TotalRules)+")").FontSize(titleSize).Bold().Grow(1).MinWidth(0).SingleLine()
 			if compact {
 				ui.Button(c, "+").Width(22).Height(22).Padding(0).Radius(6).Shrink(0).
 					Background(glassPillBg).Border(1, glassPillBorder).
@@ -655,10 +662,11 @@ func (a *App) topoRuleGroupBox(c *ui.Context, parentNodeID string, grp FlowRuleG
 	if grp.Modified {
 		borderColor = warning.Alpha(0.75)
 	}
+	chipCountText := strconv.Itoa(len(grp.Chips))
 	lane := ui.Column(c).FillWidth().Shrink(0).Padding(8, 10).Gap(6).Radius(9).
 		Background(bg).Border(borderW, borderColor).Cursor(ui.CursorPointer).
 		Label("分流分组：" + grp.TargetName).
-		Tooltip(fmt.Sprintf("点击高亮并筛选走「%s」的 %d 条规则；下方单条卡片可拖拽改去向", grp.TargetName, len(grp.Chips))).
+		Tooltip("点击高亮并筛选走「" + grp.TargetName + "」的 " + chipCountText + " 条规则；下方单条卡片可拖拽改去向").
 		OnClick(func() { a.selectTopoRuleGroup(parentNodeID, grp) })
 	lane.Draw(func(p *ui.Painter, r ui.Rect) {
 		a.recordTopoAnchor(grp.Key, r)
@@ -669,7 +677,7 @@ func (a *App) topoRuleGroupBox(c *ui.Context, parentNodeID string, grp FlowRuleG
 			ui.Box(c).Size(6, 6).Radius(3).Background(accent).Shrink(0)
 			ui.Text(c, "→ "+grp.TargetName).FontSize(fontCaption).Bold().TextColor(accent).Grow(1).MinWidth(0).SingleLine().Tooltip(grp.TargetName)
 			ui.Row(c).Shrink(0).Padding(1, 6).Radius(6).Background(accent.Alpha(0.15)).Children(func() {
-				ui.Text(c, fmt.Sprintf("%d 条", len(grp.Chips))).FontSize(fontCaption).TextColor(accent).SingleLine()
+				ui.Text(c, chipCountText+" 条").FontSize(fontCaption).TextColor(accent).SingleLine()
 			})
 		})
 		ui.Row(c).FillWidth().Shrink(0).Wrap().Gap(5).Children(func() {
@@ -679,7 +687,7 @@ func (a *App) topoRuleGroupBox(c *ui.Context, parentNodeID string, grp FlowRuleG
 			}
 			if len(grp.Chips) > limit {
 				ui.Row(c).Shrink(0).Padding(3, 8).Radius(7).Background(raised).Border(1, accent.Alpha(0.25)).Children(func() {
-					ui.Text(c, fmt.Sprintf("+%d 更多", len(grp.Chips)-limit)).FontSize(fontCaption).TextColor(muted).SingleLine()
+					ui.Text(c, "+"+strconv.Itoa(len(grp.Chips)-limit)+" 更多").FontSize(fontCaption).TextColor(muted).SingleLine()
 				})
 			}
 		})
@@ -691,10 +699,11 @@ func (a *App) topoDraggableChip(c *ui.Context, chip FlowChip, dotColor ui.Color)
 	if chip.Modified {
 		borderColor = warning
 	}
-	chipTip := fmt.Sprintf("%s → %s（拖拽到右侧「直连」「VPN」或网卡即可修改）", chip.Label, chip.TargetText)
+	chipTipSuffix := "（拖拽到右侧「直连」「VPN」或网卡即可修改）"
 	if !a.proxyCoreDisabled {
-		chipTip = fmt.Sprintf("%s → %s（拖拽到右侧「代理」「直连」「VPN」或网卡即可修改）", chip.Label, chip.TargetText)
+		chipTipSuffix = "（拖拽到右侧「代理」「直连」「VPN」或网卡即可修改）"
 	}
+	chipTip := chip.Label + " → " + chip.TargetText + chipTipSuffix
 	pill := ui.Row(c).Shrink(0).Padding(3, 8).Gap(5).Radius(7).
 		Background(raised).Border(1, borderColor).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).
@@ -705,7 +714,7 @@ func (a *App) topoDraggableChip(c *ui.Context, chip FlowChip, dotColor ui.Color)
 	pill.Children(func() {
 		ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
 		label := chip.Label
-		if len([]rune(label)) > 18 {
+		if utf8.RuneCountInString(label) > 18 {
 			label = string([]rune(label)[:17]) + "…"
 		}
 		ui.Text(c, label).FontSize(fontCaption).TextColor(ink).SingleLine()
@@ -722,6 +731,10 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 		accent = warning
 	}
 
+	proxyTitle := graph.ProxyNodeTitle
+	if proxyTitle == "" {
+		proxyTitle = a.activeProxyNodeTitle()
+	}
 	dropOver := false
 	cardBox := ui.Column(c).FillWidth().Padding(13, 14).Gap(7).Radius(15).
 		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18)).
@@ -754,7 +767,7 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 			}
 		}
 		if graph.ProxyEnabled {
-			cardBox.Drag(topoDragPayload{Kind: topoDragProxy, ID: topoNodeProxy, Label: a.activeProxyNodeTitle()})
+			cardBox.Drag(topoDragPayload{Kind: topoDragProxy, ID: topoNodeProxy, Label: proxyTitle})
 		}
 	}
 
@@ -774,7 +787,7 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 	cardBox.Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			glassIconWell(c, iconBolt, accent, 24)
-			ui.Text(c, a.activeProxyNodeTitle()).FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
+			ui.Text(c, proxyTitle).FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine()
 			if graph.ProxyEnabled {
 				ui.Icon(c, iconDrag).Size(14, 14).TextColor(muted.Alpha(0.7)).Shrink(0)
 			}
@@ -942,12 +955,13 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 				ui.Text(c, "VPN").FontSize(fontCaption).TextColor(vpnColor).SingleLine()
 			})
 		})
-		detail := fmt.Sprintf("接管 %d 段", vpn.RouteCount)
+		routeCountText := strconv.Itoa(vpn.RouteCount)
+		detail := "接管 " + routeCountText + " 段"
 		if vpn.IPv4 != "" {
 			if compact {
 				detail = vpn.IPv4
 			} else {
-				detail = vpn.IPv4 + " · " + fmt.Sprintf("%d 段", vpn.RouteCount)
+				detail = vpn.IPv4 + " · " + routeCountText + " 段"
 			}
 		}
 		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -969,7 +983,7 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 				}
 				if vpn.RouteCount > limit {
 					ui.Row(c).Shrink(0).Padding(2, 6).Radius(6).Background(glassPillBg).Border(1, line).Children(func() {
-						ui.Text(c, fmt.Sprintf("+%d 段", vpn.RouteCount-limit)).FontSize(fontCaption).TextColor(muted).SingleLine()
+						ui.Text(c, "+"+strconv.Itoa(vpn.RouteCount-limit)+" 段").FontSize(fontCaption).TextColor(muted).SingleLine()
 					})
 				}
 			})
@@ -1079,7 +1093,7 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 			glassIconWell(c, iconServer, topoFlowColor("direct"), iconSz)
 			ui.Text(c, nic.DisplayName).FontSize(fontBody).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(nic.Name)
 			ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(glassPillBg).Border(1, glassPillBorder).Children(func() {
-				ui.Text(c, fmt.Sprintf("#%d %s", nic.Priority, nic.KindLabel)).FontSize(fontCaption).TextColor(ink.Alpha(0.75)).SingleLine()
+				ui.Text(c, "#"+strconv.Itoa(nic.Priority)+" "+nic.KindLabel).FontSize(fontCaption).TextColor(ink.Alpha(0.75)).SingleLine()
 			})
 		})
 		ui.Row(c).FillWidth().Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -1266,16 +1280,19 @@ func (a *App) ensureEdgeCurves(graph FlowGraph) []topoCachedEdge {
 }
 
 // drawTopologyEdges renders smooth cubic Bézier curves via MyGo's GPU
-// StrokePolyline fast-path (opaque pre-blended colors & 2-point segments),
-// completely avoiding CPU MaskAtlas rasterization.
+// StrokePolyline fast-path when GPU-accelerated, and falls back to crisp
+// axis-aligned orthogonal connectors via p.Line when on CPU/software rendering
+// (including frame 1 before GPU init and headless tests) so CPU MaskAtlas
+// never overflows.
 func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGraph) {
 	curves := a.ensureEdgeCurves(graph)
 	if len(curves) == 0 {
 		return
 	}
+	accel := p.Accelerated()
 	ox, oy := canvasRect.X, canvasRect.Y
 	backdrop := deep.Mix(ambientMid, 0.72).Alpha(1)
-	var worldPts [25][2]float32
+	var worldPts [topoBezierSamples][2]float32
 
 	for i := range curves {
 		ce := &curves[i]
@@ -1301,40 +1318,104 @@ func (a *App) drawTopologyEdges(p *ui.Painter, canvasRect ui.Rect, graph FlowGra
 		// Pre-blend against the canvas backdrop so A == 255 and StrokePolyline
 		// executes purely on the GPU with zero CPU mask allocations.
 		opaqueLine := backdrop.Mix(color, alpha).Alpha(1)
-		for s := range ce.pts {
-			worldPts[s] = [2]float32{ox + ce.pts[s][0], oy + ce.pts[s][1]}
-		}
-		if ce.highlighted {
-			glowCol := backdrop.Mix(color, 0.28).Alpha(1)
-			p.StrokePolyline(worldPts[:], width+4, glowCol)
-		}
-		if ce.dashed {
-			strokeUniformDashedPolyline(p, worldPts[:], width, opaqueLine, 7, 5)
-		} else {
-			p.StrokePolyline(worldPts[:], width, opaqueLine)
-		}
-
-		// Clean frosted glass port circles cleanly anchored outside both cards (no jagged chevrons).
-		portColor := color.Alpha(min(1, alpha+0.30))
 		x1 := ox + ce.sx
 		x2 := ox + ce.ex + 2
-		p.Fill(ui.Rect{X: x1 - 3, Y: y1 - 3, W: 6, H: 6}, portColor.Alpha(0.28), 3)
-		p.Fill(ui.Rect{X: x1 - 2, Y: y1 - 2, W: 4, H: 4}, portColor, 2)
-		p.Fill(ui.Rect{X: x2 - 3, Y: y2 - 3, W: 6, H: 6}, portColor.Alpha(0.28), 3)
-		p.Fill(ui.Rect{X: x2 - 2, Y: y2 - 2, W: 4, H: 4}, portColor, 2)
+		if accel {
+			for s := range ce.pts {
+				worldPts[s] = [2]float32{ox + ce.pts[s][0], oy + ce.pts[s][1]}
+			}
+			if ce.highlighted {
+				glowCol := backdrop.Mix(color, 0.28).Alpha(1)
+				p.StrokePolyline(worldPts[:], width+4, glowCol)
+			}
+			if ce.dashed {
+				strokeUniformDashedPolyline(p, worldPts[:], width, opaqueLine, 7, 5)
+			} else {
+				p.StrokePolyline(worldPts[:], width, opaqueLine)
+			}
+			portColor := color.Alpha(min(1, alpha+0.30))
+			p.Fill(ui.Rect{X: x1 - 3, Y: y1 - 3, W: 6, H: 6}, portColor.Alpha(0.28), 3)
+			p.Fill(ui.Rect{X: x1 - 2, Y: y1 - 2, W: 4, H: 4}, portColor, 2)
+			p.Fill(ui.Rect{X: x2 - 3, Y: y2 - 3, W: 6, H: 6}, portColor.Alpha(0.28), 3)
+			p.Fill(ui.Rect{X: x2 - 2, Y: y2 - 2, W: 4, H: 4}, portColor, 2)
+		} else {
+			// Software / pre-GPU path: draw pure axis-aligned orthogonal segments
+			// via p.Line (OpFill) with zero StrokePolyline / CPU mask atlas usage
+			// and skip multi-pass glow halo strokes.
+			ex := ox + ce.ex
+			if ce.dashed {
+				drawOrthogonalDashedEdge(p, x1, y1, ex, y2, width, opaqueLine, 7, 5)
+			} else {
+				midX := (x1 + ex) * 0.5
+				p.Line(x1, y1, midX, y1, width, opaqueLine)
+				if y2 > y1+0.5 {
+					p.Line(midX, y1-width*0.5, midX, y2+width*0.5, width, opaqueLine)
+				} else if y1 > y2+0.5 {
+					p.Line(midX, y2-width*0.5, midX, y1+width*0.5, width, opaqueLine)
+				}
+				p.Line(midX, y2, ex, y2, width, opaqueLine)
+			}
+			portColor := color.Alpha(min(1, alpha+0.30))
+			p.Fill(ui.Rect{X: x1 - 2, Y: y1 - 2, W: 4, H: 4}, portColor, 2)
+			p.Fill(ui.Rect{X: x2 - 2, Y: y2 - 2, W: 4, H: 4}, portColor, 2)
+		}
 	}
 }
 
-// drawCanvasDotGrid paints a crisp, understated 24px engineering dot grid on the
-// topology canvas background (runs only on canvas repaint, not at 30fps).
+func drawOrthogonalDashedEdge(p *ui.Painter, x1, y1, x2, y2, width float32, color ui.Color, dashLen, gapLen float32) {
+	midX := (x1 + x2) * 0.5
+	drawAxisDashedLine(p, x1, y1, midX, y1, width, color, dashLen, gapLen)
+	if y2 > y1+0.5 || y1 > y2+0.5 {
+		drawAxisDashedLine(p, midX, y1, midX, y2, width, color, dashLen, gapLen)
+	}
+	drawAxisDashedLine(p, midX, y2, x2, y2, width, color, dashLen, gapLen)
+}
+
+func drawAxisDashedLine(p *ui.Painter, ax, ay, bx, by, width float32, color ui.Color, dashLen, gapLen float32) {
+	step := dashLen + gapLen
+	if step <= 0 {
+		return
+	}
+	if ay == by {
+		dir := float32(1)
+		dist := bx - ax
+		if dist < 0 {
+			dir = -1
+			dist = -dist
+		}
+		for pos := float32(0); pos < dist; pos += step {
+			end := min(pos+dashLen, dist)
+			p.Line(ax+dir*pos, ay, ax+dir*end, ay, width, color)
+		}
+		return
+	}
+	dir := float32(1)
+	dist := by - ay
+	if dist < 0 {
+		dir = -1
+		dist = -dist
+	}
+	for pos := float32(0); pos < dist; pos += step {
+		end := min(pos+dashLen, dist)
+		p.Line(ax, ay+dir*pos, ax, ay+dir*end, width, color)
+	}
+}
+
+// drawCanvasDotGrid paints a crisp, understated architectural grid on the
+// topology canvas background using axis-aligned p.Line calls (~35-45 ops per
+// frame instead of ~1,450 per-dot fills).
 func drawCanvasDotGrid(p *ui.Painter, r ui.Rect, step float32, color ui.Color) {
 	if step < 12 || r.W <= 0 || r.H <= 0 {
 		return
 	}
-	for y := r.Y + step*0.5; y < r.Y+r.H-4; y += step {
-		for x := r.X + step*0.5; x < r.X+r.W-4; x += step {
-			p.Fill(ui.Rect{X: x, Y: y, W: 1.8, H: 1.8}, color, 0.9)
-		}
+	lineColor := color.Alpha(0.45)
+	xEnd := r.X + r.W
+	yEnd := r.Y + r.H
+	for x := r.X + step; x < xEnd-4; x += step {
+		p.Line(x, r.Y, x, yEnd, 1, lineColor)
+	}
+	for y := r.Y + step; y < yEnd-4; y += step {
+		p.Line(r.X, y, xEnd, y, 1, lineColor)
 	}
 }
 
@@ -1346,6 +1427,7 @@ func (a *App) drawTopologyPulses(p *ui.Painter, canvasRect ui.Rect, graph FlowGr
 	if len(curves) == 0 {
 		return
 	}
+	accel := p.Accelerated()
 	ox, oy := canvasRect.X, canvasRect.Y
 	nowSec := float64(p.Now().UnixNano()) / 1e9
 	anyPulse := false
@@ -1359,7 +1441,7 @@ func (a *App) drawTopologyPulses(p *ui.Painter, canvasRect ui.Rect, graph FlowGr
 		if ce.highlighted {
 			pulseColor = topoColTrace
 		}
-		drawFlowTrafficPulses(p, ox+ce.sx, oy+ce.sy, ox+ce.c1x, oy+ce.c1y, ox+ce.c2x, oy+ce.c2y, ox+ce.ex, oy+ce.ey, pulseColor, ce.trafficBPS, nowSec, i)
+		drawFlowTrafficPulses(p, accel, ox+ce.sx, oy+ce.sy, ox+ce.c1x, oy+ce.c1y, ox+ce.c2x, oy+ce.c2y, ox+ce.ex, oy+ce.ey, pulseColor, ce.trafficBPS, nowSec, i)
 	}
 	if anyPulse && a.win != nil && !a.windowHidden.Load() && a.activePage.Load() == pageTopology {
 		p.AnimationFrameRate(30)
@@ -1419,7 +1501,35 @@ func cubicBezierPoint(x0, y0, x1, y1, x2, y2, x3, y3, t float32) (float32, float
 	return px, py
 }
 
-func drawFlowTrafficPulses(p *ui.Painter, x0, y0, x1, y1, x2, y2, x3, y3 float32, color ui.Color, bps, nowSec float64, edgeIdx int) {
+func orthogonalEdgePoint(sx, sy, ex, ey, t float32) (float32, float32) {
+	midX := (sx + ex) * 0.5
+	d1 := float32(math.Abs(float64(midX - sx)))
+	d2 := float32(math.Abs(float64(ey - sy)))
+	d3 := float32(math.Abs(float64(ex - midX)))
+	total := d1 + d2 + d3
+	if total <= 1e-6 {
+		return sx, sy
+	}
+	dist := t * total
+	if dist <= d1 {
+		if d1 <= 1e-6 {
+			return midX, sy
+		}
+		return sx + (midX-sx)*(dist/d1), sy
+	}
+	if dist <= d1+d2 {
+		if d2 <= 1e-6 {
+			return midX, ey
+		}
+		return midX, sy + (ey-sy)*((dist-d1)/d2)
+	}
+	if d3 <= 1e-6 {
+		return ex, ey
+	}
+	return midX + (ex-midX)*((dist-d1-d2)/d3), ey
+}
+
+func drawFlowTrafficPulses(p *ui.Painter, accel bool, x0, y0, x1, y1, x2, y2, x3, y3 float32, color ui.Color, bps, nowSec float64, edgeIdx int) {
 	span := float32(math.Hypot(float64(x3-x0), float64(y3-y0)))
 	dotCount := 1
 	periodSec := 2.2
@@ -1442,7 +1552,12 @@ func drawFlowTrafficPulses(p *ui.Painter, x0, y0, x1, y1, x2, y2, x3, y3 float32
 		} else if rawT > 0.86 {
 			fade = (1 - rawT) / 0.14
 		}
-		px, py := cubicBezierPoint(x0, y0, x1, y1, x2, y2, x3, y3, t)
+		var px, py float32
+		if accel {
+			px, py = cubicBezierPoint(x0, y0, x1, y1, x2, y2, x3, y3, t)
+		} else {
+			px, py = orthogonalEdgePoint(x0, y0, x3, y3, t)
+		}
 		// Sleek luminous light bead: subtle soft halo + bright pinpoint core (never a fat caterpillar).
 		p.Fill(ui.Rect{X: px - 4.2, Y: py - 4.2, W: 8.4, H: 8.4}, color.Alpha(0.24*fade), 4.2)
 		p.Fill(ui.Rect{X: px - 2.3, Y: py - 2.3, W: 4.6, H: 4.6}, color.Alpha(0.70*fade), 2.3)

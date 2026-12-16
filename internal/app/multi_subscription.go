@@ -3,9 +3,11 @@ package app
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"sort"
@@ -302,7 +304,7 @@ func inspectSubscriptionsLocked(dataRoot string, scheme DesktopScheme, stage boo
 	}
 	inspectDir := filepath.Join(dataRoot, "subscription-inspect")
 	inspectPath := filepath.Join(inspectDir, "merged.yaml")
-	if err = storage.WritePrivateFileAtomic(inspectPath, merged); err != nil {
+	if err = storage.WritePrivateFileFast(inspectPath, merged); err != nil {
 		return SubscriptionResult{}, false, err
 	}
 	diff := SubscriptionDiff{}
@@ -711,70 +713,279 @@ func isCatchAllRule(rule string) bool {
 	return strings.EqualFold(kind, "MATCH") || strings.EqualFold(kind, "FINAL")
 }
 
+type subscriptionDocIndex struct {
+	proxies map[string][32]byte
+	groups  map[string][32]byte
+	rules   map[string]struct{}
+}
+
 func computeSubscriptionDiff(old, next []byte) SubscriptionDiff {
+	if bytes.Equal(old, next) {
+		return SubscriptionDiff{
+			AddedProxies:   []string{},
+			RemovedProxies: []string{},
+			ChangedProxies: []string{},
+			AddedGroups:    []string{},
+			RemovedGroups:  []string{},
+			ChangedGroups:  []string{},
+		}
+	}
+	oldIdx := indexSubscriptionDocument(old)
+	newIdx := indexSubscriptionDocument(next)
+
 	diff := SubscriptionDiff{}
-	oldProxies, oldGroups, oldRules := subscriptionNames(old)
-	newProxies, newGroups, newRules := subscriptionNames(next)
-	diff.AddedProxies, diff.RemovedProxies = setDiff(newProxies, oldProxies)
-	diff.AddedGroups, diff.RemovedGroups = setDiff(newGroups, oldGroups)
-	diff.ChangedProxies = changedSubscriptionEntries(old, next, "proxies")
-	diff.ChangedGroups = changedSubscriptionEntries(old, next, "proxy-groups")
-	diff.AddedRules = len(newRules) - overlapCount(oldRules, newRules)
-	diff.RemovedRules = len(oldRules) - overlapCount(newRules, oldRules)
+	diff.AddedProxies, diff.RemovedProxies, diff.ChangedProxies = diffSubscriptionFingerprints(oldIdx.proxies, newIdx.proxies)
+	diff.AddedGroups, diff.RemovedGroups, diff.ChangedGroups = diffSubscriptionFingerprints(oldIdx.groups, newIdx.groups)
+
+	overlap := 0
+	if len(oldIdx.rules) <= len(newIdx.rules) {
+		for rule := range oldIdx.rules {
+			if _, ok := newIdx.rules[rule]; ok {
+				overlap++
+			}
+		}
+	} else {
+		for rule := range newIdx.rules {
+			if _, ok := oldIdx.rules[rule]; ok {
+				overlap++
+			}
+		}
+	}
+	diff.AddedRules = len(newIdx.rules) - overlap
+	diff.RemovedRules = len(oldIdx.rules) - overlap
 	return diff
 }
 
-func changedSubscriptionEntries(old, next []byte, key string) []string {
-	fingerprints := func(raw []byte) map[string]string {
-		result := map[string]string{}
-		root, err := decodeSubscriptionDocument(raw)
-		if err != nil {
-			return result
-		}
-		for _, item := range sequenceContent(field(root, key)) {
-			var value any
-			if item.Decode(&value) == nil {
-				encoded, marshalErr := yaml.Marshal(value)
-				if marshalErr == nil {
-					result[fieldValue(item, "name")] = subscriptionSourceHash(string(encoded))
-				}
+func indexSubscriptionDocument(raw []byte) subscriptionDocIndex {
+	idx := subscriptionDocIndex{
+		proxies: map[string][32]byte{},
+		groups:  map[string][32]byte{},
+		rules:   map[string]struct{}{},
+	}
+	root, err := decodeSubscriptionDocument(raw)
+	if err != nil {
+		return idx
+	}
+	hasher := sha256.New()
+	if items := sequenceContent(field(root, "proxies")); len(items) > 0 {
+		idx.proxies = make(map[string][32]byte, len(items))
+		for _, item := range items {
+			if name := fieldValue(item, "name"); name != "" {
+				idx.proxies[name] = canonicalYAMLNodeHash(hasher, item)
 			}
 		}
-		return result
 	}
-	before, after := fingerprints(old), fingerprints(next)
-	changed := []string{}
-	for name, hash := range after {
-		if previous, exists := before[name]; exists && previous != hash {
+	if items := sequenceContent(field(root, "proxy-groups")); len(items) > 0 {
+		idx.groups = make(map[string][32]byte, len(items))
+		for _, item := range items {
+			if name := fieldValue(item, "name"); name != "" {
+				idx.groups[name] = canonicalYAMLNodeHash(hasher, item)
+			}
+		}
+	}
+	if items := sequenceContent(field(root, "rules")); len(items) > 0 {
+		idx.rules = make(map[string]struct{}, len(items))
+		for _, item := range items {
+			if item.Value != "" {
+				idx.rules[item.Value] = struct{}{}
+			}
+		}
+	}
+	return idx
+}
+
+const maxYAMLCanonicalInspectNodes = 4096
+
+func isCanonicalYAMLDecimalInt(s string) bool {
+	if s == "0" {
+		return true
+	}
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i = 1
+		if len(s) == 1 {
+			return false
+		}
+	}
+	if s[i] < '1' || s[i] > '9' {
+		return false
+	}
+	for i++; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func yamlNodeNeedsFullDecode(node *yaml.Node) bool {
+	visited := 0
+	return yamlNodeNeedsFullDecodeWalk(node, 0, &visited)
+}
+
+func yamlNodeNeedsFullDecodeWalk(node *yaml.Node, depth int, visited *int) bool {
+	if node == nil {
+		return false
+	}
+	*visited++
+	if depth > 64 || *visited > maxYAMLCanonicalInspectNodes {
+		return true
+	}
+	if node.Kind == yaml.AliasNode || node.Style&yaml.TaggedStyle != 0 {
+		return true
+	}
+	switch node.Kind {
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			if yamlNodeNeedsFullDecodeWalk(child, depth+1, visited) {
+				return true
+			}
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if key == nil || key.Kind != yaml.ScalarNode || key.Style&yaml.TaggedStyle != 0 || key.ShortTag() != "!!str" {
+				return true
+			}
+			if yamlNodeNeedsFullDecodeWalk(node.Content[i+1], depth+1, visited) {
+				return true
+			}
+		}
+	case yaml.ScalarNode:
+		switch node.ShortTag() {
+		case "!!str", "!!null", "!!bool":
+			return false
+		case "!!int":
+			return !isCanonicalYAMLDecimalInt(node.Value)
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalYAMLNodeHash(h hash.Hash, node *yaml.Node) [32]byte {
+	if yamlNodeNeedsFullDecode(node) {
+		var value any
+		if err := node.Decode(&value); err == nil {
+			if encoded, marshalErr := yaml.Marshal(value); marshalErr == nil {
+				var normalized yaml.Node
+				if unmarshalErr := yaml.Unmarshal(encoded, &normalized); unmarshalErr == nil {
+					h.Reset()
+					var lenBuf [8]byte
+					hashCanonicalYAMLNode(h, &lenBuf, &normalized, 0)
+					var sum [32]byte
+					h.Sum(sum[:0])
+					return sum
+				}
+				return sha256.Sum256(encoded)
+			}
+		}
+	}
+	h.Reset()
+	var lenBuf [8]byte
+	hashCanonicalYAMLNode(h, &lenBuf, node, 0)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func hashCanonicalYAMLString(h hash.Hash, lenBuf *[8]byte, s string) {
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(s))
+}
+
+func hashCanonicalYAMLNode(h hash.Hash, lenBuf *[8]byte, node *yaml.Node, depth int) {
+	if node == nil || depth > 64 {
+		_, _ = h.Write([]byte{'N'})
+		return
+	}
+	switch node.Kind {
+	case yaml.AliasNode:
+		if node.Alias == nil {
+			_, _ = h.Write([]byte{'N'})
+			return
+		}
+		hashCanonicalYAMLNode(h, lenBuf, node.Alias, depth+1)
+	case yaml.DocumentNode:
+		if len(node.Content) == 0 {
+			_, _ = h.Write([]byte{'N'})
+			return
+		}
+		hashCanonicalYAMLNode(h, lenBuf, node.Content[0], depth+1)
+	case yaml.ScalarNode:
+		tag := node.ShortTag()
+		if tag == "!!null" {
+			_, _ = h.Write([]byte{'N'})
+			return
+		}
+		_, _ = h.Write([]byte{'S'})
+		hashCanonicalYAMLString(h, lenBuf, tag)
+		if tag == "!!bool" {
+			hashCanonicalYAMLString(h, lenBuf, strings.ToLower(node.Value))
+		} else {
+			hashCanonicalYAMLString(h, lenBuf, node.Value)
+		}
+	case yaml.SequenceNode:
+		_, _ = h.Write([]byte{'['})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(node.Content)))
+		_, _ = h.Write(lenBuf[:])
+		for _, child := range node.Content {
+			hashCanonicalYAMLNode(h, lenBuf, child, depth+1)
+		}
+		_, _ = h.Write([]byte{']'})
+	case yaml.MappingNode:
+		type kvPair struct {
+			key *yaml.Node
+			val *yaml.Node
+		}
+		n := len(node.Content) / 2
+		pairs := make([]kvPair, 0, n)
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			pairs = append(pairs, kvPair{key: node.Content[i], val: node.Content[i+1]})
+		}
+		sort.Slice(pairs, func(i, j int) bool {
+			ki, kj := pairs[i].key, pairs[j].key
+			if ki.Value != kj.Value {
+				return ki.Value < kj.Value
+			}
+			return ki.ShortTag() < kj.ShortTag()
+		})
+		_, _ = h.Write([]byte{'{'})
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(pairs)))
+		_, _ = h.Write(lenBuf[:])
+		for _, p := range pairs {
+			hashCanonicalYAMLNode(h, lenBuf, p.key, depth+1)
+			hashCanonicalYAMLNode(h, lenBuf, p.val, depth+1)
+		}
+		_, _ = h.Write([]byte{'}'})
+	default:
+		_, _ = h.Write([]byte{'?'})
+	}
+}
+
+func diffSubscriptionFingerprints(oldMap, newMap map[string][32]byte) (added, removed, changed []string) {
+	added, removed, changed = []string{}, []string{}, []string{}
+	for name, newHash := range newMap {
+		if oldHash, exists := oldMap[name]; !exists {
+			added = append(added, name)
+		} else if oldHash != newHash {
 			changed = append(changed, name)
 		}
 	}
+	for name := range oldMap {
+		if _, exists := newMap[name]; !exists {
+			removed = append(removed, name)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
 	sort.Strings(changed)
-	return changed
-}
-
-func subscriptionNames(raw []byte) (map[string]bool, map[string]bool, map[string]bool) {
-	proxies, groups, rules := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	root, err := decodeSubscriptionDocument(raw)
-	if err != nil {
-		return proxies, groups, rules
-	}
-	for _, item := range sequenceContent(field(root, "proxies")) {
-		if name := fieldValue(item, "name"); name != "" {
-			proxies[name] = true
-		}
-	}
-	for _, item := range sequenceContent(field(root, "proxy-groups")) {
-		if name := fieldValue(item, "name"); name != "" {
-			groups[name] = true
-		}
-	}
-	for _, item := range sequenceContent(field(root, "rules")) {
-		if item.Value != "" {
-			rules[item.Value] = true
-		}
-	}
-	return proxies, groups, rules
+	return added, removed, changed
 }
 
 func sequenceContent(node *yaml.Node) []*yaml.Node {
@@ -782,33 +993,6 @@ func sequenceContent(node *yaml.Node) []*yaml.Node {
 		return nil
 	}
 	return node.Content
-}
-
-func setDiff(next, old map[string]bool) ([]string, []string) {
-	added, removed := []string{}, []string{}
-	for name := range next {
-		if !old[name] {
-			added = append(added, name)
-		}
-	}
-	for name := range old {
-		if !next[name] {
-			removed = append(removed, name)
-		}
-	}
-	sort.Strings(added)
-	sort.Strings(removed)
-	return added, removed
-}
-
-func overlapCount(left, right map[string]bool) int {
-	count := 0
-	for item := range left {
-		if right[item] {
-			count++
-		}
-	}
-	return count
 }
 
 func rollbackMergedSubscription(dataRoot string, identity string) (SubscriptionDiff, error) {

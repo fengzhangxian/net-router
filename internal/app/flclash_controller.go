@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"gopkg.in/yaml.v3"
@@ -541,15 +542,16 @@ func normalizeLoopbackController(value string) (string, error) {
 }
 
 func compactFlClashRuntime(raw []byte) ([]byte, error) {
-	// Strip CRLF and empty lines in one linear O(N) pass, preserving exact YAML
-	// node ordering, tags, and aliases without unmarshaling/re-encoding the
-	// entire multi-MB YAML tree on every mode switch.
+	// Strip CRLF and empty lines while streaming directly into the JSON
+	// {"payload":"..."} envelope in a single allocation (no intermediate buffer,
+	// string copy, or reflection-based json.Marshal).
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, errors.New("FlClash 运行配置格式错误：配置为空")
 	}
-	var compact bytes.Buffer
-	compact.Grow(len(trimmed) + 1)
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, 0, len(trimmed)+len(trimmed)/16+20)
+	out = append(out, `{"payload":"`...)
 	start := 0
 	for start < len(trimmed) {
 		end := bytes.IndexByte(trimmed[start:], '\n')
@@ -565,16 +567,57 @@ func compactFlClashRuntime(raw []byte) ([]byte, error) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		compact.Write(line)
-		compact.WriteByte('\n')
+		segStart := 0
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+				if c < 0x80 {
+					continue
+				}
+				r, size := utf8.DecodeRune(line[i:])
+				if r == utf8.RuneError && size == 1 {
+					out = append(out, line[segStart:i]...)
+					out = append(out, `\ufffd`...)
+					segStart = i + 1
+					continue
+				}
+				// Escape U+2028 and U+2029 like encoding/json.
+				if r == '\u2028' || r == '\u2029' {
+					out = append(out, line[segStart:i]...)
+					if r == '\u2028' {
+						out = append(out, `\u2028`...)
+					} else {
+						out = append(out, `\u2029`...)
+					}
+					i += size - 1
+					segStart = i + 1
+					continue
+				}
+				i += size - 1
+				continue
+			}
+			out = append(out, line[segStart:i]...)
+			switch c {
+			case '"':
+				out = append(out, `\"`...)
+			case '\\':
+				out = append(out, `\\`...)
+			case '\t':
+				out = append(out, `\t`...)
+			case '\r':
+				out = append(out, `\r`...)
+			case '\n':
+				out = append(out, `\n`...)
+			default:
+				out = append(out, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0x0f])
+			}
+			segStart = i + 1
+		}
+		out = append(out, line[segStart:]...)
+		out = append(out, '\\', 'n')
 	}
-	body, err := json.Marshal(struct {
-		Payload string `json:"payload"`
-	}{Payload: compact.String()})
-	if err != nil {
-		return nil, fmt.Errorf("构造 FlClash 控制器请求失败：%w", err)
-	}
-	return body, nil
+	out = append(out, `"}`...)
+	return out, nil
 }
 
 func applyFlClashRuntimeWith(client *http.Client, controller flClashController, raw []byte) error {

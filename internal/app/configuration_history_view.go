@@ -32,6 +32,7 @@ func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []setting
 			return
 		}
 		entries := a.configurationHistory.CachedList()
+		hasPendingRules := a.RulePendingChanges() > 0
 		if len(entries) == 0 {
 			emptyState(c, "暂无历史快照", "保存并应用网络路由方案后将自动生成可回滚快照")
 		}
@@ -42,7 +43,7 @@ func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []setting
 						entry := entry
 						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, entry.CreatedAt.Format("01-02 15:04")+fmt.Sprintf(" · %d 类配置 · %.1f KB", entry.Files, float64(entry.Bytes)/1024)).FontSize(fontSmall).Grow(1).SingleLine().Tooltip(entry.CreatedAt.Format("2006-01-02 15:04:05"))
-							iconButton(c, iconRestore, "预览恢复").Disabled(a.busy || a.RulePendingChanges() > 0).OnClick(func() {
+							iconButton(c, iconRestore, "预览恢复").Disabled(a.busy || hasPendingRules).OnClick(func() {
 								a.previewConfigurationHistory(a.configurationHistory, entry.ID, func(preview ConfigurationHistoryPreview) { a.configurationHistoryPreview = &preview })
 							})
 						})
@@ -50,12 +51,12 @@ func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []setting
 				})
 			})
 		}
-		if a.RulePendingChanges() > 0 {
+		if hasPendingRules {
 			ui.Text(c, "请先处理规则草稿").TextColor(warning)
 		}
 		if a.networkApplyPaused() {
 			ui.Text(c, "已恢复，待确认应用").TextColor(warning)
-			primaryButton(c, "应用恢复后的配置").Disabled(a.busy || a.RulePendingChanges() > 0).OnClick(a.applyRestoredConfiguration)
+			primaryButton(c, "应用恢复后的配置").Disabled(a.busy || hasPendingRules).OnClick(a.applyRestoredConfiguration)
 		}
 		if preview := a.configurationHistoryPreview; preview != nil {
 			ui.Text(c, preview.Notice).FontSize(fontSmall).TextColor(warning)
@@ -63,7 +64,7 @@ func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []setting
 				ui.Text(c, change.Section+" · "+change.Action).FontSize(fontSmall)
 			}
 			ui.Row(c).Gap(8).Children(func() {
-				primaryButton(c, "确认恢复配置").Disabled(a.busy || a.RulePendingChanges() > 0).OnClick(func() {
+				primaryButton(c, "确认恢复配置").Disabled(a.busy || hasPendingRules).OnClick(func() {
 					a.restoreConfigurationHistory(a.configurationHistory, *preview)
 					a.configurationHistoryPreview = nil
 				})

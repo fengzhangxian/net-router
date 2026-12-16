@@ -6,7 +6,7 @@ import (
 	"net-router/internal/storage"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +25,24 @@ type dailyFile struct {
 	Records []AggregatedRecord `json:"records"`
 }
 
-// HistoryStore persists daily aggregated network request records atomically and
-// enforces retention pruning.
+type cachedDayFile struct {
+	size    int64
+	modNano int64
+	records []AggregatedRecord
+}
+
+// HistoryStore persists daily aggregated network request records and maintains
+// an in-memory active-day cache plus mtime-validated per-day read caches so
+// periodic flushes and multi-day history queries avoid redundant disk JSON parsing.
 type HistoryStore struct {
-	mu   sync.Mutex
-	Root string
+	mu            sync.Mutex
+	Root          string
+	cachedDate    string
+	cachedSize    int64
+	cachedModNano int64
+	cachedMap     map[string]AggregatedRecord
+	cachedReady   bool
+	dayFileCache  map[string]cachedDayFile
 }
 
 func NewHistoryStore(root string) *HistoryStore {
@@ -41,21 +54,71 @@ func (s *HistoryStore) dayPath(date string) string {
 }
 
 func recordKey(r AggregatedRecord) string {
-	return strings.ToLower(r.Process) + "|" + r.Protocol + "|" + strings.ToLower(r.Domain) + "|" + r.DstIP + "|" + uint16String(r.DstPort)
+	var b strings.Builder
+	b.Grow(len(r.Process) + len(r.Protocol) + len(r.Domain) + len(r.DstIP) + 10)
+	writeLowerASCII(&b, r.Process)
+	b.WriteByte('|')
+	b.WriteString(r.Protocol)
+	b.WriteByte('|')
+	writeLowerASCII(&b, r.Domain)
+	b.WriteByte('|')
+	b.WriteString(r.DstIP)
+	b.WriteByte('|')
+	var pbuf [5]byte
+	n := appendUint16(pbuf[:], r.DstPort)
+	b.Write(pbuf[:n])
+	return b.String()
+}
+
+func writeLowerASCII(b *strings.Builder, s string) {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
 }
 
 func uint16String(v uint16) string {
-	if v == 0 {
-		return "0"
-	}
 	var buf [5]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
+	n := appendUint16(buf[:], v)
+	return string(buf[:n])
+}
+
+func (s *HistoryStore) ensureDayCacheLocked(date string) map[string]AggregatedRecord {
+	path := s.dayPath(date)
+	info, statErr := os.Stat(path)
+	if s.cachedReady && s.cachedDate == date && s.cachedMap != nil {
+		if statErr == nil && info.Size() == s.cachedSize && info.ModTime().UnixNano() == s.cachedModNano {
+			return s.cachedMap
+		}
+		if errors.Is(statErr, os.ErrNotExist) && s.cachedSize < 0 {
+			return s.cachedMap
+		}
 	}
-	return string(buf[i:])
+	existing, err := s.readDayLocked(date)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		existing = nil
+	}
+	m := make(map[string]AggregatedRecord, len(existing)+64)
+	for _, r := range existing {
+		m[recordKey(r)] = r
+	}
+	s.cachedDate = date
+	s.cachedMap = m
+	if statErr == nil && err == nil {
+		s.cachedSize = info.Size()
+		s.cachedModNano = info.ModTime().UnixNano()
+		s.cachedReady = true
+	} else if errors.Is(statErr, os.ErrNotExist) && errors.Is(err, os.ErrNotExist) {
+		s.cachedSize = -1
+		s.cachedModNano = 0
+		s.cachedReady = true
+	} else {
+		s.cachedReady = false
+	}
+	return m
 }
 
 // MergeDay merges delta records into the stored file for date (YYYY-MM-DD).
@@ -66,14 +129,12 @@ func (s *HistoryStore) MergeDay(date string, delta []AggregatedRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	existing, err := s.readDayLocked(date)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		// Start fresh if a day file is damaged instead of blocking future writes.
-		existing = nil
-	}
-	merged := make(map[string]AggregatedRecord, len(existing)+len(delta))
-	for _, r := range existing {
-		merged[recordKey(r)] = r
+	base := s.ensureDayCacheLocked(date)
+	// Work on a copy so a failed disk write never leaves unpersisted counts in
+	// s.cachedMap (preventing ghost records and double-counting on retry).
+	merged := make(map[string]AggregatedRecord, len(base)+len(delta))
+	for k, v := range base {
+		merged[k] = v
 	}
 	for _, d := range delta {
 		k := recordKey(d)
@@ -102,12 +163,7 @@ func (s *HistoryStore) MergeDay(date string, delta []AggregatedRecord) error {
 		list = append(list, r)
 	}
 	list = consolidateEmptyDomainRecords(list)
-	sort.Slice(list, func(i, j int) bool {
-		if !list[i].LastSeen.Equal(list[j].LastSeen) {
-			return list[i].LastSeen.After(list[j].LastSeen)
-		}
-		return list[i].Count > list[j].Count
-	})
+	slices.SortFunc(list, compareAggRecords)
 	if len(list) > maxDailyRecords {
 		list = list[:maxDailyRecords]
 	}
@@ -122,7 +178,43 @@ func (s *HistoryStore) MergeDay(date string, delta []AggregatedRecord) error {
 	if err != nil {
 		return err
 	}
-	return storage.WritePrivateFileAtomic(s.dayPath(date), raw)
+	// Use WritePrivateFileFast (atomic rename without double FlushFileBuffers)
+	// for periodic telemetry snapshots to avoid SSD fsync stalls.
+	path := s.dayPath(date)
+	if err := storage.WritePrivateFileFast(path, raw); err != nil {
+		return err
+	}
+
+	nextMap := merged
+	if len(list) != len(merged) {
+		nextMap = make(map[string]AggregatedRecord, len(list)+16)
+		for _, r := range list {
+			nextMap[recordKey(r)] = r
+		}
+	}
+
+	if info, statErr := os.Stat(path); statErr == nil {
+		sz := info.Size()
+		mod := info.ModTime().UnixNano()
+		s.cachedDate = date
+		s.cachedSize = sz
+		s.cachedModNano = mod
+		s.cachedMap = nextMap
+		s.cachedReady = true
+		if s.dayFileCache == nil {
+			s.dayFileCache = make(map[string]cachedDayFile, 8)
+		}
+		s.dayFileCache[date] = cachedDayFile{
+			size:    sz,
+			modNano: mod,
+			records: list,
+		}
+	} else {
+		s.cachedReady = false
+		s.cachedMap = nil
+		delete(s.dayFileCache, date)
+	}
+	return nil
 }
 
 func (s *HistoryStore) readDayLocked(date string) ([]AggregatedRecord, error) {
@@ -170,6 +262,11 @@ func (s *HistoryStore) Prune(now time.Time, retentionDays int) error {
 		}
 		if day.Before(cutoff) {
 			_ = os.Remove(filepath.Join(s.Root, entry.Name()))
+			if s.cachedDate == stem {
+				s.cachedReady = false
+				s.cachedMap = nil
+			}
+			delete(s.dayFileCache, stem)
 		}
 	}
 	return nil
@@ -200,7 +297,13 @@ func (s *HistoryStore) Load(now time.Time, days int, filter Filter) (HistorySnap
 			AddDate(0, 0, -(days - 1))
 	}
 
-	var dates []string
+	type dayFileMeta struct {
+		date    string
+		size    int64
+		modNano int64
+		hasInfo bool
+	}
+	var metas []dayFileMeta
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -213,37 +316,79 @@ func (s *HistoryStore) Load(now time.Time, days int, filter Filter) (HistorySnap
 		if !cutoff.IsZero() && day.Before(cutoff) {
 			continue
 		}
-		dates = append(dates, stem)
+		meta := dayFileMeta{date: stem}
+		if info, infoErr := entry.Info(); infoErr == nil {
+			meta.size = info.Size()
+			meta.modNano = info.ModTime().UnixNano()
+			meta.hasInfo = true
+		}
+		metas = append(metas, meta)
 	}
-	sort.Sort(sort.Reverse(sort.StringSlice(dates)))
+	slices.SortFunc(metas, func(a, b dayFileMeta) int {
+		return strings.Compare(b.date, a.date)
+	})
+	dates := make([]string, len(metas))
+	for i, m := range metas {
+		dates[i] = m.date
+	}
 	snap.Dates = dates
 
 	merged := make(map[string]AggregatedRecord, 256)
-	for _, date := range dates {
+	mergeOne := func(r AggregatedRecord) {
+		k := recordKey(r)
+		if cur, ok := merged[k]; ok {
+			cur.Count += r.Count
+			if cur.ProcessPath == "" && r.ProcessPath != "" {
+				cur.ProcessPath = r.ProcessPath
+			}
+			if sourcePriority(r.DomainSource) > sourcePriority(cur.DomainSource) {
+				cur.DomainSource = r.DomainSource
+			}
+			if !r.FirstSeen.IsZero() && (cur.FirstSeen.IsZero() || r.FirstSeen.Before(cur.FirstSeen)) {
+				cur.FirstSeen = r.FirstSeen
+			}
+			if r.LastSeen.After(cur.LastSeen) {
+				cur.LastSeen = r.LastSeen
+			}
+			merged[k] = cur
+		} else {
+			merged[k] = r
+		}
+	}
+
+	for _, meta := range metas {
+		date := meta.date
+		if meta.hasInfo && s.cachedReady && s.cachedDate == date && s.cachedMap != nil &&
+			s.cachedSize == meta.size && s.cachedModNano == meta.modNano {
+			for _, r := range s.cachedMap {
+				mergeOne(r)
+			}
+			continue
+		}
+		if meta.hasInfo && s.dayFileCache != nil {
+			if cached, ok := s.dayFileCache[date]; ok && cached.size == meta.size && cached.modNano == meta.modNano {
+				for _, r := range cached.records {
+					mergeOne(r)
+				}
+				continue
+			}
+		}
 		recs, readErr := s.readDayLocked(date)
 		if readErr != nil {
 			continue
 		}
-		for _, r := range recs {
-			k := recordKey(r)
-			if cur, ok := merged[k]; ok {
-				cur.Count += r.Count
-				if cur.ProcessPath == "" && r.ProcessPath != "" {
-					cur.ProcessPath = r.ProcessPath
-				}
-				if sourcePriority(dSourceOr(r.DomainSource)) > sourcePriority(cur.DomainSource) {
-					cur.DomainSource = r.DomainSource
-				}
-				if !r.FirstSeen.IsZero() && (cur.FirstSeen.IsZero() || r.FirstSeen.Before(cur.FirstSeen)) {
-					cur.FirstSeen = r.FirstSeen
-				}
-				if r.LastSeen.After(cur.LastSeen) {
-					cur.LastSeen = r.LastSeen
-				}
-				merged[k] = cur
-			} else {
-				merged[k] = r
+		if meta.hasInfo {
+			if s.dayFileCache == nil {
+				s.dayFileCache = make(map[string]cachedDayFile, 8)
 			}
+			s.dayFileCache[date] = cachedDayFile{
+				size:    meta.size,
+				modNano: meta.modNano,
+				records: recs,
+			}
+		}
+		for _, r := range recs {
+			mergeOne(r)
 		}
 	}
 	s.mu.Unlock()
@@ -253,35 +398,32 @@ func (s *HistoryStore) Load(now time.Time, days int, filter Filter) (HistorySnap
 		allRecords = append(allRecords, r)
 	}
 	allRecords = consolidateEmptyDomainRecords(allRecords)
+
+	cf := compileFilter(filter)
 	records := make([]AggregatedRecord, 0, len(allRecords))
 	for _, r := range allRecords {
-		if matchesFilter(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort, filter) {
+		if cf.matches(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort) {
 			records = append(records, r)
 		}
 	}
-	sort.Slice(records, func(i, j int) bool {
-		if !records[i].LastSeen.Equal(records[j].LastSeen) {
-			return records[i].LastSeen.After(records[j].LastSeen)
-		}
-		if records[i].Count != records[j].Count {
-			return records[i].Count > records[j].Count
-		}
-		return records[i].Process < records[j].Process
-	})
+	slices.SortFunc(records, compareAggRecords)
 	snap.Records = records
 	snap.Programs = buildProgramSummaries(records)
 	return snap, nil
 }
 
-func dSourceOr(s string) string { return s }
-
-// Clear removes all daily history files under Root.
+// Clear removes all daily history files under Root and resets the in-memory cache.
 func (s *HistoryStore) Clear() error {
 	if s == nil || strings.TrimSpace(s.Root) == "" {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.cachedReady = false
+	s.cachedDate = ""
+	s.cachedMap = nil
+	s.dayFileCache = nil
 
 	entries, err := os.ReadDir(s.Root)
 	if errors.Is(err, os.ErrNotExist) {

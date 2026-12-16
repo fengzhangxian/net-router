@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -303,12 +304,223 @@ func (a *App) settingsDraft() AppSettings {
 	return draft
 }
 
+// settingsValidationCacheKey captures every input read by settingsValidation
+// so steady-state 60fps Settings frames return cached issues with 0 allocs
+// while direct field mutations in tests or UI inputs invalidate immediately.
+type settingsValidationCacheKey struct {
+	proxyCoreDisabled          bool
+	additionalDirectExclusions string
+	proxyTunnelInterface       string
+	proxyExecutablePath        string
+	proxyExecutableName        string
+	proxyDataDirectory         string
+	wiredDisplayName           string
+	wifiDisplayName            string
+	wifiAutoConnectSSID        string
+	controllerURL              string
+	defaultProxyGroup          string
+	flClashExePath             string
+	subscriptionInterval       string
+	configurationHistoryLimit  string
+	profileOverrides           string
+	diagnosticsDNSHost         string
+	diagnosticsDelayURL        string
+	managedDNS                 bool
+	managedDNSListen           string
+	appManagedDNS              ManagedDNSSettings
+	managedDNSActiveAddr       string
+	managedDNSPortProbeEpoch   uint64
+	companyDNSManual           bool
+	companyDNS                 string
+	tunMTU                     string
+	tunStack                   string
+}
+
+type settingsComparableSnapshot struct {
+	Version                     int
+	WiredDisplayName            string
+	WifiDisplayName             string
+	ControllerURL               string
+	ControllerSecret            string
+	DefaultProxyGroup           string
+	AutoFallback                bool
+	AutoUpdateSubscription      bool
+	ForceReloadUnchanged        bool
+	ProtectProxyEgress          bool
+	BlockIPv6Egress             bool
+	AutoStartFlClash            bool
+	ProxyCoreDisabled           bool
+	FlClashExePath              string
+	AutoConnectWifi             bool
+	WifiAutoConnectSSID         string
+	SubscriptionIntervalMinutes int
+	ConfigurationHistoryLimit   int
+	ProfileOverrides            string
+	AdditionalDirectExclusions  string
+	ProxyTunnelInterface        string
+	ProxyExecutablePath         string
+	ProxyExecutableName         string
+	ProxyDataDirectory          string
+	ProxyClientID               string
+	GitHubMirrorPrefix          string
+	DiagnosticsDNSHost          string
+	DiagnosticsDelayURL         string
+	LineProbeDisabled           bool
+	HasDNS                      bool
+	DNS                         DNSSettings
+	ManagedDNS                  ManagedDNSSettings
+	TunMTU                      int
+	TunStack                    string
+	TableDensity                string
+	TargetGuardEnabled          bool
+	NetMonitorAutoStart         bool
+	NetMonitorSNIEnabled        bool
+	NetMonitorRetentionDays     int
+}
+
+func comparableSettingsSnapshot(s AppSettings) settingsComparableSnapshot {
+	snap := settingsComparableSnapshot{
+		Version:                     s.Version,
+		WiredDisplayName:            s.WiredDisplayName,
+		WifiDisplayName:             s.WifiDisplayName,
+		ControllerURL:               s.ControllerURL,
+		ControllerSecret:            s.ControllerSecret,
+		DefaultProxyGroup:           s.DefaultProxyGroup,
+		AutoFallback:                s.AutoFallback,
+		AutoUpdateSubscription:      s.AutoUpdateSubscription,
+		ForceReloadUnchanged:        s.ForceReloadUnchanged,
+		ProtectProxyEgress:          s.ProtectProxyEgress,
+		BlockIPv6Egress:             s.BlockIPv6Egress,
+		AutoStartFlClash:            s.AutoStartFlClash,
+		ProxyCoreDisabled:           s.ProxyCoreDisabled,
+		FlClashExePath:              s.FlClashExePath,
+		AutoConnectWifi:             s.AutoConnectWifi,
+		WifiAutoConnectSSID:         s.WifiAutoConnectSSID,
+		SubscriptionIntervalMinutes: s.SubscriptionIntervalMinutes,
+		ConfigurationHistoryLimit:   s.ConfigurationHistoryLimit,
+		ProfileOverrides:            s.ProfileOverrides,
+		AdditionalDirectExclusions:  s.AdditionalDirectExclusions,
+		ProxyTunnelInterface:        s.ProxyTunnelInterface,
+		ProxyExecutablePath:         s.ProxyExecutablePath,
+		ProxyExecutableName:         s.ProxyExecutableName,
+		ProxyDataDirectory:          s.ProxyDataDirectory,
+		ProxyClientID:               s.ProxyClientID,
+		GitHubMirrorPrefix:          s.GitHubMirrorPrefix,
+		DiagnosticsDNSHost:          s.DiagnosticsDNSHost,
+		DiagnosticsDelayURL:         s.DiagnosticsDelayURL,
+		LineProbeDisabled:           s.LineProbeDisabled,
+		ManagedDNS:                  s.ManagedDNS,
+		TunMTU:                      s.TunMTU,
+		TunStack:                    s.TunStack,
+		TableDensity:                s.TableDensity,
+		TargetGuardEnabled:          s.TargetGuardEnabled,
+		NetMonitorAutoStart:         s.NetMonitorAutoStart,
+		NetMonitorSNIEnabled:        s.NetMonitorSNIEnabled,
+		NetMonitorRetentionDays:     s.NetMonitorRetentionDays,
+	}
+	if s.DNS != nil {
+		snap.HasDNS = true
+		snap.DNS = *s.DNS
+	}
+	return snap
+}
+
+type settingsDirtyCacheKey struct {
+	wiredDisplayName           string
+	wifiDisplayName            string
+	controllerURL              string
+	controllerSecret           string
+	defaultProxyGroup          string
+	autoFallback               bool
+	autoUpdateSubscription     bool
+	forceReloadUnchanged       bool
+	protectProxyEgress         bool
+	blockIPv6Egress            bool
+	targetGuard                bool
+	managedDNS                 bool
+	managedDNSListen           string
+	proxyCoreDisabled          bool
+	autoStartFlClash           bool
+	flClashExePath             string
+	autoConnectWifi            bool
+	wifiAutoConnectSSID        string
+	subscriptionInterval       string
+	configurationHistoryLimit  string
+	profileOverrides           string
+	additionalDirectExclusions string
+	proxyTunnelInterface       string
+	proxyExecutablePath        string
+	proxyExecutableName        string
+	proxyDataDirectory         string
+	diagnosticsDNSHost         string
+	diagnosticsDelayURL        string
+	tunMTU                     string
+	tunStack                   string
+	tableDensity               string
+	appSnap                    settingsComparableSnapshot
+	baseSnap                   settingsComparableSnapshot
+	hasScheme                  bool
+	exclusions                 string
+	schemeExclusions           string
+	companyDNSManual           bool
+	schemeCompanyDNSManual     bool
+	companyDNS                 string
+	schemeCompanyDNS           string
+}
+
 // settingsValidation returns field-level problems in display order. A nil
 // result means the settings have not been loaded yet or are valid.
 func (a *App) settingsValidation() []settingsIssue {
 	if !a.settingsBaselineSet {
 		return nil
 	}
+	needTimedTTL := false
+	ttlWindow := proxyExeStatTTL
+	activeManagedDNSAddr := ""
+	var probeEpoch uint64
+	if !a.proxyCoreDisabled && a.managedDNS {
+		needTimedTTL = true
+		ttlWindow = managedDNSPortProbeTTL
+		probeEpoch = managedDNSPortProbeEpoch.Load()
+		if active, _, _, ok := activeManagedDNSPolicy(a.engine.Store.Root); ok {
+			activeManagedDNSAddr = active.ManagedDNS.ListenAddress
+		}
+	}
+	if !a.proxyCoreDisabled && strings.TrimSpace(a.proxyExecutablePath) != "" {
+		needTimedTTL = true
+	}
+	key := settingsValidationCacheKey{
+		proxyCoreDisabled:          a.proxyCoreDisabled,
+		additionalDirectExclusions: a.additionalDirectExclusions,
+		proxyTunnelInterface:       a.proxyTunnelInterface,
+		proxyExecutablePath:        a.proxyExecutablePath,
+		proxyExecutableName:        a.proxyExecutableName,
+		proxyDataDirectory:         a.proxyDataDirectory,
+		wiredDisplayName:           a.wiredDisplayName,
+		wifiDisplayName:            a.wifiDisplayName,
+		wifiAutoConnectSSID:        a.wifiAutoConnectSSID,
+		controllerURL:              a.controllerURL,
+		defaultProxyGroup:          a.defaultProxyGroup,
+		flClashExePath:             a.flClashExePath,
+		subscriptionInterval:       a.subscriptionInterval,
+		configurationHistoryLimit:  a.configurationHistoryLimit,
+		profileOverrides:           a.profileOverrides,
+		diagnosticsDNSHost:         a.diagnosticsDNSHost,
+		diagnosticsDelayURL:        a.diagnosticsDelayURL,
+		managedDNS:                 a.managedDNS,
+		managedDNSListen:           a.managedDNSListen,
+		appManagedDNS:              a.appSettings.ManagedDNS,
+		managedDNSActiveAddr:       activeManagedDNSAddr,
+		managedDNSPortProbeEpoch:   probeEpoch,
+		companyDNSManual:           a.companyDNSManual,
+		companyDNS:                 a.companyDNS,
+		tunMTU:                     a.tunMTU,
+		tunStack:                   a.tunStack,
+	}
+	if a.settingsValCacheValid && a.settingsValCacheKey == key && (!needTimedTTL || time.Since(a.settingsValCacheAt) < ttlWindow) {
+		return a.settingsValCache
+	}
+
 	issues := []settingsIssue{}
 	add := func(key, label, message string) {
 		issues = append(issues, settingsIssue{Key: key, Label: label, Message: message})
@@ -387,7 +599,18 @@ func (a *App) settingsValidation() []settingsIssue {
 		add("diagnosticsTargets", "诊断目标", err.Error())
 	}
 	if !a.proxyCoreDisabled && a.managedDNS {
-		draft := a.settingsDraft().ManagedDNS
+		draft := a.appSettings.ManagedDNS
+		draft.Enabled = true
+		draft.ListenAddress = strings.TrimSpace(a.managedDNSListen)
+		if draft.QueryTimeoutMilliseconds <= 0 {
+			draft.QueryTimeoutMilliseconds = 3000
+		}
+		if draft.MaxConcurrent <= 0 {
+			draft.MaxConcurrent = 64
+		}
+		if draft.MaxPublishedAddresses <= 0 {
+			draft.MaxPublishedAddresses = 1024
+		}
 		if _, err := normalizeManagedDNSSettings(draft); err != nil {
 			add("managedDNSListen", "监听地址", managedDNSListenMessage(draft.ListenAddress))
 		} else if a.managedDNSListenConflicts(draft.ListenAddress) {
@@ -418,6 +641,12 @@ func (a *App) settingsValidation() []settingsIssue {
 			add("tunStack", "TUN 协议栈", "可选 system、gvisor、mixed 或留空")
 		}
 	}
+	a.settingsValCacheKey = key
+	a.settingsValCache = issues
+	a.settingsValCacheValid = true
+	if needTimedTTL {
+		a.settingsValCacheAt = time.Now()
+	}
 	return issues
 }
 
@@ -428,6 +657,60 @@ func (a *App) settingsDirtyGiven(issues []settingsIssue) bool {
 	if len(issues) > 0 {
 		return true
 	}
+	key := settingsDirtyCacheKey{
+		wiredDisplayName:           a.wiredDisplayName,
+		wifiDisplayName:            a.wifiDisplayName,
+		controllerURL:              a.controllerURL,
+		controllerSecret:           a.controllerSecret,
+		defaultProxyGroup:          a.defaultProxyGroup,
+		autoFallback:               a.autoFallback,
+		autoUpdateSubscription:     a.autoUpdateSubscription,
+		forceReloadUnchanged:       a.forceReloadUnchanged,
+		protectProxyEgress:         a.protectProxyEgress,
+		blockIPv6Egress:            a.blockIPv6Egress,
+		targetGuard:                a.targetGuard,
+		managedDNS:                 a.managedDNS,
+		managedDNSListen:           a.managedDNSListen,
+		proxyCoreDisabled:          a.proxyCoreDisabled,
+		autoStartFlClash:           a.autoStartFlClash,
+		flClashExePath:             a.flClashExePath,
+		autoConnectWifi:            a.autoConnectWifi,
+		wifiAutoConnectSSID:        a.wifiAutoConnectSSID,
+		subscriptionInterval:       a.subscriptionInterval,
+		configurationHistoryLimit:  a.configurationHistoryLimit,
+		profileOverrides:           a.profileOverrides,
+		additionalDirectExclusions: a.additionalDirectExclusions,
+		proxyTunnelInterface:       a.proxyTunnelInterface,
+		proxyExecutablePath:        a.proxyExecutablePath,
+		proxyExecutableName:        a.proxyExecutableName,
+		proxyDataDirectory:         a.proxyDataDirectory,
+		diagnosticsDNSHost:         a.diagnosticsDNSHost,
+		diagnosticsDelayURL:        a.diagnosticsDelayURL,
+		tunMTU:                     a.tunMTU,
+		tunStack:                   a.tunStack,
+		tableDensity:               a.tableDensity,
+		appSnap:                    comparableSettingsSnapshot(a.appSettings),
+		baseSnap:                   comparableSettingsSnapshot(a.settingsBaseline),
+	}
+	if a.scheme != nil {
+		key.hasScheme = true
+		key.exclusions = a.exclusions
+		key.schemeExclusions = a.scheme.ProfileExclusions
+		key.companyDNSManual = a.companyDNSManual
+		key.schemeCompanyDNSManual = a.scheme.CompanyDNSManual
+		key.companyDNS = a.companyDNS
+		key.schemeCompanyDNS = a.scheme.CompanyDNS
+	}
+	if a.settingsDirtyCacheValid &&
+		a.settingsDirtyCacheKey == key &&
+		stringSlicesEqual(a.settingsDirtyCacheAppLineProbe, a.appSettings.LineProbeTargets) &&
+		stringSlicesEqual(a.settingsDirtyCacheAppFakeIPs, a.appSettings.FakeIPRanges) &&
+		stringSlicesEqual(a.settingsDirtyCacheBaseLineProbe, a.settingsBaseline.LineProbeTargets) &&
+		stringSlicesEqual(a.settingsDirtyCacheBaseFakeIPs, a.settingsBaseline.FakeIPRanges) {
+		return a.settingsDirtyCacheVal
+	}
+
+	dirty := false
 	draft, baseline := a.settingsDraft(), a.settingsBaseline
 	draft.WindowX, draft.WindowY, draft.WindowWidth, draft.WindowHeight = 0, 0, 0, 0
 	baseline.WindowX, baseline.WindowY, baseline.WindowWidth, baseline.WindowHeight = 0, 0, 0, 0
@@ -445,21 +728,35 @@ func (a *App) settingsDirtyGiven(issues []settingsIssue) bool {
 	draft.AdapterDisplayNames, baseline.AdapterDisplayNames = nil, nil
 	draft.DiagnosticsSpeedURL, baseline.DiagnosticsSpeedURL = "", ""
 	draft.DiagnosticsMTUHost, baseline.DiagnosticsMTUHost = "", ""
+	if len(draft.LineProbeTargets) == 0 {
+		draft.LineProbeTargets = nil
+	}
+	if len(baseline.LineProbeTargets) == 0 {
+		baseline.LineProbeTargets = nil
+	}
+	if len(draft.FakeIPRanges) == 0 {
+		draft.FakeIPRanges = nil
+	}
+	if len(baseline.FakeIPRanges) == 0 {
+		baseline.FakeIPRanges = nil
+	}
 	if !reflect.DeepEqual(draft, baseline) {
-		return true
-	}
-	if a.scheme != nil {
-		if strings.TrimSpace(a.exclusions) != strings.TrimSpace(a.scheme.ProfileExclusions) {
-			return true
-		}
-		if a.companyDNSManual != a.scheme.CompanyDNSManual {
-			return true
-		}
-		if a.companyDNSManual && strings.TrimSpace(a.companyDNS) != strings.TrimSpace(a.scheme.CompanyDNS) {
-			return true
+		dirty = true
+	} else if a.scheme != nil {
+		if strings.TrimSpace(a.exclusions) != strings.TrimSpace(a.scheme.ProfileExclusions) ||
+			a.companyDNSManual != a.scheme.CompanyDNSManual ||
+			(a.companyDNSManual && strings.TrimSpace(a.companyDNS) != strings.TrimSpace(a.scheme.CompanyDNS)) {
+			dirty = true
 		}
 	}
-	return false
+	a.settingsDirtyCacheKey = key
+	a.settingsDirtyCacheVal = dirty
+	a.settingsDirtyCacheValid = true
+	a.settingsDirtyCacheAppLineProbe = append(a.settingsDirtyCacheAppLineProbe[:0], a.appSettings.LineProbeTargets...)
+	a.settingsDirtyCacheAppFakeIPs = append(a.settingsDirtyCacheAppFakeIPs[:0], a.appSettings.FakeIPRanges...)
+	a.settingsDirtyCacheBaseLineProbe = append(a.settingsDirtyCacheBaseLineProbe[:0], a.settingsBaseline.LineProbeTargets...)
+	a.settingsDirtyCacheBaseFakeIPs = append(a.settingsDirtyCacheBaseFakeIPs[:0], a.settingsBaseline.FakeIPRanges...)
+	return dirty
 }
 
 func (a *App) settingsDirty() bool {
@@ -691,10 +988,13 @@ func proxyExecutableExists(path string) bool {
 	return exists
 }
 
+var managedDNSPortProbeEpoch atomic.Uint64
+
 func resetManagedDNSPortProbeCache() {
 	managedDNSPortProbes.Lock()
 	managedDNSPortProbes.at = time.Time{}
 	managedDNSPortProbes.address = ""
 	managedDNSPortProbes.busy = false
 	managedDNSPortProbes.Unlock()
+	managedDNSPortProbeEpoch.Add(1)
 }

@@ -213,7 +213,7 @@ func writeProviderCache(dataRoot, link string, raw []byte) error {
 		return errors.New("缺少数据目录")
 	}
 	target := providerCachePath(dataRoot, link)
-	return storage.WritePrivateFileAtomic(target, raw)
+	return storage.WritePrivateFileFast(target, raw)
 }
 
 func fieldValue(node *yaml.Node, key string) string {

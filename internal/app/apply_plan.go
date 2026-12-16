@@ -122,12 +122,20 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 		plan.Warnings = append(plan.Warnings, err.Error())
 		plan.CanApply = false
 	}
-	// Resolve proxy endpoints once: it reads the cache and runs DNS lookups.
-	var endpoints []string
-	if !ctx.Settings.ProxyCoreDisabled && (plan.EffectiveMode == "split" || plan.EffectiveMode == "wifi") {
-		endpoints = plannedProxyEndpoints(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode)
+	// Read subscription source once and reuse cached proxy endpoint resolution
+	// across plannedProxyEndpoints and plannedProfile.
+	var (
+		sourceRaw []byte
+		sourceOK  bool
+		endpoints []string
+	)
+	if !ctx.Settings.ProxyCoreDisabled && profileConfigured(scheme) {
+		_, sourceRaw, sourceOK = readSubscriptionSourceForPlan(dataRoot, scheme)
+		if sourceOK && (plan.EffectiveMode == "split" || plan.EffectiveMode == "wifi") {
+			endpoints = plannedProxyEndpointsWithRaw(dataRoot, scheme, snapshot, ctx, sourceRaw)
+		}
 	}
-	plan.Profile = plannedProfile(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode, endpoints)
+	plan.Profile = plannedProfileWithRaw(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode, endpoints, sourceRaw, sourceOK)
 	if plan.Profile.Warning != "" {
 		plan.Warnings = append(plan.Warnings, plan.Profile.Warning)
 	}
@@ -198,6 +206,14 @@ func plannedMetric(scheme DesktopScheme, snapshot network.Snapshot, mode string)
 }
 
 func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, endpoints []string) PlannedProfile {
+	if ctx.Settings.ProxyCoreDisabled || !profileConfigured(scheme) {
+		return plannedProfileWithRaw(dataRoot, scheme, snapshot, ctx, mode, endpoints, nil, false)
+	}
+	_, raw, ok := readSubscriptionSourceForPlan(dataRoot, scheme)
+	return plannedProfileWithRaw(dataRoot, scheme, snapshot, ctx, mode, endpoints, raw, ok)
+}
+
+func plannedProfileWithRaw(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, endpoints []string, raw []byte, sourceOK bool) PlannedProfile {
 	profile := PlannedProfile{}
 	if ctx.Settings.ProxyCoreDisabled {
 		return profile
@@ -206,17 +222,11 @@ func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 		profile.Warning = "尚未配置订阅或本地代理 YAML"
 		return profile
 	}
-	source, ok := subscriptionSourceForPlan(dataRoot, scheme)
-	if !ok {
+	if !sourceOK {
 		profile.Warning = "订阅缓存不可用，预览不会主动下载；应用时会重新获取"
 		return profile
 	}
 	options, err := profileOptionsForMode(ctx.Settings, scheme, snapshot, ctx.Options, mode)
-	if err != nil {
-		profile.Warning = err.Error()
-		return profile
-	}
-	raw, err := os.ReadFile(source)
 	if err != nil {
 		profile.Warning = err.Error()
 		return profile
@@ -246,24 +256,29 @@ func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 }
 
 func subscriptionSourceForPlan(dataRoot string, scheme DesktopScheme) (string, bool) {
+	path, _, ok := readSubscriptionSourceForPlan(dataRoot, scheme)
+	return path, ok
+}
+
+func readSubscriptionSourceForPlan(dataRoot string, scheme DesktopScheme) (string, []byte, bool) {
 	enabled := schemeSubscriptionSources(scheme, true)
 	if len(enabled) == 0 {
-		return "", false
+		return "", nil, false
 	}
 	if len(enabled) == 1 && enabled[0].URL == "" {
 		local := strings.TrimSpace(enabled[0].ProfileSource)
 		raw, err := os.ReadFile(local)
 		if err == nil && parsableProfileYAML(normalizeProfileYAML(raw)) {
-			return local, true
+			return local, raw, true
 		}
-		return "", false
+		return "", nil, false
 	}
 	cachePath := filepath.Join(dataRoot, subscriptionCacheFileName)
 	raw, err := os.ReadFile(cachePath)
 	if err == nil && parsableProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, subscriptionIdentityForScheme(scheme)) {
-		return cachePath, true
+		return cachePath, raw, true
 	}
-	return "", false
+	return "", nil, false
 }
 
 func plannedRoutes(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, profile PlannedProfile, endpoints []string) ([]PlannedRouteAction, error) {
@@ -302,12 +317,15 @@ func plannedProxyEndpoints(dataRoot string, scheme DesktopScheme, snapshot netwo
 	if ctx.Settings.ProxyCoreDisabled {
 		return nil
 	}
-	source, ok := subscriptionSourceForPlan(dataRoot, scheme)
+	_, raw, ok := readSubscriptionSourceForPlan(dataRoot, scheme)
 	if !ok {
 		return nil
 	}
-	raw, err := os.ReadFile(source)
-	if err != nil {
+	return plannedProxyEndpointsWithRaw(dataRoot, scheme, snapshot, ctx, raw)
+}
+
+func plannedProxyEndpointsWithRaw(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, raw []byte) []string {
+	if ctx.Settings.ProxyCoreDisabled || len(raw) == 0 {
 		return nil
 	}
 	servers, err := proxyServersFromYAML(raw)
@@ -322,7 +340,8 @@ func plannedProxyEndpoints(dataRoot string, scheme DesktopScheme, snapshot netwo
 	if dns == "" {
 		dns = ctx.Settings.DNSCompanyFallback(scheme)
 	}
-	return resolveProxyEndpoints(servers, dns)
+	networkScope := wifiNetworkCacheScope(scheme.WifiName, snapshot)
+	return resolveProxyEndpointsCached(servers, dns, networkScope)
 }
 
 // cachedProviderServers reads only existing provider files. Preview must not fetch
@@ -490,30 +509,47 @@ func DetectNetworkConflictsWithSettings(dataRoot string, snapshot network.Snapsh
 	conflicts := []NetworkConflict{}
 	selected := map[string]bool{scheme.WiredID: true, scheme.WifiID: true}
 	managedTunnel := ResolveProxyTunnel(dataRoot, snapshot, settings)
+	isManagedTunnel := func(adapter network.Adapter) bool {
+		if !managedTunnel.Online() {
+			return false
+		}
+		if managedTunnel.Adapter.ID != "" && strings.EqualFold(managedTunnel.Adapter.ID, adapter.ID) {
+			return true
+		}
+		return managedTunnel.Adapter.LUID != 0 && managedTunnel.Adapter.LUID == adapter.LUID
+	}
+	adapterByID := make(map[string]network.Adapter, len(snapshot.Adapters))
+	defaultRouteByIface := make(map[string]network.Route, 8)
+	for _, route := range snapshot.Routes {
+		if route.Prefix == "0.0.0.0/0" {
+			if _, exists := defaultRouteByIface[route.InterfaceID]; !exists {
+				defaultRouteByIface[route.InterfaceID] = route
+			}
+		}
+	}
 	for _, adapter := range snapshot.Adapters {
+		if _, exists := adapterByID[adapter.ID]; !exists {
+			adapterByID[adapter.ID] = adapter
+		}
 		if adapter.Kind != "Virtual" || !adapter.Up || selected[adapter.ID] {
 			continue
 		}
-		if managedTunnel.Online() && IsManagedProxyTunnelAdapter(dataRoot, snapshot, settings, adapter) {
+		if isManagedTunnel(adapter) {
 			continue
 		}
-		for _, route := range snapshot.Routes {
-			if route.InterfaceID != adapter.ID || route.Prefix != "0.0.0.0/0" {
-				continue
-			}
+		if route, ok := defaultRouteByIface[adapter.ID]; ok {
 			conflicts = append(conflicts, NetworkConflict{
 				Severity: "warning", Adapter: adapter.Name,
 				Detail: fmt.Sprintf("虚拟网卡持有默认路由，可能抢占分流：next=%s metric=%d", route.NextHop, route.Metric),
 			})
-			break
 		}
 	}
 	for _, route := range snapshot.Routes {
 		if route.Prefix == "0.0.0.0/0" || route.Prefix == "::/0" {
 			continue
 		}
-		adapter, err := snapshot.Adapter(route.InterfaceID)
-		if err != nil || adapter.Kind != "Virtual" || selected[adapter.ID] {
+		adapter, ok := adapterByID[route.InterfaceID]
+		if !ok || adapter.Kind != "Virtual" || selected[adapter.ID] {
 			continue
 		}
 		prefix, err := netip.ParsePrefix(route.Prefix)

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,9 +25,11 @@ type interfaceTrafficSample struct {
 // strictly when real traffic flows over that path.
 type interfaceTrafficTracker struct {
 	mu         sync.Mutex
+	hasSamples atomic.Bool
 	lastAt     time.Time
 	prevTotals map[string]uint64
 	samples    map[string]interfaceTrafficSample
+	seen       map[string]struct{}
 	tracked    map[string]struct{} // optional filter restricting tracking to topology-visible adapters
 }
 
@@ -61,6 +64,7 @@ func (t *interfaceTrafficTracker) SetTrackedAdapters(ids []string) {
 			delete(t.samples, k)
 		}
 	}
+	t.hasSamples.Store(len(t.samples) > 0)
 }
 
 func (t *interfaceTrafficTracker) Observe(now time.Time, totals map[string]uint64) {
@@ -88,7 +92,12 @@ func (t *interfaceTrafficTracker) Observe(now time.Time, totals map[string]uint6
 	if dt < 0.05 {
 		return
 	}
-	seen := make(map[string]struct{}, len(totals))
+	if t.seen == nil {
+		t.seen = make(map[string]struct{}, len(totals))
+	} else {
+		clear(t.seen)
+	}
+	seen := t.seen
 	for rawKey, total := range totals {
 		key := normalizeTrafficAdapterKey(rawKey)
 		if key == "" {
@@ -123,12 +132,16 @@ func (t *interfaceTrafficTracker) Observe(now time.Time, totals map[string]uint6
 			delete(t.samples, k)
 		}
 	}
+	t.hasSamples.Store(len(t.samples) > 0)
 	t.lastAt = now
 }
 
 // BPS returns the effective live bytes/sec for adapterID if it had real traffic
 // above minBPS within the active hold window, decaying cleanly to zero once idle.
 func (t *interfaceTrafficTracker) BPS(now time.Time, adapterID string, minBPS float64) float64 {
+	if !t.hasSamples.Load() || adapterID == "" {
+		return 0
+	}
 	key := normalizeTrafficAdapterKey(adapterID)
 	if key == "" {
 		return 0
@@ -137,6 +150,13 @@ func (t *interfaceTrafficTracker) BPS(now time.Time, adapterID string, minBPS fl
 	defer t.mu.Unlock()
 	s, ok := t.samples[key]
 	if !ok || s.lastActive.IsZero() {
+		return 0
+	}
+	return effectiveSampleBPS(now, s, minBPS)
+}
+
+func effectiveSampleBPS(now time.Time, s interfaceTrafficSample, minBPS float64) float64 {
+	if s.lastActive.IsZero() {
 		return 0
 	}
 	elapsed := now.Sub(s.lastActive)
@@ -151,6 +171,58 @@ func (t *interfaceTrafficTracker) BPS(now time.Time, adapterID string, minBPS fl
 		return s.bps * decay
 	}
 	return 0
+}
+
+// DisplayState reports whether any tracked interface has active traffic and
+// whether any displayed rate label changed since the previous tick, updating
+// prevLabels in place.
+func (t *interfaceTrafficTracker) DisplayState(now time.Time, prevLabels map[string]string) (active bool, changed bool) {
+	if !t.hasSamples.Load() {
+		if prevLabels != nil && len(prevLabels) > 0 {
+			clear(prevLabels)
+			return false, true
+		}
+		return false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	activeCount := 0
+	for k, s := range t.samples {
+		if s.lastActive.IsZero() {
+			continue
+		}
+		elapsed := now.Sub(s.lastActive)
+		if elapsed >= 0 && elapsed <= trafficActiveHold {
+			active = true
+		}
+		bps := effectiveSampleBPS(now, s, trafficMinBPSTunnel)
+		label := ""
+		if bps >= trafficMinBPSTunnel {
+			label = formatByteRate(bps)
+		}
+		if label == "" {
+			continue
+		}
+		activeCount++
+		if prev, ok := prevLabels[k]; !ok || prev != label {
+			changed = true
+		}
+	}
+	if activeCount != len(prevLabels) {
+		changed = true
+	}
+	if changed && prevLabels != nil {
+		clear(prevLabels)
+		for k, s := range t.samples {
+			bps := effectiveSampleBPS(now, s, trafficMinBPSTunnel)
+			if bps >= trafficMinBPSTunnel {
+				if label := formatByteRate(bps); label != "" {
+					prevLabels[k] = label
+				}
+			}
+		}
+	}
+	return active, changed
 }
 
 // HasActiveFlow reports whether any tracked interface had real traffic within
@@ -202,6 +274,7 @@ func (a *App) startTrafficMonitor() {
 
 		stopCh := a.stopCh
 		wasActive := false
+		prevLabels := make(map[string]string, 8)
 		for {
 			select {
 			case <-stopCh:
@@ -209,7 +282,10 @@ func (a *App) startTrafficMonitor() {
 			case <-sampleTicker.C:
 				visibleOnTopo := a.win != nil && !a.windowHidden.Load() && a.activePage.Load() == pageTopology && !a.isQuitting()
 				if !visibleOnTopo {
-					wasActive = false
+					if wasActive || len(prevLabels) > 0 {
+						wasActive = false
+						clear(prevLabels)
+					}
 					continue
 				}
 				totals, err := sampleInterfaceTraffic()
@@ -218,8 +294,8 @@ func (a *App) startTrafficMonitor() {
 				}
 				now := time.Now()
 				a.traffic.Observe(now, totals)
-				active := a.traffic.HasActiveFlow(now)
-				if active || wasActive {
+				active, labelsChanged := a.traffic.DisplayState(now, prevLabels)
+				if active != wasActive || labelsChanged {
 					a.win.Invalidate()
 				}
 				wasActive = active

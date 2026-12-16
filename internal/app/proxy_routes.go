@@ -357,6 +357,7 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 		}
 		previousByKey[managedPhysicalKey(route)] = route
 	}
+	snapshotRoutes := buildRouteSnapshotIndex(snapshot)
 	if preserveProxyRoutes {
 		desiredPrefixes := make(map[string]bool, len(desired))
 		for _, route := range desired {
@@ -370,7 +371,7 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 				// Only keep an earlier proxy route when its interface is still up,
 				// the route still exists in Windows, and no current access rule
 				// has claimed that prefix on another adapter.
-				if desiredPrefixes[route.Prefix] || !routeInSnapshot(snapshot, route) || !adapterCarriesTraffic(snapshot, route.InterfaceID) {
+				if desiredPrefixes[route.Prefix] || !snapshotRoutes.contains(route) || !adapterCarriesTraffic(snapshot, route.InterfaceID) {
 					continue
 				}
 				desired = append(desired, route)
@@ -389,7 +390,7 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 	}
 	liveOwned := make(map[string]ManagedNetworkRoute)
 	for _, route := range previous.Routes {
-		if routeInSnapshot(snapshot, route) {
+		if snapshotRoutes.contains(route) {
 			liveOwned[managedPhysicalKey(route)] = route
 		}
 	}
@@ -427,7 +428,7 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 			continue
 		}
 		deletedKeys[key] = true
-		existed := routeInSnapshot(snapshot, route)
+		existed := snapshotRoutes.contains(route)
 		if !existed {
 			continue
 		}
@@ -451,11 +452,11 @@ func reconcileDesiredRoutesWithOperator(statePath string, snapshot network.Snaps
 	for _, route := range desired {
 		key := managedPhysicalKey(route)
 		_, owned := previousByKey[key]
-		if addedKeys[key] || (owned && routeInSnapshot(snapshot, route)) {
+		if addedKeys[key] || (owned && snapshotRoutes.contains(route)) {
 			managed = append(managed, route)
 			continue
 		}
-		if routeInSnapshot(snapshot, route) {
+		if snapshotRoutes.contains(route) {
 			// An external route satisfies the rule but never becomes ours to delete.
 			continue
 		}
@@ -527,6 +528,7 @@ func ensureManagedRoutesWithOperator(dataRoot string, snapshot network.Snapshot,
 	statePath := filepath.Join(dataRoot, proxyRoutesFileName)
 	state := loadProxyRouteState(statePath)
 	planning := snapshotWithoutManagedRoutes(snapshot, state.Routes)
+	snapshotRoutes := buildRouteSnapshotIndex(snapshot)
 	desired := make([]ManagedNetworkRoute, 0, len(state.Routes))
 	changes := make(map[string]bool)
 	for _, route := range state.Routes {
@@ -538,7 +540,7 @@ func ensureManagedRoutesWithOperator(dataRoot string, snapshot network.Snapshot,
 			return 0, fmt.Errorf("无效托管路由 %s", route.Prefix)
 		}
 		desired = append(desired, next[0])
-		if !routeInSnapshot(snapshot, next[0]) {
+		if !snapshotRoutes.contains(next[0]) {
 			changes[managedPhysicalKey(next[0])] = true
 		}
 	}
@@ -612,6 +614,7 @@ func addManagedRoute(snapshot network.Snapshot, route ManagedNetworkRoute) error
 	}
 	return network.DefaultNetwork().AddRoute(network.Route{
 		InterfaceID: adapter.ID,
+		LUID:        adapter.LUID,
 		Prefix:      route.Prefix,
 		NextHop:     route.NextHop,
 		Metric:      1,
@@ -632,6 +635,7 @@ func forceDeleteManagedRoute(snapshot network.Snapshot, route ManagedNetworkRout
 	}
 	return network.DefaultNetwork().DeleteRoute(network.Route{
 		InterfaceID: adapter.ID,
+		LUID:        adapter.LUID,
 		Prefix:      route.Prefix,
 		NextHop:     route.NextHop,
 	})
@@ -647,6 +651,58 @@ func managedRouteAdapter(snapshot network.Snapshot, route ManagedNetworkRoute) (
 		}
 	}
 	return network.Adapter{}, fmt.Errorf("找不到路由 %s 对应的网卡", route.Prefix)
+}
+
+type routeLookupKey struct {
+	interfaceID string
+	prefix      string
+	nextHop     string
+}
+
+type routeLookupAnyIfaceKey struct {
+	prefix  string
+	nextHop string
+}
+
+type routeSnapshotIndex struct {
+	byIface  map[routeLookupKey]struct{}
+	anyIface map[routeLookupAnyIfaceKey]struct{}
+}
+
+func buildRouteSnapshotIndex(snapshot network.Snapshot) routeSnapshotIndex {
+	n := len(snapshot.Routes)
+	idx := routeSnapshotIndex{
+		byIface:  make(map[routeLookupKey]struct{}, n),
+		anyIface: make(map[routeLookupAnyIfaceKey]struct{}, n),
+	}
+	for _, current := range snapshot.Routes {
+		idx.byIface[routeLookupKey{
+			interfaceID: current.InterfaceID,
+			prefix:      current.Prefix,
+			nextHop:     current.NextHop,
+		}] = struct{}{}
+		idx.anyIface[routeLookupAnyIfaceKey{
+			prefix:  current.Prefix,
+			nextHop: current.NextHop,
+		}] = struct{}{}
+	}
+	return idx
+}
+
+func (idx routeSnapshotIndex) contains(route ManagedNetworkRoute) bool {
+	if route.InterfaceID == "" {
+		_, ok := idx.anyIface[routeLookupAnyIfaceKey{
+			prefix:  route.Prefix,
+			nextHop: route.NextHop,
+		}]
+		return ok
+	}
+	_, ok := idx.byIface[routeLookupKey{
+		interfaceID: route.InterfaceID,
+		prefix:      route.Prefix,
+		nextHop:     route.NextHop,
+	}]
+	return ok
 }
 
 func routeInSnapshot(snapshot network.Snapshot, route ManagedNetworkRoute) bool {

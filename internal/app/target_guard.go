@@ -68,7 +68,7 @@ func captureTargetGuardUndo(snapshot network.Snapshot, rules []RouteRule, resolv
 	for _, root := range roots {
 		operator = managedDNSGuardOperator{base: operator, root: root, snapshot: snapshot}
 	}
-	previous, err := operator.Snapshot()
+	previous, err := snapshotTargetGuardOperator(operator)
 	if err != nil {
 		return nil, err
 	}
@@ -351,6 +351,29 @@ type targetGuardOperator interface {
 	Replace([]targetGuardFilter) error
 }
 
+// cachedSnapshotTargetGuardOperator is implemented by live OS packet-guard
+// operators whose snapshots can safely reuse targetGuardSnapshotCache.
+type cachedSnapshotTargetGuardOperator interface {
+	usesSnapshotCache() bool
+}
+
+func unwrapTargetGuardOperator(op targetGuardOperator) targetGuardOperator {
+	for {
+		wrapped, ok := op.(managedDNSGuardOperator)
+		if !ok {
+			return op
+		}
+		op = wrapped.base
+	}
+}
+
+func snapshotTargetGuardOperator(op targetGuardOperator) ([]targetGuardFilter, error) {
+	if cached, ok := unwrapTargetGuardOperator(op).(cachedSnapshotTargetGuardOperator); ok && cached.usesSnapshotCache() {
+		return cachedTargetGuardSnapshot(nil, op, false)
+	}
+	return op.Snapshot()
+}
+
 func filterTargetGuardRollback(previous []targetGuardFilter, rules []targetGuardRule, snapshot network.Snapshot) []targetGuardFilter {
 	luids := make(map[uint64]bool, len(snapshot.Adapters))
 	for _, a := range snapshot.Adapters {
@@ -374,7 +397,7 @@ func reconcileTargetGuards(rules []targetGuardRule, op targetGuardOperator, snap
 	if op == nil {
 		return nil, errors.New("nil target guard operator")
 	}
-	previous, err := op.Snapshot()
+	previous, err := snapshotTargetGuardOperator(op)
 	if err != nil {
 		return nil, err
 	}
