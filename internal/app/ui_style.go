@@ -577,6 +577,9 @@ func (a *App) switchPage(index int) {
 	if index == a.page {
 		return
 	}
+	if a.page == pageTopology && index != pageTopology {
+		a.quickRoute.pendingPick = nil
+	}
 	a.page = index
 	a.activePage.Store(int32(index))
 	a.pageScroll.Y = 0
@@ -600,6 +603,8 @@ func (a *App) bindShortcuts(c *ui.Context) {
 	}
 	if c.Shortcut(0, ui.KeyEscape) {
 		switch {
+		case a.quickRoute.activeDrag != nil || a.quickRoute.pendingPick != nil:
+			a.cancelQuickRouteInteraction()
 		case a.topo.DrawerOpen:
 			a.topo.DrawerOpen = false
 		case a.rulePreviewOpen:
@@ -616,16 +621,40 @@ func (a *App) navItem(c *ui.Context, index int, title string) {
 	item := ui.Row(c).FillWidth().Height(36).Shrink(0).Padding(0, 11).Gap(10).
 		Radius(10).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 	hovered := item.Hovered()
+	topoPortalOver := false
+	topoPortalReady := false
+	if index == pageTopology {
+		if p, ok := ui.DragOver[topoDragPayload](item); ok && p.FromNetMon() {
+			topoPortalOver = true
+			if a.page != pageTopology {
+				a.enterTopologyForQuickRoute(p, false)
+			} else {
+				a.noteNetMonDragActive(p)
+			}
+		}
+		if p, ok := ui.Drop[topoDragPayload](item); ok && p.FromNetMon() {
+			a.enterTopologyForQuickRoute(p, true)
+		}
+		if a.quickRoute.activeDrag != nil && a.page != pageTopology {
+			topoPortalReady = true
+		}
+	}
 
 	bg := ui.Transparent
 	switch {
+	case topoPortalOver:
+		bg = teal.Alpha(0.24)
+	case topoPortalReady:
+		bg = teal.Alpha(0.12)
 	case active:
 		bg = glassNavActive
 	case hovered:
 		bg = glassHover
 	}
 	item.Background(item.AnimateColor("nav-bg", bg, ui.Animation{Duration: 150 * time.Millisecond}))
-	if active {
+	if topoPortalOver || topoPortalReady {
+		item.Border(1.5, teal.Alpha(0.65))
+	} else if active {
 		item.Border(1, glassNavBorder).
 			BorderLinearGradient(glassBorderGradient()).
 			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.20)).

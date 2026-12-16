@@ -374,7 +374,7 @@ func TestSettingsPinnedHeaderStaysFixedOnScroll(t *testing.T) {
 	tester := ui.NewTester(a.view, 800, 560)
 	before := readLayoutNodes(t, tester)
 
-	pinnedLabels := []string{"保存设置", "常规", "代理与订阅", "网络与备份"}
+	pinnedLabels := []string{"保存设置", "常规", "透明网关", "网络与备份"}
 	beforeY := map[string]float32{}
 	for _, label := range pinnedLabels {
 		node, ok := findText(before, label)

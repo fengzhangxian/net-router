@@ -24,7 +24,7 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 		if a.scheme == nil {
 			a.topologyFirstSetupStrip(c)
 		}
-		if graph.FallbackReason != "" || (graph.Environment.Topology == EnvTopologyOffline) {
+		if graph.FallbackReason != "" || graph.ProxySyncWarning != "" || (graph.Environment.Topology == EnvTopologyOffline) {
 			a.topologyNoticeStrip(c, graph)
 		}
 		// Full-width topology canvas container; inspector drawer slides over the
@@ -35,16 +35,43 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 				Background(glassWell).Border(1, line).
 				InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.10)).Children(func() {
 				if graph.TraceActive && graph.TraceSummary != "" {
-					ui.Row(c).FillWidth().Shrink(0).Padding(8, 14).Gap(8).
-						Background(topoColTrace.Alpha(0.12)).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, iconSearch).Size(14, 14).TextColor(topoColTrace).Shrink(0)
-						ui.Text(c, "流向命中").FontSize(fontCaption).Bold().TextColor(topoColTrace).Shrink(0)
-						ui.Text(c, graph.TraceSummary).FontSize(fontSmall).Bold().TextColor(ink).Grow(1).MinWidth(0).SingleLine().Tooltip(graph.TraceSummary)
-						if a.topo.TraceResult != nil && a.topo.TraceResult.Matched != "" {
-							ui.Text(c, a.topo.TraceResult.Matched).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+					stripColor := topoColTrace
+					badgeText := "流向命中"
+					badgeIcon := iconSearch
+					if graph.TraceLiveChecked {
+						badgeText = "实测流向"
+					}
+					if graph.TraceDiverged {
+						stripColor = danger
+						badgeText = "实际流向异常"
+						badgeIcon = iconWarning
+					}
+					ui.Column(c).FillWidth().Shrink(0).Padding(8, 14).Gap(4).
+						Background(stripColor.Alpha(0.12)).Children(func() {
+						ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Icon(c, badgeIcon).Size(14, 14).TextColor(stripColor).Shrink(0)
+							ui.Text(c, badgeText).FontSize(fontCaption).Bold().TextColor(stripColor).Shrink(0)
+							ui.Text(c, graph.TraceSummary).FontSize(fontSmall).Bold().TextColor(ink).Grow(1).MinWidth(0).SingleLine().Tooltip(graph.TraceSummary)
+							rightDetail := graph.TraceLiveDetail
+							if rightDetail == "" && a.topo.TraceResult != nil {
+								rightDetail = a.topo.TraceResult.Matched
+							}
+							if rightDetail != "" {
+								ui.Text(c, rightDetail).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0).Tooltip(rightDetail)
+							}
+						})
+						if graph.TraceDiverged {
+							reason := graph.TraceDivergeReason
+							if graph.TraceExpectedSummary != "" {
+								reason = "配置预期：" + graph.TraceExpectedSummary + " · " + reason
+							}
+							ui.Text(c, reason).FontSize(fontCaption).TextColor(warning).SingleLine().Tooltip(reason)
+						}
+						if graph.TraceDuplicateRule != "" {
+							ui.Text(c, "重复规则："+graph.TraceDuplicateRule).FontSize(fontCaption).TextColor(warning).SingleLine().Tooltip(graph.TraceDuplicateRule)
 						}
 					})
-					ui.Box(c).FillWidth().Height(1).Background(topoColTrace.Alpha(0.32))
+					ui.Box(c).FillWidth().Height(1).Background(stripColor.Alpha(0.32))
 				}
 				ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("网络拓扑画布").Children(func() {
 					a.topologyFlowCanvas(c, graph, compact, tall)
@@ -53,21 +80,56 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 				a.topologyCanvasFooter(c, graph, compact)
 			})
 			if a.topo.DrawerOpen && a.topo.SelectedNodeID != "" {
-				drawerWidth := float32(340)
-				if width < 1180 {
-					drawerWidth = 316
-				}
+				sidebarW, pad := pageLayout(c)
+				minW, maxW, drawerWidth := a.topologyDrawerWidthBounds(width, sidebarW, pad)
 				// Dimmed clickable backdrop scrim prevents underlying canvas text
 				// from distracting and lets clicking outside dismiss the drawer.
 				ui.Box(c).Absolute().Fill().Radius(16).
 					Background(deep.Alpha(0.56)).
 					OnClick(func() { a.topo.DrawerOpen = false })
 				ui.Box(c).Absolute().Right(0).Top(0).Bottom(0).Width(drawerWidth).Children(func() {
-					a.topologyInspectorDrawer(c, graph, drawerWidth)
+					a.topologyInspectorDrawer(c, graph, drawerWidth, minW, maxW)
 				})
 			}
 		})
 	})
+}
+
+func (a *App) topologyDrawerWidthBounds(winW, sidebarW, pad float32) (minW, maxW, drawerWidth float32) {
+	canvasW := winW - sidebarW - 2*pad
+	if canvasW <= 0 {
+		canvasW = winW
+	}
+	minW = float32(340)
+	maxW = canvasW * 0.78
+	if maxW > 760 {
+		maxW = 760
+	}
+	if maxW > canvasW-24 {
+		maxW = max(260, canvasW-24)
+	}
+	if maxW < minW {
+		minW = maxW
+	}
+	drawerWidth = a.topo.DrawerWidth
+	if drawerWidth <= 0 {
+		drawerWidth = 440
+		if winW < 1180 {
+			drawerWidth = 390
+		}
+	}
+	if drawerWidth < minW {
+		drawerWidth = minW
+	}
+	if drawerWidth > maxW {
+		drawerWidth = maxW
+	}
+	return minW, maxW, drawerWidth
+}
+
+func (a *App) effectiveTopologyDrawerWidth(winW, sidebarW, pad float32) float32 {
+	_, _, w := a.topologyDrawerWidthBounds(winW, sidebarW, pad)
+	return w
 }
 
 // topologyToolbar shows the environment summary, one-click mode switch,
@@ -75,6 +137,10 @@ func (a *App) topologyWorkbenchPage(c *ui.Context) {
 func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 	ui.Column(c).FillWidth().Shrink(0).Gap(8).Children(func() {
 		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
+			// Always-visible primary Transparent Gateway (WinTUN) switch on the
+			// workbench toolbar so enabling/disabling never requires digging into Settings.
+			a.topologyGatewayToggleBtn(c, graph)
+
 			// Mode switch: show proxy-vs-direct toggle only when proxy linkage is enabled;
 			// in pure routing mode keep the toolbar clean and focused on universal routing.
 			if graph.ProxyFeatureEnabled {
@@ -98,12 +164,11 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 				})
 			} else {
 				ui.Row(c).Shrink(0).Gap(6).Padding(6, 12).Radius(10).
-					Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.36)).
-					InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.14)).AlignItems(ui.Center).
-					Tooltip("当前为通用网络路由模式（不依赖代理与订阅），可在「设置 → 代理与订阅」按需开启代理联动").
+					Background(glassPillBg).Border(1, glassPillBorder).AlignItems(ui.Center).
+					Tooltip("仅保留系统路由与 VPN 规则，不接管代理与 DNS").
 					Children(func() {
-						statusLed(c, teal, 6)
-						ui.Text(c, "通用网络路由").FontSize(fontCaption).Bold().TextColor(teal).SingleLine()
+						statusLed(c, muted, 6)
+						ui.Text(c, "仅系统路由").FontSize(fontCaption).TextColor(muted).SingleLine()
 					})
 			}
 
@@ -149,6 +214,14 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 					}
 				}
 				if strings.TrimSpace(a.topo.TraceInput) != "" {
+					iconButton(c, iconRefresh, "重新实测当前流向").Width(24).Height(24).OnClick(func() {
+						a.topo.stopTraceTimer()
+						invalidateProxyEnvProbeCache()
+						a.topo.TraceLastInput = ""
+						a.topo.TracePendingInput = ""
+						a.topo.TraceResult = nil
+						a.topo.cachedGraphValid = false
+					})
 					iconButton(c, iconClose, "清除流向探测").Width(24).Height(24).OnClick(func() {
 						a.topo.stopTraceTimer()
 						a.topo.TraceInput = ""
@@ -176,6 +249,52 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 				})
 			}
 		})
+	})
+}
+
+func (a *App) topologyGatewayToggleBtn(c *ui.Context, graph FlowGraph) {
+	on := graph.GatewayEnabled
+	label := "透明网关 · 关"
+	tip := "透明网关（NetRouter TUN）已关闭，点击开启"
+	dotCol := muted.Alpha(0.6)
+	textCol := muted
+	bg := glassPillBg
+	border := glassPillBorder
+
+	if on {
+		if graph.GatewayRunning {
+			label = "透明网关 · 开"
+			tip = "透明网关（NetRouter TUN）运行中，点击关闭并干净还原虚拟网卡与系统 DNS"
+			dotCol = teal
+			textCol = teal
+			bg = teal.Alpha(0.16)
+			border = teal.Alpha(0.42)
+		} else if graph.GatewayStats.LastError != "" {
+			label = "透明网关 · 异常"
+			tip = "透明网关启动异常：" + graph.GatewayStats.LastError + "（点击关闭并还原）"
+			dotCol = danger
+			textCol = danger
+			bg = danger.Alpha(0.14)
+			border = danger.Alpha(0.40)
+		} else {
+			label = "透明网关 · 开"
+			tip = "已开启透明网关，点击关闭并还原虚拟网卡与系统 DNS"
+			dotCol = warning
+			textCol = warning
+			bg = warning.Alpha(0.14)
+			border = warning.Alpha(0.38)
+		}
+	}
+
+	ui.Row(c).Shrink(0).Height(32).Padding(0, 11).Gap(6).Radius(10).
+		Background(bg).Border(1, border).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).
+		Tooltip(tip).Disabled(a.busy).
+		OnClick(func() {
+			a.setGatewayEnabled(!on)
+		}).Children(func() {
+		statusLed(c, dotCol, 6)
+		ui.Text(c, label).FontSize(fontCaption).Bold().TextColor(textCol).SingleLine()
 	})
 }
 
@@ -212,9 +331,14 @@ func (a *App) topologyFirstSetupStrip(c *ui.Context) {
 func (a *App) topologyNoticeStrip(c *ui.Context, graph FlowGraph) {
 	color := warning
 	text := graph.FallbackReason
+	isProxySync := false
 	if graph.Environment.Topology == EnvTopologyOffline {
 		color = danger
 		text = "未检测到可用网络连接，接入网线或 Wi-Fi 后会自动恢复"
+	} else if graph.ProxySyncWarning != "" {
+		color = warning
+		text = graph.ProxySyncWarning
+		isProxySync = true
 	}
 	if text == "" {
 		return
@@ -223,6 +347,23 @@ func (a *App) topologyNoticeStrip(c *ui.Context, graph FlowGraph) {
 		Background(color.Alpha(0.10)).Border(1, color.Alpha(0.32)).AlignItems(ui.Center).Children(func() {
 		ui.Icon(c, iconWarning).Size(15, 15).TextColor(color).Shrink(0)
 		ui.Text(c, text).FontSize(fontSmall).TextColor(color).Grow(1).MinWidth(0).SingleLine().Tooltip(text)
+		if isProxySync {
+			if !graph.GatewayEnabled {
+				ui.Button(c, "启用透明网关").Height(26).Radius(7).Shrink(0).
+					Background(teal.Alpha(0.18)).Border(1, teal.Alpha(0.45)).TextColor(teal).
+					Disabled(a.busy).OnClick(func() {
+					a.setGatewayEnabled(true)
+				})
+			}
+			ui.Button(c, "重试应用").Height(26).Radius(7).Shrink(0).Disabled(a.busy).OnClick(func() {
+				invalidateProxyEnvProbeCache()
+				if strings.TrimSpace(a.topo.TraceInput) != "" {
+					a.topo.TraceLastInput = ""
+					a.topo.TraceResult = nil
+				}
+				a.applyAndSaveScheme()
+			})
+		}
 	})
 }
 
@@ -425,6 +566,9 @@ func (a *App) topoNodeBorder(nodeID string, graph FlowGraph, dropHighlight bool,
 	if dropHighlight {
 		return 2, teal
 	}
+	if _, qrActive, _ := a.activeNetMonQuickRoutePayload(); qrActive && a.isQuickRouteTargetNode(nodeID) {
+		return 1.5, accent.Alpha(0.62)
+	}
 	if graph.TraceActive && graph.TraceHighlightNode[nodeID] {
 		return 2.0, topoColTrace
 	}
@@ -434,7 +578,15 @@ func (a *App) topoNodeBorder(nodeID string, graph FlowGraph, dropHighlight bool,
 	return 1, line
 }
 
+func (a *App) isQuickRouteTargetNode(nodeID string) bool {
+	return nodeID == topoNodeProxy ||
+		nodeID == topoNodeDirect ||
+		strings.HasPrefix(nodeID, topoNodeVPNPref) ||
+		strings.HasPrefix(nodeID, topoNodeNICPref)
+}
+
 func (a *App) selectTopoNode(nodeID string) {
+	a.quickRoute.pendingPick = nil
 	if a.topo.DrawerOpen && a.topo.SelectedNodeID == nodeID && a.topo.SelectedGroupKey == "" {
 		a.topo.DrawerOpen = false
 		return
@@ -448,6 +600,7 @@ func (a *App) selectTopoNode(nodeID string) {
 }
 
 func (a *App) selectTopoRuleGroup(parentNodeID string, grp FlowRuleGroup) {
+	a.quickRoute.pendingPick = nil
 	if a.topo.DrawerOpen && a.topo.SelectedGroupKey == grp.Key {
 		a.topo.SelectedGroupKey = ""
 		a.topo.DrawerGroupTarget = ""
@@ -696,12 +849,15 @@ func (a *App) topoRuleGroupBox(c *ui.Context, parentNodeID string, grp FlowRuleG
 
 func (a *App) topoDraggableChip(c *ui.Context, chip FlowChip, dotColor ui.Color) {
 	borderColor := line
-	if chip.Modified {
-		borderColor = warning
-	}
 	chipTipSuffix := "（拖拽到右侧「直连」「VPN」或网卡即可修改）"
 	if !a.proxyCoreDisabled {
 		chipTipSuffix = "（拖拽到右侧「代理」「直连」「VPN」或网卡即可修改）"
+	}
+	if chip.Modified {
+		borderColor = warning
+	} else if chip.Duplicate {
+		borderColor = warning.Alpha(0.75)
+		chipTipSuffix = "（与访问规则重复，已被更具体的规则覆盖）"
 	}
 	chipTip := chip.Label + " → " + chip.TargetText + chipTipSuffix
 	pill := ui.Row(c).Shrink(0).Padding(3, 8).Gap(5).Radius(7).
@@ -727,7 +883,7 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 	accent := topoFlowColor("proxy")
 	if !graph.ProxyEnabled {
 		accent = muted
-	} else if !graph.ProxyOnline {
+	} else if !graph.ProxyOnline || graph.ProxySyncWarning != "" {
 		accent = warning
 	}
 
@@ -736,33 +892,47 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 		proxyTitle = a.activeProxyNodeTitle()
 	}
 	dropOver := false
+	dropHint := "松手即可将流量指向代理"
 	cardBox := ui.Column(c).FillWidth().Padding(13, 14).Gap(7).Radius(15).
 		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.18)).
 		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
 		Cursor(ui.CursorPointer).
 		Tooltip("拖动此卡片到右侧物理网卡可指定代理出口；也可把程序/域名卡片拖放至此").
-		OnClick(func() { a.selectTopoNode(topoNodeProxy) })
+		OnClick(func() {
+			if p, ok, isPick := a.activeNetMonQuickRoutePayload(); ok && isPick {
+				a.applyQuickRouteFromNetMon(p, quickRouteTarget{Kind: quickTargetProxy, DisplayName: proxyTitle}, graph)
+				return
+			}
+			a.selectTopoNode(topoNodeProxy)
+		})
 	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
-			switch payload.Kind {
-			case topoDragDefault:
+			switch {
+			case payload.FromNetMon():
+				a.applyQuickRouteFromNetMon(payload, quickRouteTarget{Kind: quickTargetProxy, DisplayName: proxyTitle}, graph)
+			case payload.Kind == topoDragDefault:
 				a.topo.Draft.SetModeOverride("split")
 				if a.proxyCoreDisabled {
 					a.topo.Draft.SetProxyCoreDisabled(false)
 				}
 				a.status = "草稿：默认流量切至智能分流（代理），点击「应用变更」生效"
-			case topoDragProgram:
+			case payload.Kind == topoDragProgram:
 				a.topo.Draft.SetProgramMode(payload.ID, "proxy")
 				a.status = fmt.Sprintf("草稿：%s → 代理，点击「应用变更」生效", payload.Label)
-			case topoDragDomain:
+			case payload.Kind == topoDragDomain:
 				a.topo.Draft.SetDomainMode(payload.ID, "proxy")
 				a.status = fmt.Sprintf("草稿：%s → 代理，点击「应用变更」生效", payload.Label)
 			}
 		}
 		if payload, over := ui.DragOver[topoDragPayload](cardBox); over {
-			if payload.Kind == topoDragDefault || payload.Kind == topoDragProgram || payload.Kind == topoDragDomain {
+			if payload.FromNetMon() {
+				a.noteNetMonDragActive(payload)
+				dropOver = true
+				dropHint = "松手将 " + truncateQuickRouteLabel(payload.Label, 24) + " 指向 " + proxyTitle
+				a.quickRoute.hoverHint = dropHint
+			} else if payload.Kind == topoDragDefault || payload.Kind == topoDragProgram || payload.Kind == topoDragDomain {
 				dropOver = true
 			}
 		}
@@ -798,8 +968,26 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 					ui.Text(c, fallbackText(graph.ProxyStatusLabel, "自动识别")).FontSize(fontCaption).TextColor(accent).SingleLine()
 				})
 				if graph.ProxyEnabled && graph.EffectiveMode != "wired" {
-					if !graph.ProxyOnline {
+					if graph.GatewayRunning {
+						gwDetail := "出口：" + fallbackText(graph.ProxyUplinkName, "自动")
+						if graph.GatewayStats.UpstreamProxy != "" {
+							if strings.HasPrefix(graph.GatewayStats.UpstreamProxy, "TUN:") {
+								tunName := strings.TrimPrefix(graph.GatewayStats.UpstreamProxy, "TUN:")
+								gwDetail = "经 " + tunName + " TUN 转发 · " + gwDetail
+							} else {
+								gwDetail = "上游 " + graph.GatewayStats.UpstreamProxy + " · " + gwDetail
+							}
+						}
+						if graph.MultiProxyTUNCount > 1 && strings.TrimSpace(a.appSettings.ProxyTunnelInterface) == "" {
+							gwDetail += " · 检测到多个代理 TUN"
+						}
+						ui.Text(c, gwDetail).FontSize(fontCaption).TextColor(muted).SingleLine()
+					} else if !graph.ProxyOnline {
 						ui.Text(c, "开启虚拟网卡后自动接管").FontSize(fontCaption).TextColor(muted).SingleLine()
+					} else if graph.ProxySyncWarning != "" {
+						liveOut := a.displayAdapterName(fallbackText(graph.ProxyLiveInterface, graph.ProxyUplinkName))
+						detail := fmt.Sprintf("实际出口：%s · 规则 %d/%d", liveOut, graph.ProxyLiveRules, graph.ProxyExpectedRules)
+						ui.Text(c, detail).FontSize(fontCaption).TextColor(warning).SingleLine().Tooltip(graph.ProxySyncWarning)
 					} else if graph.ProxyUplinkName != "" {
 						uplinkText := "出口：" + graph.ProxyUplinkName
 						if graph.WifiAutoFailover {
@@ -813,14 +1001,15 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 				ui.Text(c, rate).FontSize(fontCaption).Bold().Font(activeMonoFontStack()).TextColor(accent).SingleLine().Shrink(0)
 			}
 		})
-		if dropOver {
-			ui.Text(c, "松手即可将流量指向代理").FontSize(fontCaption).Bold().TextColor(accent)
+		if dropOver && a.quickRoute.hoverHint == "" {
+			ui.Text(c, dropHint).FontSize(fontCaption).Bold().TextColor(accent)
 		}
 	})
 }
 
 func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph, compact bool) {
 	dropOver := false
+	dropHint := "松手即可改为系统直连"
 	directTip := "把网段或域名规则拖放至此即可走系统直连"
 	if graph.ProxyFeatureEnabled {
 		directTip = "把程序、域名或默认流量拖放至此即可走系统直连"
@@ -836,22 +1025,30 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph, compact bool
 		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
 		Cursor(ui.CursorPointer).
 		Tooltip(directTip).
-		OnClick(func() { a.selectTopoNode(topoNodeDirect) })
+		OnClick(func() {
+			if p, ok, isPick := a.activeNetMonQuickRoutePayload(); ok && isPick {
+				a.applyQuickRouteFromNetMon(p, quickRouteTarget{Kind: quickTargetDirect, DisplayName: "系统直连"}, graph)
+				return
+			}
+			a.selectTopoNode(topoNodeDirect)
+		})
 	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
-			switch payload.Kind {
-			case topoDragDefault:
+			switch {
+			case payload.FromNetMon():
+				a.applyQuickRouteFromNetMon(payload, quickRouteTarget{Kind: quickTargetDirect, DisplayName: "系统直连"}, graph)
+			case payload.Kind == topoDragDefault:
 				a.topo.Draft.SetModeOverride("wired")
 				a.status = "草稿：默认流量切至主线路直连，点击「应用变更」生效"
-			case topoDragProgram:
+			case payload.Kind == topoDragProgram:
 				a.topo.Draft.SetProgramMode(payload.ID, "direct")
 				a.status = fmt.Sprintf("草稿：%s → 直连，点击「应用变更」生效", payload.Label)
-			case topoDragDomain:
+			case payload.Kind == topoDragDomain:
 				a.topo.Draft.SetDomainMode(payload.ID, "direct")
 				a.status = fmt.Sprintf("草稿：%s → 直连，点击「应用变更」生效", payload.Label)
-			case topoDragRoute:
+			case payload.Kind == topoDragRoute:
 				if graph.DirectNICID != "" {
 					if ad, err := a.snapshot.Adapter(graph.DirectNICID); err == nil {
 						a.topo.Draft.SetRouteRuleTarget(payload.ID, ad.ID, ad.Name)
@@ -861,7 +1058,12 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph, compact bool
 			}
 		}
 		if payload, over := ui.DragOver[topoDragPayload](cardBox); over {
-			if payload.Kind == topoDragDefault || payload.Kind == topoDragProgram || payload.Kind == topoDragDomain || payload.Kind == topoDragRoute {
+			if payload.FromNetMon() {
+				a.noteNetMonDragActive(payload)
+				dropOver = true
+				dropHint = "松手将 " + truncateQuickRouteLabel(payload.Label, 24) + " 改为系统直连"
+				a.quickRoute.hoverHint = dropHint
+			} else if payload.Kind == topoDragDefault || payload.Kind == topoDragProgram || payload.Kind == topoDragDomain || payload.Kind == topoDragRoute {
 				dropOver = true
 			}
 		}
@@ -894,18 +1096,23 @@ func (a *App) topoDirectHandlerCard(c *ui.Context, graph FlowGraph, compact bool
 				ui.Text(c, rate).FontSize(fontCaption).Bold().Font(activeMonoFontStack()).TextColor(directColor).SingleLine().Shrink(0)
 			}
 		})
-		if dropOver {
-			ui.Text(c, "松手即可改为系统直连").FontSize(fontCaption).Bold().TextColor(directColor)
+		if dropOver && a.quickRoute.hoverHint == "" {
+			ui.Text(c, dropHint).FontSize(fontCaption).Bold().TextColor(directColor)
 		}
 	})
 }
 
 func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode, compact bool) {
 	dropOver := false
+	vpnDisplay := fallbackText(vpn.DisplayName, vpn.Name)
+	dropHint := "松手指向 " + vpnDisplay
 	vpnColor := topoFlowColor("vpn")
-	vpnTip := "已自动识别该 VPN 专网段并保留直连路由；拖入网段规则可指定走此隧道"
-	if graph.ProxyFeatureEnabled {
-		vpnTip = "已自动识别并从代理 TUN 排除该 VPN 专网段；拖入网段规则可指定走此隧道"
+	badgeLabel := "VPN"
+	vpnTip := "拖入程序、域名或网段规则可指定走此隧道"
+	if vpn.IsProxyTUN {
+		vpnColor = teal
+		badgeLabel = "代理 TUN"
+		vpnTip = "备用代理 TUN；拖入程序、域名或网段规则可指定走此代理"
 	}
 	padV, padH := float32(12), float32(14)
 	iconSz := float32(22)
@@ -918,16 +1125,50 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
 		Cursor(ui.CursorPointer).
 		Tooltip(vpnTip).
-		OnClick(func() { a.selectTopoNode(vpn.NodeID) })
+		OnClick(func() {
+			if p, ok, isPick := a.activeNetMonQuickRoutePayload(); ok && isPick {
+				a.applyQuickRouteFromNetMon(p, quickRouteTarget{
+					Kind:        quickTargetVPN,
+					AdapterID:   vpn.ID,
+					AdapterName: vpn.Name,
+					DisplayName: vpnDisplay,
+				}, graph)
+				return
+			}
+			a.selectTopoNode(vpn.NodeID)
+		})
 	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
-		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok && payload.Kind == topoDragRoute {
-			a.topo.Draft.SetRouteRuleTarget(payload.ID, vpn.ID, vpn.Name)
-			a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, fallbackText(vpn.DisplayName, vpn.Name))
+		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
+			switch {
+			case payload.FromNetMon():
+				a.applyQuickRouteFromNetMon(payload, quickRouteTarget{
+					Kind:        quickTargetVPN,
+					AdapterID:   vpn.ID,
+					AdapterName: vpn.Name,
+					DisplayName: vpnDisplay,
+				}, graph)
+			case payload.Kind == topoDragRoute:
+				a.topo.Draft.SetRouteRuleTarget(payload.ID, vpn.ID, vpn.Name)
+				a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, vpnDisplay)
+			case payload.Kind == topoDragProgram:
+				a.topo.Draft.SetProgramTarget(payload.ID, vpn.ID, vpn.Name)
+				a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, vpnDisplay)
+			case payload.Kind == topoDragDomain:
+				a.topo.Draft.SetDomainTarget(payload.ID, vpn.ID, vpn.Name)
+				a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, vpnDisplay)
+			}
 		}
-		if payload, over := ui.DragOver[topoDragPayload](cardBox); over && payload.Kind == topoDragRoute {
-			dropOver = true
+		if payload, over := ui.DragOver[topoDragPayload](cardBox); over {
+			if payload.FromNetMon() {
+				a.noteNetMonDragActive(payload)
+				dropOver = true
+				dropHint = "松手将 " + truncateQuickRouteLabel(payload.Label, 24) + " 指向 " + vpnDisplay
+				a.quickRoute.hoverHint = dropHint
+			} else if payload.Kind == topoDragRoute || payload.Kind == topoDragProgram || payload.Kind == topoDragDomain {
+				dropOver = true
+			}
 		}
 	}
 
@@ -952,7 +1193,7 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 			}
 			ui.Text(c, vpnLabel).FontSize(vpnTitleSize).Bold().Grow(1).MinWidth(0).SingleLine().Tooltip(vpn.Name)
 			ui.Row(c).Shrink(0).Padding(1, 6).Radius(6).Background(vpnColor.Alpha(0.18)).Border(1, vpnColor.Alpha(0.32)).Children(func() {
-				ui.Text(c, "VPN").FontSize(fontCaption).TextColor(vpnColor).SingleLine()
+				ui.Text(c, badgeLabel).FontSize(fontCaption).TextColor(vpnColor).SingleLine()
 			})
 		})
 		routeCountText := strconv.Itoa(vpn.RouteCount)
@@ -988,6 +1229,9 @@ func (a *App) topoVPNHandlerCard(c *ui.Context, graph FlowGraph, vpn FlowVPNNode
 				}
 			})
 		}
+		if dropOver && a.quickRoute.hoverHint == "" {
+			ui.Text(c, dropHint).FontSize(fontCaption).Bold().TextColor(vpnColor)
+		}
 	})
 }
 
@@ -1021,13 +1265,33 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 		Shadow(0, 10, 26, -8, ui.RGBA(4, 9, 20, 0.30)).
 		Cursor(ui.CursorPointer).
 		Tooltip(nicTip).
-		OnClick(func() { a.selectTopoNode(nic.NodeID) })
+		OnClick(func() {
+			if p, ok, isPick := a.activeNetMonQuickRoutePayload(); ok && isPick {
+				a.applyQuickRouteFromNetMon(p, quickRouteTarget{
+					Kind:        quickTargetNIC,
+					AdapterID:   nic.ID,
+					AdapterName: nic.Name,
+					DisplayName: nic.DisplayName,
+					Online:      nic.Up,
+				}, graph)
+				return
+			}
+			a.selectTopoNode(nic.NodeID)
+		})
 	cardBox.LinearGradient(glassCardGradient(cardBox.Hovered()))
 
 	if !a.busy {
 		if payload, ok := ui.Drop[topoDragPayload](cardBox); ok {
-			switch payload.Kind {
-			case topoDragNIC:
+			switch {
+			case payload.FromNetMon():
+				a.applyQuickRouteFromNetMon(payload, quickRouteTarget{
+					Kind:        quickTargetNIC,
+					AdapterID:   nic.ID,
+					AdapterName: nic.Name,
+					DisplayName: nic.DisplayName,
+					Online:      nic.Up,
+				}, graph)
+			case payload.Kind == topoDragNIC:
 				if payload.ID != nic.ID {
 					draggedIsPrimary := false
 					for _, item := range graph.NICs {
@@ -1039,31 +1303,41 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 					if draggedIsPrimary {
 						// Dragging #1 onto another NIC promotes that target NIC to #1.
 						a.topo.Draft.SetPrimaryNIC(nic.ID)
+						a.status = fmt.Sprintf("草稿：将 %s 设为主出口，点击「应用变更」生效", nic.DisplayName)
 					} else {
 						// Dragging any secondary/backup NIC (#2, #3, ...) promotes the dragged NIC.
 						a.topo.Draft.SetPrimaryNIC(payload.ID)
+						a.status = fmt.Sprintf("草稿：将 %s 设为主出口，点击「应用变更」生效", payload.Label)
 					}
-					a.status = fmt.Sprintf("草稿：调整主出口优先级，点击「应用变更」生效")
 				}
-			case topoDragProxy:
+			case payload.Kind == topoDragProxy:
 				a.topo.Draft.SetProxyUplinkNIC(nic.ID)
 				a.status = fmt.Sprintf("草稿：代理出站改为 %s，点击「应用变更」生效", nic.DisplayName)
-			case topoDragRoute:
+			case payload.Kind == topoDragRoute:
 				a.topo.Draft.SetRouteRuleTarget(payload.ID, nic.ID, nic.Name)
 				a.status = fmt.Sprintf("草稿：%s → %s，点击「应用变更」生效", payload.Label, nic.DisplayName)
 			}
 		}
 		if payload, over := ui.DragOver[topoDragPayload](cardBox); over {
-			switch payload.Kind {
-			case topoDragNIC:
+			switch {
+			case payload.FromNetMon():
+				a.noteNetMonDragActive(payload)
+				if nic.Up {
+					dropOver = true
+					dropHint = "松手将 " + truncateQuickRouteLabel(payload.Label, 24) + " 指向 " + nic.DisplayName
+					a.quickRoute.hoverHint = dropHint
+				} else {
+					a.quickRoute.hoverHint = nic.DisplayName + " 已断开，请选择在线出口"
+				}
+			case payload.Kind == topoDragNIC:
 				if payload.ID != nic.ID {
 					dropOver = true
 					dropHint = "松手设为优先主出口"
 				}
-			case topoDragProxy:
+			case payload.Kind == topoDragProxy:
 				dropOver = true
 				dropHint = "松手将代理出口绑定到此网卡"
-			case topoDragRoute:
+			case payload.Kind == topoDragRoute:
 				dropOver = true
 				dropHint = "松手将该规则路由到此网卡"
 			}
@@ -1148,7 +1422,7 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 				}
 			})
 		}
-		if dropOver && dropHint != "" {
+		if dropOver && dropHint != "" && a.quickRoute.hoverHint == "" {
 			ui.Text(c, dropHint).FontSize(fontCaption).Bold().TextColor(teal)
 		}
 	})
@@ -1185,6 +1459,7 @@ func (a *App) ensureEdgeCurves(graph FlowGraph) []topoCachedEdge {
 				continue
 			}
 			a.topo.cachedEdgeCurves[j].trafficBPS = edge.TrafficBPS
+			a.topo.cachedEdgeCurves[j].kind = edge.Kind
 			a.topo.cachedEdgeCurves[j].dashed = edge.Dashed
 			a.topo.cachedEdgeCurves[j].highlighted = edge.Highlighted
 			a.topo.cachedEdgeCurves[j].dimmed = edge.Dimmed

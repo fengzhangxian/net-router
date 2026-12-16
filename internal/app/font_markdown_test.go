@@ -149,9 +149,9 @@ func TestAutoApplyOnStartDecoupledFromWindowsStartup(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatalf("open settings: %v", err)
 	}
-	if err := tester.Click("启动时自动应用已保存的网络方案"); err != nil {
-		t.Fatalf("click auto-apply checkbox: %v", err)
-	}
+	// The redundant "启动时自动应用已保存的网络方案" checkbox was removed from Settings UI;
+	// verify the underlying persistence/reconcile decoupling directly.
+	a.setAutoApplyOnStart(false)
 	if a.autoApplyOnStart {
 		t.Fatal("autoApplyOnStart should be false after unchecking")
 	}

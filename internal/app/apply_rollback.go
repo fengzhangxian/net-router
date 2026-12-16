@@ -38,7 +38,7 @@ type applyRollbackContext struct {
 
 func newApplyRollbackContext(root string, scheme DesktopScheme, settings AppSettings, previousMode, effectiveMode string, snapshot network.Snapshot) applyRollbackContext {
 	previousRuntime := ""
-	if !settings.ProxyCoreDisabled {
+	if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
 		previousRuntime = activeFlClashRuntime(root)
 	}
 	ctx := applyRollbackContext{

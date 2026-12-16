@@ -264,30 +264,58 @@ func (s *networkRecoveryState) appendLocked(now time.Time, phase, reason string)
 
 // networkFingerprint covers the inputs that change how traffic is carried but
 // excludes metrics the app itself writes, so a successful recovery does not
-// look like a new network on the next poll.
+// look like a new network on the next poll. Indexed in O(R + A) and filtered
+// to routing-relevant adapters (scheme NICs, physical NICs, VPN/proxy tunnels,
+// or adapters holding a default route) so WSL/Docker/Bluetooth churn never
+// triggers spurious re-syncs or DNS cache flushes.
 func networkFingerprint(scheme DesktopScheme, snapshot network.Snapshot, mode, fallbackReason string) string {
 	scheme = resolveSchemeAdapters(scheme, snapshot)
-	parts := []string{scheme.Mode, mode, fallbackReason}
-	ids := []string{scheme.WiredID, scheme.WifiID}
+	parts := make([]string, 0, len(snapshot.Adapters)+4)
+	parts = append(parts, scheme.Mode, mode, fallbackReason)
+
+	gatewaysByIface := make(map[string][]string, len(snapshot.Adapters))
+	hasDefaultRoute := make(map[string]bool, 8)
+	for _, route := range snapshot.Routes {
+		if route.Prefix == "0.0.0.0/0" {
+			hasDefaultRoute[route.InterfaceID] = true
+			gatewaysByIface[route.InterfaceID] = append(gatewaysByIface[route.InterfaceID], route.NextHop+"@"+strconv.FormatUint(route.LUID, 10))
+		} else if route.Prefix == "0.0.0.0/1" || route.Prefix == "128.0.0.0/1" {
+			gatewaysByIface[route.InterfaceID] = append(gatewaysByIface[route.InterfaceID], route.Prefix+"="+route.NextHop+"@"+strconv.FormatUint(route.LUID, 10))
+		}
+	}
+
+	adapterByID := make(map[string]network.Adapter, len(snapshot.Adapters))
+	seen := make(map[string]bool, len(snapshot.Adapters)+2)
+	ids := make([]string, 0, len(snapshot.Adapters)+2)
+	addID := func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	addID(scheme.WiredID)
+	addID(scheme.WifiID)
 	for _, adapter := range snapshot.Adapters {
-		if adapter.ID != scheme.WiredID && adapter.ID != scheme.WifiID {
-			ids = append(ids, adapter.ID)
+		adapterByID[adapter.ID] = adapter
+		if isAnyNetRouterGatewayAdapter(adapter) {
+			continue
+		}
+		if isPhysicalAdapter(adapter) || adapterIsTunnel(adapter) || hasDefaultRoute[adapter.ID] {
+			addID(adapter.ID)
 		}
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		adapter, err := snapshot.Adapter(id)
-		if err != nil {
+		adapter, ok := adapterByID[id]
+		if !ok {
 			parts = append(parts, id+":missing")
 			continue
 		}
-		gateways := make([]string, 0, 1)
-		for _, route := range snapshot.Routes {
-			if route.InterfaceID == id && route.Prefix == "0.0.0.0/0" {
-				gateways = append(gateways, route.NextHop+"@"+strconv.FormatUint(route.LUID, 10))
-			}
+		gateways := gatewaysByIface[id]
+		if len(gateways) > 1 {
+			sort.Strings(gateways)
 		}
-		sort.Strings(gateways)
 		addresses := append([]string(nil), adapter.Addresses...)
 		sort.Strings(addresses)
 		// The LUID identifies the live wire for WFP target guards. A reconnect can

@@ -175,6 +175,9 @@ func inferProxyTunnel(snapshot network.Snapshot, configuredRanges []string) Prox
 	var first network.Adapter
 	found := false
 	for _, adapter := range snapshot.Adapters {
+		if isAnyNetRouterGatewayAdapter(adapter) {
+			continue
+		}
 		if !adapterIsTunnel(adapter) || !adapterUsesFakeIP(adapter, ranges) {
 			continue
 		}
@@ -198,6 +201,27 @@ func inferProxyTunnel(snapshot network.Snapshot, configuredRanges []string) Prox
 		State:  ProxyTunnelUnknown,
 		Reason: "未配置代理隧道接口，且未识别到持有 fake-IP 地址的隧道网卡",
 	}
+}
+
+func adapterHoldsDefaultIPv4Route(snapshot network.Snapshot, adapterID string) bool {
+	if strings.TrimSpace(adapterID) == "" {
+		return false
+	}
+	var hasZero, hasLowHalf, hasHighHalf bool
+	for _, route := range snapshot.Routes {
+		if !strings.EqualFold(route.InterfaceID, adapterID) {
+			continue
+		}
+		switch strings.TrimSpace(route.Prefix) {
+		case "0.0.0.0/0":
+			hasZero = true
+		case "0.0.0.0/1":
+			hasLowHalf = true
+		case "128.0.0.0/1":
+			hasHighHalf = true
+		}
+	}
+	return hasZero || (hasLowHalf && hasHighHalf)
 }
 
 // adapterIsTunnel relies on the adapter type advertised by Windows; names are
@@ -572,7 +596,7 @@ func resolveEffectiveModeWithGateways(dataRoot string, scheme DesktopScheme, sna
 	resolved := resolveSchemeAdapters(scheme, snapshot)
 	tunnel := ProxyTunnelResolution{}
 	controllerOK := true
-	if resolved.Mode == "split" && settings.AutoFallback && proxyCoreActive(settings, resolved) {
+	if resolved.Mode == "split" && settings.AutoFallback && !settings.GatewayEnabled && proxyCoreActive(settings, resolved) {
 		tunnel = ResolveProxyTunnel(dataRoot, snapshot, settings)
 		if tunnel.State != ProxyTunnelOffline && tunnel.State != ProxyTunnelUnknown {
 			controllerOK = checkFlClashController(dataRoot) == nil
@@ -664,7 +688,7 @@ func resolveEffectiveModeInMemory(resolved DesktopScheme, snapshot network.Snaps
 	// Single-NIC wired split is a first-class operating mode, not a fallback:
 	// when Wi-Fi is absent or disconnected, stay in "split" over the sole
 	// active wired adapter as long as the proxy core/tunnel itself is healthy.
-	if !proxyCoreActive(settings, resolved) {
+	if settings.GatewayEnabled || !proxyCoreActive(settings, resolved) {
 		return resolved.Mode, wifiSplitFailoverReason
 	}
 	switch tunnel.State {

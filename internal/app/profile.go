@@ -168,7 +168,7 @@ func mergeTunnelExclusions(configured string, snapshot network.Snapshot, managed
 		if firstForID {
 			seenAdapterID[adapter.ID] = true
 		}
-		if !adapter.Up || !network.IsTunnel(adapter) {
+		if !adapter.Up || !network.IsTunnel(adapter) || isAnyNetRouterGatewayAdapter(adapter) {
 			continue
 		}
 		if managedFn != nil && managedFn(adapter) {

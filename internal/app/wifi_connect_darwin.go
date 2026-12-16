@@ -21,6 +21,10 @@ func enableDesktopLocationAccess(string) error {
 	return nil
 }
 
+func listSavedWifiProfiles(_ network.Snapshot) []string {
+	return nil
+}
+
 func connectWifiProfile(ssid string, interfaceID string) error {
 	ssid = strings.TrimSpace(ssid)
 	if ssid == "" {

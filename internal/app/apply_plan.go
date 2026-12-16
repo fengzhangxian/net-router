@@ -129,7 +129,7 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 		sourceOK  bool
 		endpoints []string
 	)
-	if !ctx.Settings.ProxyCoreDisabled && profileConfigured(scheme) {
+	if !ctx.Settings.ProxyCoreDisabled && !ctx.Settings.GatewayEnabled && profileConfigured(scheme) {
 		_, sourceRaw, sourceOK = readSubscriptionSourceForPlan(dataRoot, scheme)
 		if sourceOK && (plan.EffectiveMode == "split" || plan.EffectiveMode == "wifi") {
 			endpoints = plannedProxyEndpointsWithRaw(dataRoot, scheme, snapshot, ctx, sourceRaw)
@@ -215,7 +215,7 @@ func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 
 func plannedProfileWithRaw(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, endpoints []string, raw []byte, sourceOK bool) PlannedProfile {
 	profile := PlannedProfile{}
-	if ctx.Settings.ProxyCoreDisabled {
+	if ctx.Settings.ProxyCoreDisabled || ctx.Settings.GatewayEnabled {
 		return profile
 	}
 	if !profileConfigured(scheme) {

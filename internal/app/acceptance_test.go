@@ -98,7 +98,7 @@ func TestAcceptanceEveryPageRendersOwnContent(t *testing.T) {
 		{pageTopology, "默认全部流量"},
 		{pageMonitor, "实时监控"},
 		{pageDiagnostics, "网络诊断"},
-		{pageSettings, "启动与线路"},
+		{pageSettings, "启动与无线"},
 		{pageAbout, "软件更新"},
 	}
 	rendered := make([]string, 0, len(cases))
@@ -138,8 +138,8 @@ func TestAcceptanceSettingsPageShowsPersistedValues(t *testing.T) {
 	joined := strings.Join(allTexts, "\n")
 	for _, want := range []string{
 		"配置备份与恢复",
-		"应用方案时若代理程序未运行则自动启动",
-		"自动连接指定的无线网络", "开机自动连接的无线网络",
+		"默认上游代理",
+		"自动连接无线网络", "目标无线网络",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("settings page missing %q", want)

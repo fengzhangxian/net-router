@@ -11,7 +11,7 @@ import (
 // topologyInspectorDrawer renders the contextual right-side detail panel for the
 // currently selected topology node. Clicking any card on the canvas opens it;
 // clicking × or pressing Esc dismisses it.
-func (a *App) topologyInspectorDrawer(c *ui.Context, graph FlowGraph, width float32) {
+func (a *App) topologyInspectorDrawer(c *ui.Context, graph FlowGraph, width, minWidth, maxWidth float32) {
 	if a.topo.SelectedNodeID == topoNodeProxy && !graph.ProxyFeatureEnabled {
 		a.topo.DrawerOpen = false
 		a.topo.SelectedNodeID = ""
@@ -34,30 +34,61 @@ func (a *App) topologyInspectorDrawer(c *ui.Context, graph FlowGraph, width floa
 		})
 		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.75))
 
-		// Scrollable drawer body
-		ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("节点详情滚动区").Children(func() {
-			ui.Column(c).FillWidth().Padding(12, 14, 16, 14).Gap(12).Children(func() {
-				id := a.topo.SelectedNodeID
-				switch {
-				case id == topoNodeDefault:
-					a.drawerDefaultNode(c, graph)
-				case id == topoNodePrograms:
+		id := a.topo.SelectedNodeID
+		if id == topoNodePrograms || id == topoNodeRules {
+			// Pin quick-add form and search bar at the top; only the rule list scrolls.
+			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(12, 14, 14, 14).Gap(10).Children(func() {
+				if id == topoNodePrograms {
 					a.drawerProgramsNode(c, graph)
-				case id == topoNodeRules:
+				} else {
 					a.drawerRulesNode(c, graph)
-				case id == topoNodeProxy:
-					a.drawerProxyNode(c, graph)
-				case id == topoNodeDirect:
-					a.drawerDirectNode(c, graph)
-				case strings.HasPrefix(id, topoNodeVPNPref):
-					a.drawerVPNNode(c, graph, strings.TrimPrefix(id, topoNodeVPNPref))
-				case strings.HasPrefix(id, topoNodeNICPref):
-					a.drawerNICNode(c, graph, strings.TrimPrefix(id, topoNodeNICPref))
-				default:
-					ui.Text(c, "点击拓扑图中的任意节点查看或编辑策略").FontSize(fontSmall).TextColor(muted)
 				}
 			})
-		})
+		} else {
+			// Scrollable drawer body for non-list detail panels
+			ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("节点详情滚动区").Children(func() {
+				ui.Column(c).FillWidth().Padding(12, 14, 16, 14).Gap(12).Children(func() {
+					switch {
+					case id == topoNodeDefault:
+						a.drawerDefaultNode(c, graph)
+					case id == topoNodeProxy:
+						a.drawerProxyNode(c, graph)
+					case id == topoNodeDirect:
+						a.drawerDirectNode(c, graph)
+					case strings.HasPrefix(id, topoNodeVPNPref):
+						a.drawerVPNNode(c, graph, strings.TrimPrefix(id, topoNodeVPNPref))
+					case strings.HasPrefix(id, topoNodeNICPref):
+						a.drawerNICNode(c, graph, strings.TrimPrefix(id, topoNodeNICPref))
+					default:
+						ui.Text(c, "点击拓扑图中的任意节点查看或编辑策略").FontSize(fontSmall).TextColor(muted)
+					}
+				})
+			})
+		}
+
+		// Left-edge drag-to-resize handle
+		resizeHandle := ui.Box(c).Absolute().Left(0).Top(16).Bottom(16).Width(10).
+			Cursor(ui.CursorResizeEW).Tooltip("拖拽调整宽度")
+		if dx, _, ok := resizeHandle.Dragged(); ok && dx != 0 {
+			next := width - dx
+			if next < minWidth {
+				next = minWidth
+			}
+			if next > maxWidth {
+				next = maxWidth
+			}
+			a.topo.DrawerWidth = next
+		}
+		if resizeHandle.Hovered() || resizeHandle.Pressed() {
+			barColor := teal.Alpha(0.55)
+			if resizeHandle.Pressed() {
+				barColor = teal.Alpha(0.90)
+			}
+			resizeHandle.Draw(func(p *ui.Painter, r ui.Rect) {
+				barH := min(float32(56), max(float32(24), r.H*0.18))
+				p.Fill(ui.Rect{X: r.X + 2, Y: r.Y + (r.H-barH)/2, W: 3, H: barH}, barColor, 1.5)
+			})
+		}
 	})
 }
 
@@ -96,7 +127,7 @@ func (a *App) topoDrawerTitle(graph FlowGraph, nodeID string) string {
 }
 
 func drawerSectionLabel(c *ui.Context, text string) {
-	ui.Text(c, text).FontSize(fontCaption).Bold().LetterSpacing(0.6).TextColor(muted)
+	ui.Text(c, text).FontSize(fontCaption).Bold().LetterSpacing(0.6).TextColor(muted).Shrink(0)
 }
 
 func (a *App) drawerDefaultNode(c *ui.Context, graph FlowGraph) {
@@ -118,8 +149,6 @@ func (a *App) drawerDefaultNode(c *ui.Context, graph FlowGraph) {
 		})
 	} else {
 		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			ui.Text(c, "当前处于通用网络路由模式（不依赖代理与订阅），默认按物理网卡优先级自动出站并在主线路故障时顺延切换。").
-				FontSize(fontSmall).TextColor(muted)
 			primaryButton(c, "应用当前路由方案").FillWidth().Height(32).Disabled(a.busy).OnClick(func() {
 				a.applySettingsNICOrder()
 			})
@@ -145,30 +174,54 @@ func (a *App) drawerDefaultNode(c *ui.Context, graph FlowGraph) {
 
 func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 	if !graph.ProxyFeatureEnabled {
-		ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Radius(10).
-			Background(blue.Alpha(0.08)).Border(1, blue.Alpha(0.28)).Children(func() {
-			ui.Text(c, "当前为通用网络路由模式：按程序分流需启用「代理内核联动」后生效；纯路由模式下所有程序统一按系统路由表与主备网卡出站。").
-				FontSize(fontCaption).TextColor(blue)
-			ui.Button(c, "前往「设置 → 代理与订阅」按需开启").FillWidth().Height(28).Radius(7).OnClick(func() {
-				a.settingsTab = settingsTabProxy
-				a.switchPage(pageSettings)
+		ui.Row(c).FillWidth().Shrink(0).Padding(9, 12).Gap(8).Radius(10).
+			Background(blue.Alpha(0.08)).Border(1, blue.Alpha(0.28)).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "按程序分流需先开启透明网关").FontSize(fontCaption).TextColor(blue).Grow(1).MinWidth(0).SingleLine()
+			ui.Button(c, "开启透明网关").Height(26).Padding(0, 10).Radius(7).FontSize(fontCaption).Shrink(0).Disabled(a.busy).OnClick(func() {
+				a.setGatewayEnabled(true)
 			})
 		})
 	}
 	drawerSectionLabel(c, "快速添加程序规则")
-	ui.Column(c).FillWidth().Padding(10).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
-		ui.TextInput(c, &a.programProcess).Label("程序名").Placeholder("如 chrome.exe 或 DingTalk.exe").FillWidth()
+	ui.Column(c).FillWidth().Shrink(0).Padding(10).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
+		progInput := ui.TextInput(c, &a.programProcess).Label("程序名").Placeholder("如 chrome.exe 或 DingTalk.exe").FillWidth()
 		modeOptions := []string{"直连"}
 		if graph.ProxyFeatureEnabled {
 			modeOptions = []string{"直连", "代理"}
 		}
-		modeVal := "直连"
-		if graph.ProxyFeatureEnabled && a.programMode == "proxy" {
-			modeVal = "代理"
+		for _, vpn := range graph.VPNs {
+			prefix := "VPN:"
+			if vpn.IsProxyTUN {
+				prefix = "代理 TUN:"
+			}
+			modeOptions = append(modeOptions, prefix+fallbackText(vpn.DisplayName, vpn.Name))
+		}
+		for _, nic := range graph.NICs {
+			modeOptions = append(modeOptions, "网卡:"+nic.DisplayName)
+		}
+		if progInput.Submitted() && !a.busy && strings.TrimSpace(a.programProcess) != "" {
+			a.addTopologyProgramRule(graph)
+		}
+		if a.topo.QuickProgTarget == "" {
+			if graph.ProxyFeatureEnabled && a.programMode == "proxy" {
+				a.topo.QuickProgTarget = "代理"
+			} else {
+				a.topo.QuickProgTarget = "直连"
+			}
+		}
+		validTarget := false
+		for _, opt := range modeOptions {
+			if opt == a.topo.QuickProgTarget {
+				validTarget = true
+				break
+			}
+		}
+		if !validTarget {
+			a.topo.QuickProgTarget = modeOptions[0]
 		}
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			if ui.Select(c, &modeVal, modeOptions).Label("去向").Grow(1).MinWidth(100).Changed() {
-				if graph.ProxyFeatureEnabled && modeVal == "代理" {
+			if ui.Select(c, &a.topo.QuickProgTarget, modeOptions).Label("去向").Grow(1).MinWidth(100).Changed() {
+				if graph.ProxyFeatureEnabled && a.topo.QuickProgTarget == "代理" {
 					a.programMode = "proxy"
 				} else {
 					a.programMode = "direct"
@@ -176,9 +229,6 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 			}
 			addDisabled := a.busy || strings.TrimSpace(a.programProcess) == ""
 			primaryButtonState(c, "添加", addDisabled).Width(76).Height(32).Shrink(0).OnClick(func() {
-				if !graph.ProxyFeatureEnabled || a.programMode == "" {
-					a.programMode = "direct"
-				}
 				a.addTopologyProgramRule(graph)
 			})
 		})
@@ -197,69 +247,130 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 		emptyState(c, "暂无程序规则", "在上方输入程序名，或点击捕获窗口添加")
 		return
 	}
-	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选程序").Placeholder("搜索程序名…").FillWidth()
+	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选程序").Placeholder("搜索程序名…").FillWidth().Shrink(0)
+
+	rowTargets := []string{"直连"}
+	if graph.ProxyFeatureEnabled {
+		rowTargets = append(rowTargets, "代理")
+	}
+	for _, vpn := range graph.VPNs {
+		prefix := "VPN:"
+		if vpn.IsProxyTUN {
+			prefix = "代理 TUN:"
+		}
+		rowTargets = append(rowTargets, prefix+fallbackText(vpn.DisplayName, vpn.Name))
+	}
+	for _, nic := range graph.NICs {
+		rowTargets = append(rowTargets, "网卡:"+nic.DisplayName)
+	}
 
 	filter := strings.ToLower(strings.TrimSpace(a.topo.DrawerFilter))
-	shown := 0
-	for _, prog := range a.programs {
-		prog := prog
-		if filter != "" && !strings.Contains(strings.ToLower(prog.Process), filter) {
-			continue
-		}
-		effectiveMode := prog.Mode
-		if ov, ok := a.topo.Draft.ProgramModes[prog.ID]; ok {
-			effectiveMode = ov
-		}
-		isProxy := effectiveMode == "proxy"
-		if a.topo.DrawerGroupTarget != "" {
-			wantProxy := a.topo.DrawerGroupTarget == topoNodeProxy
-			if isProxy != wantProxy {
-				continue
-			}
-		}
-		shown++
-		ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
-			dotColor := blue
-			if isProxy {
-				dotColor = teal
-			}
-			ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
-			ui.Text(c, prog.Process).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(fallbackText(prog.Path, prog.Process))
-			if graph.ProxyFeatureEnabled {
-				toggleLabel := "直连"
-				nextMode := "proxy"
-				if isProxy {
-					toggleLabel = "代理"
-					nextMode = "direct"
+	ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("程序规则列表").Children(func() {
+		ui.Column(c).FillWidth().Gap(6).Padding(0, 2, 4, 0).Children(func() {
+			shown := 0
+			for _, prog := range a.programs {
+				prog := prog
+				if filter != "" && !strings.Contains(strings.ToLower(prog.Process), filter) {
+					continue
 				}
-				btn := ui.Button(c, toggleLabel).Height(24).Radius(6).Shrink(0).Disabled(a.busy)
-				if isProxy {
-					btn.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.4)).TextColor(teal)
-				} else {
-					btn.Background(blue.Alpha(0.16)).Border(1, blue.Alpha(0.4)).TextColor(blue)
+				effectiveMode := prog.Mode
+				effectiveTargetID, effectiveTargetName := prog.TargetID, prog.TargetName
+				if ov, ok := a.topo.Draft.ProgramTargets[prog.ID]; ok {
+					effectiveMode = "direct"
+					effectiveTargetID, effectiveTargetName = ov.ID, ov.Name
+				} else if ov, ok := a.topo.Draft.ProgramModes[prog.ID]; ok {
+					effectiveMode = ov
+					effectiveTargetID, effectiveTargetName = "", ""
 				}
-				btn.OnClick(func() {
-					a.topo.Draft.SetProgramMode(prog.ID, nextMode)
-				})
-			} else {
-				ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(blue.Alpha(0.14)).Children(func() {
-					ui.Text(c, "直连").FontSize(fontCaption).TextColor(blue).SingleLine()
+				isProxy := effectiveMode == "proxy" && effectiveTargetID == ""
+				currentNode := topoNodeDirect
+				currentChoice := "直连"
+				dotColor := blue
+				if isProxy {
+					currentNode = topoNodeProxy
+					currentChoice = "代理"
+					dotColor = teal
+				} else if effectiveTargetID != "" || effectiveTargetName != "" {
+					matchedTarget := false
+					for _, vpn := range graph.VPNs {
+						if (effectiveTargetID != "" && vpn.ID == effectiveTargetID) || (effectiveTargetName != "" && strings.EqualFold(vpn.Name, effectiveTargetName)) {
+							currentNode = vpn.NodeID
+							prefix := "VPN:"
+							dotColor = topoFlowColor("vpn")
+							if vpn.IsProxyTUN {
+								prefix = "代理 TUN:"
+								dotColor = teal
+							}
+							currentChoice = prefix + fallbackText(vpn.DisplayName, vpn.Name)
+							matchedTarget = true
+							break
+						}
+					}
+					if !matchedTarget {
+						for _, nic := range graph.NICs {
+							if (effectiveTargetID != "" && nic.ID == effectiveTargetID) || (effectiveTargetName != "" && strings.EqualFold(nic.Name, effectiveTargetName)) {
+								currentNode = nic.NodeID
+								dotColor = topoFlowColor("direct")
+								currentChoice = "网卡:" + nic.DisplayName
+								break
+							}
+						}
+					}
+				}
+				if a.topo.DrawerGroupTarget != "" && currentNode != a.topo.DrawerGroupTarget {
+					continue
+				}
+				shown++
+				ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
+					ui.Text(c, prog.Process).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(fallbackText(prog.Path, prog.Process))
+					if len(rowTargets) > 1 {
+						sel := currentChoice
+						if ui.Select(c, &sel, rowTargets).Width(116).Shrink(0).Disabled(a.busy).Changed() {
+							switch {
+							case sel == "直连":
+								a.topo.Draft.SetProgramMode(prog.ID, "direct")
+							case sel == "代理":
+								a.topo.Draft.SetProgramMode(prog.ID, "proxy")
+							case strings.HasPrefix(sel, "网卡:"):
+								label := strings.TrimPrefix(sel, "网卡:")
+								for _, nic := range graph.NICs {
+									if nic.DisplayName == label || nic.Name == label {
+										a.topo.Draft.SetProgramTarget(prog.ID, nic.ID, nic.Name)
+										break
+									}
+								}
+							default:
+								label := strings.TrimPrefix(strings.TrimPrefix(sel, "代理 TUN:"), "VPN:")
+								for _, vpn := range graph.VPNs {
+									if fallbackText(vpn.DisplayName, vpn.Name) == label || vpn.Name == label {
+										a.topo.Draft.SetProgramTarget(prog.ID, vpn.ID, vpn.Name)
+										break
+									}
+								}
+							}
+						}
+					} else {
+						ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(blue.Alpha(0.14)).Children(func() {
+							ui.Text(c, "直连").FontSize(fontCaption).TextColor(blue).SingleLine()
+						})
+					}
+					iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
+						a.removeProgramRuleByID(prog.ID)
+					})
 				})
 			}
-			iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
-				a.removeProgramRuleByID(prog.ID)
-			})
+			if shown == 0 {
+				ui.Text(c, "没有匹配的程序规则").FontSize(fontCaption).TextColor(muted)
+			}
 		})
-	}
-	if shown == 0 {
-		ui.Text(c, "没有匹配的程序规则").FontSize(fontCaption).TextColor(muted)
-	}
+	})
 }
 
 func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 	drawerSectionLabel(c, "快速添加域名 / IP / 网段")
-	ui.Column(c).FillWidth().Padding(10).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
-		ui.TextInput(c, &a.topo.QuickRuleInput).Label("目标地址").Placeholder("如 github.com 或 10.80.0.0/16").FillWidth()
+	ui.Column(c).FillWidth().Shrink(0).Padding(10).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
+		ruleInput := ui.TextInput(c, &a.topo.QuickRuleInput).Label("目标地址").Placeholder("如 github.com 或 10.80.0.0/16").FillWidth()
 		targets := []string{"直连"}
 		if graph.ProxyFeatureEnabled {
 			targets = []string{"代理", "直连"}
@@ -268,7 +379,11 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 			targets = append(targets, "网卡:"+nic.DisplayName)
 		}
 		for _, vpn := range graph.VPNs {
-			targets = append(targets, "VPN:"+fallbackText(vpn.DisplayName, vpn.Name))
+			prefix := "VPN:"
+			if vpn.IsProxyTUN {
+				prefix = "代理 TUN:"
+			}
+			targets = append(targets, prefix+fallbackText(vpn.DisplayName, vpn.Name))
 		}
 		modeValid := false
 		for _, item := range targets {
@@ -279,6 +394,9 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 		}
 		if !modeValid {
 			a.topo.QuickRuleMode = targets[0]
+		}
+		if ruleInput.Submitted() && !a.busy && strings.TrimSpace(a.topo.QuickRuleInput) != "" {
+			a.addQuickTopologyRule(graph)
 		}
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Select(c, &a.topo.QuickRuleMode, targets).Label("出口").Grow(1).MinWidth(100)
@@ -303,114 +421,156 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 		emptyState(c, "暂无域名或网段规则", "在上方输入域名、IP 或网段并选择出口")
 		return
 	}
-	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选规则").Placeholder("搜索域名或网段…").FillWidth()
+	ui.TextInput(c, &a.topo.DrawerFilter).Label("筛选规则").Placeholder("搜索域名或网段…").FillWidth().Shrink(0)
 	filter := strings.ToLower(strings.TrimSpace(a.topo.DrawerFilter))
-	shown := 0
 
 	// Build a quick lookup of rule chip -> resolved target node so sub-group filtering matches the canvas 1:1.
 	chipTargetByID := make(map[string]string, len(graph.DomainAndRuleChips))
+	chipDuplicateByID := make(map[string]bool, len(graph.DomainAndRuleChips))
 	for _, ch := range graph.DomainAndRuleChips {
 		chipTargetByID[ch.ID] = ch.TargetNode
+		if ch.Duplicate {
+			chipDuplicateByID[ch.ID] = true
+		}
 	}
 
-	for _, dom := range a.domainRules {
-		dom := dom
-		if filter != "" && !strings.Contains(strings.ToLower(dom.Target), filter) {
-			continue
-		}
-		if a.topo.DrawerGroupTarget != "" && chipTargetByID[dom.ID] != a.topo.DrawerGroupTarget {
-			continue
-		}
-		shown++
-		effectiveMode := dom.Mode
-		if ov, ok := a.topo.Draft.DomainModes[dom.ID]; ok {
-			effectiveMode = ov
-		}
-		isProxy := effectiveMode == "proxy"
-		ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
-			dotColor := blue
-			if isProxy {
-				dotColor = teal
-			}
-			ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
-			ui.Text(c, dom.Target).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(dom.Target)
-			if graph.ProxyFeatureEnabled {
-				label, next := "直连", "proxy"
-				if isProxy {
-					label, next = "代理", "direct"
+	ui.Scroll(c).FillWidth().Grow(1).MinHeight(0).Label("域名与网段列表").Children(func() {
+		ui.Column(c).FillWidth().Gap(6).Padding(0, 2, 4, 0).Children(func() {
+			shown := 0
+			for _, dom := range a.domainRules {
+				dom := dom
+				if filter != "" && !strings.Contains(strings.ToLower(dom.Target), filter) {
+					continue
 				}
-				btn := ui.Button(c, label).Height(24).Radius(6).Shrink(0).Disabled(a.busy)
-				if isProxy {
-					btn.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.4)).TextColor(teal)
-				} else {
-					btn.Background(blue.Alpha(0.16)).Border(1, blue.Alpha(0.4)).TextColor(blue)
+				if a.topo.DrawerGroupTarget != "" && chipTargetByID[dom.ID] != a.topo.DrawerGroupTarget {
+					continue
 				}
-				btn.OnClick(func() {
-					a.topo.Draft.SetDomainMode(dom.ID, next)
-				})
-			} else {
-				ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(blue.Alpha(0.14)).Children(func() {
-					ui.Text(c, "直连").FontSize(fontCaption).TextColor(blue).SingleLine()
+				shown++
+				effectiveMode := dom.Mode
+				if ov, ok := a.topo.Draft.DomainModes[dom.ID]; ok {
+					effectiveMode = ov
+				}
+				isProxy := effectiveMode == "proxy"
+				ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
+					dotColor := blue
+					if isProxy {
+						dotColor = teal
+					}
+					ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
+					ui.Text(c, dom.Target).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(dom.Target)
+					if chipDuplicateByID[dom.ID] {
+						ui.Row(c).Shrink(0).Padding(1, 5).Radius(5).Background(warning.Alpha(0.16)).Border(1, warning.Alpha(0.45)).Tooltip("该域名已在访问规则中绑定，此条规则重复").Children(func() {
+							ui.Text(c, "重复").FontSize(fontCaption).TextColor(warning).SingleLine()
+						})
+					}
+					if graph.ProxyFeatureEnabled {
+						label, next := "直连", "proxy"
+						if isProxy {
+							label, next = "代理", "direct"
+						}
+						btn := ui.Button(c, label).Height(24).Radius(6).Shrink(0).Disabled(a.busy)
+						if isProxy {
+							btn.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.4)).TextColor(teal)
+						} else {
+							btn.Background(blue.Alpha(0.16)).Border(1, blue.Alpha(0.4)).TextColor(blue)
+						}
+						btn.OnClick(func() {
+							a.topo.Draft.SetDomainMode(dom.ID, next)
+						})
+					} else {
+						ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(blue.Alpha(0.14)).Children(func() {
+							ui.Text(c, "直连").FontSize(fontCaption).TextColor(blue).SingleLine()
+						})
+					}
+					iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
+						a.removeDomainRuleByID(dom.ID)
+					})
 				})
 			}
-			iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
-				a.removeDomainRuleByID(dom.ID)
-			})
-		})
-	}
 
-	for _, rr := range a.routeRules {
-		rr := rr
-		if rr.BuiltIn {
-			continue
-		}
-		if filter != "" && !strings.Contains(strings.ToLower(rr.Match+rr.TargetName), filter) {
-			continue
-		}
-		if a.topo.DrawerGroupTarget != "" && chipTargetByID[rr.ID] != a.topo.DrawerGroupTarget {
-			continue
-		}
-		shown++
-		targetID := rr.TargetID
-		targetName := rr.TargetName
-		if ov, ok := a.topo.Draft.RouteRuleTargets[rr.ID]; ok {
-			targetID = ov.ID
-			targetName = ov.Name
-		}
-		dotCol := topoFlowColor("direct")
-		if strings.HasPrefix(chipTargetByID[rr.ID], topoNodeVPNPref) {
-			dotCol = topoFlowColor("vpn")
-		}
-		ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-			ui.Text(c, rr.Match).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(rr.Match)
-			ui.Text(c, a.topologyAdapterLabelByID(targetID, fallbackText(targetName, "主线路"))).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
-			iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
-				a.removeRouteRuleByID(rr.ID)
-			})
+			for _, rr := range a.routeRules {
+				rr := rr
+				if rr.BuiltIn {
+					continue
+				}
+				if filter != "" && !strings.Contains(strings.ToLower(rr.Match+rr.TargetName), filter) {
+					continue
+				}
+				if a.topo.DrawerGroupTarget != "" && chipTargetByID[rr.ID] != a.topo.DrawerGroupTarget {
+					continue
+				}
+				shown++
+				targetID := rr.TargetID
+				targetName := rr.TargetName
+				if ov, ok := a.topo.Draft.RouteRuleTargets[rr.ID]; ok {
+					targetID = ov.ID
+					targetName = ov.Name
+				}
+				dotCol := topoFlowColor("direct")
+				if strings.HasPrefix(chipTargetByID[rr.ID], topoNodeVPNPref) {
+					dotCol = topoFlowColor("vpn")
+				}
+				ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+					ui.Text(c, rr.Match).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Tooltip(rr.Match)
+					ui.Text(c, a.topologyAdapterLabelByID(targetID, fallbackText(targetName, "主线路"))).FontSize(fontCaption).TextColor(muted).SingleLine().Shrink(0)
+					iconButton(c, iconClose, "删除规则").Disabled(a.busy).OnClick(func() {
+						a.removeRouteRuleByID(rr.ID)
+					})
+				})
+			}
+			if shown == 0 {
+				ui.Text(c, "没有匹配的域名或网段规则").FontSize(fontCaption).TextColor(muted)
+			}
 		})
-	}
-	if shown == 0 {
-		ui.Text(c, "没有匹配的域名或网段规则").FontSize(fontCaption).TextColor(muted)
-	}
+	})
 }
 
 func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
-	enabled := !a.proxyCoreDisabled
-	if a.topo.Draft.ProxyCoreDisabled != nil {
-		enabled = !*a.topo.Draft.ProxyCoreDisabled
+	gwOn := !a.proxyCoreDisabled && a.gatewayEnabled
+	if ui.Checkbox(c, &gwOn, "启用透明网关分流").Tooltip("以更高优先级接管分流，不修改代理软件配置").Disabled(a.busy).Changed() {
+		a.setGatewayEnabled(gwOn)
 	}
-	if ui.Checkbox(c, &enabled, "启用代理内核联动（兼容开源 Mihomo 内核）").Disabled(a.busy).Changed() {
-		a.topo.Draft.SetProxyCoreDisabled(!enabled)
+	if gwOn || graph.GatewayRunning {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
+			ui.TextInput(c, &a.gatewayUpstreamProxy).
+				Label("上游代理地址").
+				Placeholder("留空自动走代理 TUN 网卡，如 127.0.0.1:7890 或 http://127.0.0.1:10809").
+				Grow(1).MinWidth(0)
+			ui.Button(c, "保存").Height(32).Padding(0, 12).Radius(8).Shrink(0).Disabled(a.busy).OnClick(func() {
+				a.saveGatewayUpstreamProxy(a.gatewayUpstreamProxy)
+			})
+		})
 	}
+	if graph.GatewayRunning {
+		st := graph.GatewayStats
+		drawerSectionLabel(c, "透明网关状态")
+		ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(10).Background(raised).Border(1, line).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "接管状态").FontSize(fontCaption).TextColor(muted).Width(84).Shrink(0)
+				ui.Row(c).Shrink(0).Padding(2, 7).Radius(5).Background(teal.Alpha(0.15)).Children(func() {
+					ui.Text(c, "运行中").FontSize(fontCaption).Bold().TextColor(teal).SingleLine()
+				})
+			})
+			drawerKV(c, "虚拟网卡", fmt.Sprintf("%s (%s)", fallbackText(st.AdapterName, "NetRouter"), st.TunnelIP))
+			nrptText := "未启用"
+			if st.NRPTActive {
+				nrptText = "已生效 (127.0.0.53)"
+			}
+			drawerKV(c, "系统 DNS", nrptText)
+			drawerKV(c, "上游代理", fallbackText(st.UpstreamProxy, "未检测到（当前直连/VPN）"))
+			drawerKV(c, "实时统计", fmt.Sprintf("直连 %d · VPN %d · 代理 %d · DNS %d", st.TotalDirect, st.TotalVPN, st.TotalProxy, st.TotalDNS))
+		})
+	}
+
 	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 		activeName := resolveActiveProxyDisplayName(a.appSettings, a.envProbe.ExecutablePath)
-		hint := "未选定开源代理客户端"
+		hint := "未检测到本地代理客户端"
 		if activeName != "" {
 			hint = "当前识别：" + activeName
 		}
 		ui.Text(c, hint).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-		ui.Button(c, "开源代理管理").Height(26).Padding(0, 10).Radius(7).Shrink(0).OnClick(func() {
+		ui.Button(c, "透明网关设置").Height(26).Padding(0, 10).Radius(7).Shrink(0).OnClick(func() {
 			a.topo.DrawerOpen = false
 			a.settingsTab = settingsTabProxy
 			a.switchPage(pageSettings)
@@ -421,7 +581,7 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		pinnedUplink := a.manualSingleNIC || (a.scheme != nil && !a.scheme.AutoAdaptNICs && len(a.scheme.DefaultEgress) > 0 && graph.ProxyUplinkNICID != "")
 		autoActive := a.topo.Draft.ProxyUplinkNICID == "auto" || (a.topo.Draft.ProxyUplinkNICID == "" && !pinnedUplink)
-		btnAuto := ui.Button(c, "自动（优先备选网卡，单卡或异常自动切主线路）").FillWidth().Height(32).Radius(8).Disabled(a.busy)
+		btnAuto := ui.Button(c, "自动选择（优先备选网卡）").Tooltip("双网卡时自动走备选网卡，单卡或异常自动切回主线路").FillWidth().Height(32).Radius(8).Disabled(a.busy)
 		if autoActive {
 			btnAuto.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
 		}
@@ -440,32 +600,6 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 			})
 		}
 	})
-
-	drawerSectionLabel(c, "订阅源")
-	ui.Column(c).FillWidth().Padding(10).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
-		if len(a.subscriptions) == 0 {
-			ui.Text(c, "尚未配置订阅源").FontSize(fontSmall).TextColor(muted)
-		} else {
-			for _, sub := range a.subscriptions {
-				status := "已启用"
-				col := teal
-				if !sub.Enabled {
-					status, col = "已停用", muted
-				}
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, fallbackText(sub.Name, "订阅源")).FontSize(fontSmall).Bold().Grow(1).MinWidth(0).SingleLine()
-					ui.Text(c, status).FontSize(fontCaption).TextColor(col).Shrink(0)
-				})
-			}
-		}
-		ui.Row(c).FillWidth().Gap(8).Children(func() {
-			ui.Button(c, "刷新订阅").Grow(1).Height(30).Radius(8).Disabled(a.busy).OnClick(a.generateProfileNow)
-			ui.Button(c, "管理订阅").Grow(1).Height(30).Radius(8).OnClick(func() {
-				a.settingsTab = settingsTabProxy
-				a.switchPage(pageSettings)
-			})
-		})
-	})
 }
 
 func (a *App) drawerDirectNode(c *ui.Context, graph FlowGraph) {
@@ -476,7 +610,11 @@ func (a *App) drawerDirectNode(c *ui.Context, graph FlowGraph) {
 		drawerKV(c, "故障切换", map[bool]string{true: "自动顺延", false: "已关闭"}[a.autoFallback])
 		if graph.ProxyFeatureEnabled {
 			drawerKV(c, "IPv6 保护", fallbackText(a.ipv6GuardStatus, "已启用"))
-			drawerKV(c, "受管 DNS", map[bool]string{true: "已启用", false: "已关闭"}[a.managedDNS])
+			dnsState := "未启用"
+			if graph.GatewayRunning && graph.GatewayStats.NRPTActive {
+				dnsState = "NRPT 已生效 (127.0.0.53)"
+			}
+			drawerKV(c, "透明网关 DNS", dnsState)
 		}
 	})
 	ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -565,18 +703,28 @@ func (a *App) drawerVPNNode(c *ui.Context, graph FlowGraph, vpnID string) {
 		})
 	}
 	var assigned []FlowChip
+	for _, grp := range graph.ProgramGroups {
+		if grp.TargetNode == found.NodeID {
+			assigned = append(assigned, grp.Chips...)
+			break
+		}
+	}
 	for _, grp := range graph.RuleGroups {
 		if grp.TargetNode == found.NodeID {
-			assigned = grp.Chips
+			assigned = append(assigned, grp.Chips...)
 			break
 		}
 	}
 	if len(assigned) > 0 {
-		drawerSectionLabel(c, fmt.Sprintf("指定走此隧道的自定义规则 (%d)", len(assigned)))
+		drawerSectionLabel(c, fmt.Sprintf("指定走此出口的规则 (%d)", len(assigned)))
+		accent := topoFlowColor("vpn")
+		if found.IsProxyTUN {
+			accent = teal
+		}
 		ui.Column(c).FillWidth().Gap(5).Children(func() {
 			for _, ch := range assigned {
-				ui.Row(c).FillWidth().Padding(6, 10).Gap(6).Radius(8).Background(raised).Border(1, topoFlowColor("vpn").Alpha(0.32)).AlignItems(ui.Center).Children(func() {
-					ui.Box(c).Size(6, 6).Radius(3).Background(topoFlowColor("vpn")).Shrink(0)
+				ui.Row(c).FillWidth().Padding(6, 10).Gap(6).Radius(8).Background(raised).Border(1, accent.Alpha(0.32)).AlignItems(ui.Center).Children(func() {
+					ui.Box(c).Size(6, 6).Radius(3).Background(accent).Shrink(0)
 					ui.Text(c, ch.Label).FontSize(fontSmall).Grow(1).MinWidth(0).SingleLine().Selectable().Tooltip(ch.Label)
 				})
 			}
@@ -585,7 +733,7 @@ func (a *App) drawerVPNNode(c *ui.Context, graph FlowGraph, vpnID string) {
 }
 
 func (a *App) drawerGroupFilterPill(c *ui.Context) {
-	ui.Row(c).FillWidth().Padding(6, 10).Gap(8).Radius(8).
+	ui.Row(c).FillWidth().Shrink(0).Padding(6, 10).Gap(8).Radius(8).
 		Background(teal.Alpha(0.10)).Border(1, teal.Alpha(0.32)).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, "仅看去向："+fallbackText(a.topo.DrawerGroupLabel, a.topo.DrawerGroupTarget)).FontSize(fontCaption).TextColor(teal).Grow(1).MinWidth(0).SingleLine()
 		ui.Button(c, "显示全部").Height(22).Radius(6).Shrink(0).OnClick(func() {
@@ -687,17 +835,40 @@ func (a *App) addTopologyProgramRule(graph FlowGraph) {
 	if a.busy {
 		return
 	}
-	mode := a.programMode
-	if !graph.ProxyFeatureEnabled || mode == "" {
-		mode = "direct"
+	mode := "direct"
+	targetID, targetName := "", ""
+	chosen := strings.TrimSpace(a.topo.QuickProgTarget)
+	switch {
+	case chosen == "代理" && graph.ProxyFeatureEnabled:
+		mode = "proxy"
+	case strings.HasPrefix(chosen, "代理 TUN:") || strings.HasPrefix(chosen, "VPN:"):
+		label := strings.TrimPrefix(strings.TrimPrefix(chosen, "代理 TUN:"), "VPN:")
+		for _, vpn := range graph.VPNs {
+			if fallbackText(vpn.DisplayName, vpn.Name) == label || vpn.Name == label {
+				targetID, targetName = vpn.ID, vpn.Name
+				break
+			}
+		}
+	case strings.HasPrefix(chosen, "网卡:"):
+		label := strings.TrimPrefix(chosen, "网卡:")
+		for _, nic := range graph.NICs {
+			if nic.DisplayName == label || nic.Name == label {
+				targetID, targetName = nic.ID, nic.Name
+				break
+			}
+		}
+	default:
+		if graph.ProxyFeatureEnabled && a.programMode == "proxy" && chosen == "" {
+			mode = "proxy"
+		}
 	}
 	group := a.programProxyGroup
 	if mode == "proxy" && strings.TrimSpace(group) == "" {
-		group = a.defaultProxyGroup
+		group = fallbackText(a.defaultProxyGroup, "PROXY")
 	}
 	rule := ProgramRule{
 		Process: a.programProcess, Path: a.programPath, SHA256: a.programSHA256, Publisher: a.programPublisher,
-		Mode: mode, ProxyGroup: group, Enabled: true,
+		Mode: mode, ProxyGroup: group, TargetID: targetID, TargetName: targetName, Enabled: true,
 	}
 	normalized, err := normalizeProgramRules([]ProgramRule{rule})
 	if err != nil {
@@ -825,8 +996,8 @@ func (a *App) addQuickTopologyRule(graph FlowGraph) {
 				break
 			}
 		}
-	} else if strings.HasPrefix(target, "VPN:") {
-		display := strings.TrimPrefix(target, "VPN:")
+	} else if strings.HasPrefix(target, "VPN:") || strings.HasPrefix(target, "代理 TUN:") {
+		display := strings.TrimPrefix(strings.TrimPrefix(target, "代理 TUN:"), "VPN:")
 		for _, vpn := range graph.VPNs {
 			if fallbackText(vpn.DisplayName, vpn.Name) == display || vpn.Name == display {
 				targetID, targetName = vpn.ID, vpn.Name
@@ -849,9 +1020,17 @@ func (a *App) addQuickTopologyRule(graph FlowGraph) {
 		return
 	}
 
+	var existingRouteID, existingRouteCreatedAt string
+	for _, rr := range a.routeRules {
+		if !rr.BuiltIn && domainOrIPMatchesTarget(rr.Match, raw, isIPOrCIDR) {
+			existingRouteID = rr.ID
+			existingRouteCreatedAt = rr.CreatedAt
+			break
+		}
+	}
 	updatedRules, err := a.ruleStore.Upsert(RouteRule{
-		Match: raw, TargetID: targetID, TargetName: targetName,
-		DNS: a.ruleDNS, Enabled: true,
+		ID: existingRouteID, Match: raw, TargetID: targetID, TargetName: targetName,
+		DNS: a.ruleDNS, Enabled: true, CreatedAt: existingRouteCreatedAt,
 	})
 	if err != nil {
 		a.ruleFormError = "添加访问规则失败：" + err.Error()
@@ -890,6 +1069,7 @@ func (a *App) removeProgramRuleByID(id string) {
 	}
 	a.programs = next
 	delete(a.topo.Draft.ProgramModes, id)
+	delete(a.topo.Draft.ProgramTargets, id)
 	a.topo.Draft.Revision++
 	a.topo.rulesRev++
 	a.status = "已删除程序规则"
@@ -920,6 +1100,7 @@ func (a *App) removeDomainRuleByID(id string) {
 	}
 	a.domainRules = next
 	delete(a.topo.Draft.DomainModes, id)
+	delete(a.topo.Draft.DomainTargets, id)
 	a.topo.Draft.Revision++
 	a.topo.rulesRev++
 	a.status = "已删除域名规则"

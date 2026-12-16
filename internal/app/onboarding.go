@@ -275,6 +275,9 @@ func (a *App) completeOnboardingWizard() {
 	run := func() {
 		savedSettings, err := a.appSettingsStore.Update(func(s *AppSettings) error {
 			s.ProxyCoreDisabled = !useProxy
+			s.GatewayEnabled = useProxy
+			s.AutoUpdateSubscription = false
+			s.ManagedDNS.Enabled = false
 			if !useProxy {
 				s.AutoStartFlClash = false
 			}
@@ -784,28 +787,28 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 }
 
 func (a *App) onboardingStepModeBody(c *ui.Context) {
-	cardIcon(c, iconSliders, "选择适合你的工作模式", "Net Router 是通用本地网络路由软件，不强制依赖任何代理或订阅，随时可在设置中切换。", func() {
+	cardIcon(c, iconSliders, "选择适合你的工作模式", "Net Router 不修改外部代理软件配置，支持纯路由模式或高优先级透明网关分流。", func() {
 		a.onboardingModeOptionCard(
 			c,
 			!a.onboarding.UseProxy,
-			"通用网络路由（推荐）",
-			"不依赖代理与订阅",
+			"通用网络路由",
+			"不依赖代理软件",
 			teal,
-			"专注管理本机多网卡主备优先级、故障自动切换、按域名/IP/网段指定出口以及与 VPN 共存。界面清爽，开箱即用。",
+			"专注管理本机多网卡主备优先级、故障自动切换、按域名/IP/网段指定出口以及与 VPN 共存。",
 			func() { a.onboarding.UseProxy = false },
 		)
-		proxyHint := "可选扩展 · 日后可在「设置 → 代理与订阅」随时开启"
+		proxyHint := "推荐 · 允许代理软件保持 TUN 开启"
 		proxyColor := blue
 		if a.envProbe.ExecutablePath != "" || a.envProbe.ControllerOK {
-			proxyHint = "检测到本机已安装代理程序，可按需开启联动"
+			proxyHint = "检测到本机已安装代理程序 · 零侵入透明接管"
 		}
 		a.onboardingModeOptionCard(
 			c,
 			a.onboarding.UseProxy,
-			"通用路由 + 本地代理内核联动（可选）",
+			"通用路由 + 高优先级透明网关分流",
 			proxyHint,
 			proxyColor,
-			"在通用网络路由的基础上，额外联动本机 Clash / Mihomo 类代理内核，支持按程序与域名智能分流及多订阅管理。",
+			"独立虚拟网卡与内置真实 IP DNS（NRPT）优先于代理 TUN 接管流量，按程序/域名/VPN 分流后将代理流量转给本机代理软件，无需修改代理配置。",
 			func() { a.onboarding.UseProxy = true },
 		)
 	})
@@ -870,9 +873,9 @@ func (a *App) onboardingStepStartupBody(c *ui.Context) {
 		if len(backups) > 0 {
 			backupText = strings.Join(backups, " → ")
 		}
-		modeText := "通用网络路由（不依赖代理与订阅）"
+		modeText := "通用网络路由"
 		if a.onboarding.UseProxy {
-			modeText = "通用路由 + 本地代理内核联动"
+			modeText = "通用路由 + 高优先级透明网关分流"
 		}
 		var startupFlags []string
 		if a.onboarding.StartOnLogin {

@@ -18,6 +18,28 @@ type SimulationResult struct {
 	Adapter    string
 	Note       string
 	Steps      []string
+
+	// Live probe fields populated by TraceLiveRouting to reflect real OS/DNS/proxy state.
+	LiveChecked      bool
+	ExpectedLine     string
+	ExpectedAdapter  string
+	ExpectedMatched  string
+	ResolvedIPs      []string
+	ResolvedFakeIP   bool
+	ManagedDNSIPs    []string
+	DNSError         string
+	OSRoutePrefix    string
+	OSRouteNextHop   string
+	OSRouteAdapter   string
+	ProxyChecked     bool
+	ProxySynced      bool
+	ProxyLiveMatched string
+	ProxyLiveLine    string
+	ProxyLiveAdapter string
+	ProxySyncIssue   string
+	Diverged         bool
+	DivergeReason    string
+	DuplicateRule    string
 }
 
 func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, rawInput, requestedKind string) SimulationResult {
@@ -176,9 +198,13 @@ func simulateProcess(result *SimulationResult, dataRoot, input string) {
 
 func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, input string) {
 	domain := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimPrefix(input, "*."), "."), "."))
+	var matchedDomainRule *DomainRule
+	matchedDomainLen := -1
+	var matchedDirectDomain string
 	if !settings.ProxyCoreDisabled {
 		policy, _ := (RoutingPolicyStore{Root: dataRoot}).Load()
-		for _, rule := range policy.DomainRules {
+		for i := range policy.DomainRules {
+			rule := policy.DomainRules[i]
 			if !rule.Enabled || rule.Kind != "domain" {
 				continue
 			}
@@ -187,41 +213,101 @@ func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopSch
 			if domain != target && !strings.HasSuffix(domain, "."+target) {
 				continue
 			}
-			result.Matched = "DOMAIN-SUFFIX," + rule.Target
-			result.Line = "直连"
-			if rule.Mode == "proxy" {
-				result.Line = "代理内核"
-				result.ProxyGroup = rule.ProxyGroup
-				if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
-					result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
-				}
+			if len(target) > matchedDomainLen {
+				r := rule
+				matchedDomainRule = &r
+				matchedDomainLen = len(target)
 			}
-			return
 		}
-		for _, rule := range policy.DirectDomains {
-			if matchesDomain(domain, rule) {
-				result.Matched = "DOMAIN-SUFFIX," + rule + ",DIRECT"
-				result.Line = "直连"
-				return
+		if matchedDomainRule == nil {
+			for _, rule := range policy.DirectDomains {
+				if matchesDomain(domain, rule) && len(rule) > len(matchedDirectDomain) {
+					matchedDirectDomain = rule
+				}
 			}
 		}
 	}
+
 	rules, rulesErr := (RouteRuleStore{Root: dataRoot}).Load()
 	if rulesErr != nil {
 		result.Steps = append(result.Steps, "读取访问规则失败："+rulesErr.Error())
 	}
-	for _, rule := range rules {
+	var matchedRouteRule *RouteRule
+	matchedRouteLen := -1
+	for i := range rules {
+		rule := rules[i]
 		if !rule.Enabled || rule.Kind != "domain" || !matchesDomain(domain, rule.Match) {
 			continue
 		}
-		if _, err := snapshot.Adapter(rule.TargetID); err != nil {
-			continue
+		if len(rule.Match) > matchedRouteLen {
+			r := rule
+			matchedRouteRule = &r
+			matchedRouteLen = len(rule.Match)
 		}
-		result.Matched = "访问规则：" + rule.Match
-		result.Line = "直连"
-		result.Adapter = rule.TargetName
+	}
+
+	// Proxy domain rules are emitted ahead of RouteRule DIRECT guards in the
+	// generated profile, so a proxy domain rule takes precedence over RouteRule.
+	if matchedDomainRule != nil && matchedDomainRule.Mode == "proxy" {
+		result.Matched = "DOMAIN-SUFFIX," + matchedDomainRule.Target
+		result.Line = "代理内核"
+		result.ProxyGroup = matchedDomainRule.ProxyGroup
+		if !runtimeHasProxyGroup(dataRoot, matchedDomainRule.ProxyGroup) {
+			result.Note = "代理组 " + matchedDomainRule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+		}
+		if matchedRouteRule != nil {
+			result.DuplicateRule = fmt.Sprintf("同时存在「%s」访问规则，当前被代理规则覆盖", fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID))
+		}
 		return
 	}
+
+	// Specific adapter/VPN RouteRules install /32 host routes via Managed DNS,
+	// so they take precedence over generic direct domain rules.
+	if matchedRouteRule != nil {
+		if matchedDomainRule != nil {
+			result.DuplicateRule = fmt.Sprintf("「系统直连」存在重复规则（%s），实际由 %s 访问规则生效", matchedDomainRule.Target, fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID))
+		} else if matchedDirectDomain != "" {
+			result.DuplicateRule = fmt.Sprintf("「系统直连」存在重复规则（%s），实际由 %s 访问规则生效", matchedDirectDomain, fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID))
+		}
+		adapter, online := resolveRouteRuleAdapter(snapshot, *matchedRouteRule)
+		result.Matched = "访问规则：" + matchedRouteRule.Match
+		if online {
+			result.Line = "直连"
+			result.Adapter = adapter.Name
+		} else {
+			result.Line = "目标离线"
+			result.Adapter = fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID)
+			result.Note = fmt.Sprintf("访问规则绑定的网卡/隧道 %s 当前未在线", result.Adapter)
+		}
+		return
+	}
+
+	if matchedDomainRule != nil {
+		result.Matched = "DOMAIN-SUFFIX," + matchedDomainRule.Target
+		result.Line = "直连"
+		return
+	}
+	if matchedDirectDomain != "" {
+		result.Matched = "DOMAIN-SUFFIX," + matchedDirectDomain + ",DIRECT"
+		result.Line = "直连"
+		return
+	}
+}
+
+func resolveRouteRuleAdapter(snapshot network.Snapshot, rule RouteRule) (network.Adapter, bool) {
+	if rule.TargetID != "" {
+		if ad, err := snapshot.Adapter(rule.TargetID); err == nil {
+			return ad, ad.Up
+		}
+	}
+	if strings.TrimSpace(rule.TargetName) != "" {
+		for _, ad := range snapshot.Adapters {
+			if strings.EqualFold(ad.Name, rule.TargetName) {
+				return ad, ad.Up
+			}
+		}
+	}
+	return network.Adapter{}, false
 }
 
 func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, settings AppSettings, input string) {
@@ -234,9 +320,12 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 			return
 		}
 	}
+	var matchedDomainRule *DomainRule
+	matchedDomainBits := -1
 	if !settings.ProxyCoreDisabled {
 		policy, _ := (RoutingPolicyStore{Root: dataRoot}).Load()
-		for _, rule := range policy.DomainRules {
+		for i := range policy.DomainRules {
+			rule := policy.DomainRules[i]
 			if !rule.Enabled || rule.Kind != "ip" {
 				continue
 			}
@@ -244,23 +333,22 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 			if parseErr != nil || !prefix.Contains(address) {
 				continue
 			}
-			result.Matched = "IP-CIDR," + rule.Target
-			result.Line = "直连"
-			if rule.Mode == "proxy" {
-				result.Line = "代理内核"
-				result.ProxyGroup = rule.ProxyGroup
-				if !runtimeHasProxyGroup(dataRoot, rule.ProxyGroup) {
-					result.Note = "代理组 " + rule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
-				}
+			if prefix.Bits() > matchedDomainBits {
+				r := rule
+				matchedDomainRule = &r
+				matchedDomainBits = prefix.Bits()
 			}
-			return
 		}
 	}
+
 	rules, rulesErr := (RouteRuleStore{Root: dataRoot}).Load()
 	if rulesErr != nil {
 		result.Steps = append(result.Steps, "读取访问规则失败："+rulesErr.Error())
 	}
-	for _, rule := range rules {
+	var matchedRouteRule *RouteRule
+	matchedRouteBits := -1
+	for i := range rules {
+		rule := rules[i]
 		if !rule.Enabled || rule.Kind != "ip" {
 			continue
 		}
@@ -268,9 +356,47 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 		if parseErr != nil || !prefix.Contains(address) {
 			continue
 		}
-		result.Matched = "访问规则：" + rule.Match
+		if prefix.Bits() > matchedRouteBits {
+			r := rule
+			matchedRouteRule = &r
+			matchedRouteBits = prefix.Bits()
+		}
+	}
+
+	if matchedRouteRule != nil && (matchedDomainRule == nil || matchedRouteBits > matchedDomainBits || (matchedRouteBits == matchedDomainBits && matchedDomainRule.Mode != "proxy")) {
+		if matchedDomainRule != nil && matchedRouteBits == matchedDomainBits {
+			result.DuplicateRule = fmt.Sprintf("「系统直连」存在相同网段规则（%s），实际由 %s 生效", matchedDomainRule.Target, fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID))
+		}
+		adapter, online := resolveRouteRuleAdapter(snapshot, *matchedRouteRule)
+		result.Matched = "访问规则：" + matchedRouteRule.Match
+		if online {
+			result.Line = "直连"
+			result.Adapter = adapter.Name
+		} else {
+			result.Line = "目标离线"
+			result.Adapter = fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID)
+			result.Note = fmt.Sprintf("访问规则绑定的网卡/隧道 %s 当前未在线", result.Adapter)
+		}
+		return
+	}
+
+	if matchedDomainRule != nil {
+		result.Matched = "IP-CIDR," + matchedDomainRule.Target
 		result.Line = "直连"
-		result.Adapter = rule.TargetName
+		if matchedDomainRule.Mode == "proxy" {
+			result.Line = "代理内核"
+			result.ProxyGroup = matchedDomainRule.ProxyGroup
+			if !runtimeHasProxyGroup(dataRoot, matchedDomainRule.ProxyGroup) {
+				result.Note = "代理组 " + matchedDomainRule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+			}
+		}
+		return
+	}
+
+	if best, ok := lookupBestOSRoute(snapshot, address); ok && best.PrefixBits > 0 && !isProxyTunnelAdapter(snapshot, best.InterfaceID, dataRoot) && !isNetRouterGatewayAdapterID(snapshot, best.InterfaceID) {
+		result.Matched = "系统路由：" + best.Prefix
+		result.Line = "直连"
+		result.Adapter = best.AdapterName
 		return
 	}
 	if address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() {
@@ -284,12 +410,22 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 	}
 }
 
+func isNetRouterGatewayAdapterID(snapshot network.Snapshot, id string) bool {
+	if ad, err := snapshot.Adapter(id); err == nil {
+		return isAnyNetRouterGatewayAdapter(ad)
+	}
+	return false
+}
+
 func matchesDomain(domain, target string) bool {
 	target = strings.ToLower(strings.Trim(strings.TrimPrefix(target, "."), "."))
 	return target != "" && (domain == target || strings.HasSuffix(domain, "."+target))
 }
 
 func simulationSummary(result SimulationResult) string {
+	if result.LiveChecked && result.Diverged {
+		return fmt.Sprintf("实测异常：%s → %s（预期：%s）", result.Input, fallbackText(result.Line, "未知"), fallbackText(result.ExpectedAdapter, fallbackText(result.ExpectedLine, "直连")))
+	}
 	if result.Matched == "" {
 		return "未命中任何规则"
 	}
@@ -300,8 +436,7 @@ func simulationSummary(result SimulationResult) string {
 	return fmt.Sprintf("%s → %s（%s）", result.Matched, line, result.Kind)
 }
 
-// runSimulation 在后台读取快照并计算。判定当前线路可能探测 FlClash 控制
-// 服务（最长 4 秒），不能在界面线程同步执行。
+// runSimulation 在后台执行真实流向探测（DNS + 系统路由表 + 代理内核实时状态）。
 func (a *App) runSimulation() {
 	input := strings.TrimSpace(a.simulationInput)
 	if input == "" {
@@ -324,7 +459,7 @@ func (a *App) runSimulation() {
 	}
 	kind := a.simulationKind
 	a.simulationRunning = true
-	a.status = "正在模拟规则…"
+	a.status = "正在实测真实流向…"
 	go func() {
 		snapshot, snapshotErr := a.engine.Net.Snapshot()
 		if snapshotErr != nil {
@@ -334,7 +469,7 @@ func (a *App) runSimulation() {
 			})
 			return
 		}
-		result := SimulateRouting(a.engine.Store.Root, saved, snapshot, input, kind)
+		result := TraceLiveRouting(a.engine.Store.Root, saved, snapshot, input, kind)
 		a.postUI(func() {
 			a.simulationRunning = false
 			a.simulationResult = result

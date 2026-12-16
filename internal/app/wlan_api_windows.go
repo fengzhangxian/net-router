@@ -5,6 +5,8 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"net-router/internal/network"
+	"sort"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -257,6 +259,66 @@ func wlanSavedProfileName(interfaceGUID, ssid string) (string, bool) {
 	}
 	defer procWlanCloseHandle.Call(uintptr(handle), 0)
 	return wlanProfileNameFor(handle, guid, ssid)
+}
+
+// listSavedWifiProfiles enumerates saved Windows wireless profiles across Wi-Fi
+// adapters in <1ms using native WlanGetProfileList (zero subprocesses).
+func listSavedWifiProfiles(snapshot network.Snapshot) []string {
+	for _, proc := range []*windows.LazyProc{procWlanOpenHandle, procWlanCloseHandle, procWlanGetProfileList, procWlanFreeMemory} {
+		if err := proc.Find(); err != nil {
+			return nil
+		}
+	}
+	var negotiated uint32
+	var handle windows.Handle
+	result, _, _ := procWlanOpenHandle.Call(
+		uintptr(wlanClientVersion2), 0,
+		uintptr(unsafe.Pointer(&negotiated)), uintptr(unsafe.Pointer(&handle)),
+	)
+	if result != 0 {
+		return nil
+	}
+	defer procWlanCloseHandle.Call(uintptr(handle), 0)
+
+	seen := make(map[string]struct{}, 16)
+	var out []string
+	for _, ad := range snapshot.Adapters {
+		if ad.Kind != "Wi-Fi" {
+			continue
+		}
+		guid, err := parseWindowsGUID(ad.ID)
+		if err != nil {
+			continue
+		}
+		var list *wlanProfileInfoList
+		res, _, _ := procWlanGetProfileList.Call(
+			uintptr(handle),
+			uintptr(unsafe.Pointer(&guid)),
+			0,
+			uintptr(unsafe.Pointer(&list)),
+		)
+		if res != 0 || list == nil {
+			continue
+		}
+		base := unsafe.Pointer(&list.ProfileInfo[0])
+		size := unsafe.Sizeof(wlanProfileInfo{})
+		for idx := uint32(0); idx < list.NumberOfItems; idx++ {
+			info := (*wlanProfileInfo)(unsafe.Add(base, uintptr(idx)*size))
+			name := strings.TrimSpace(windows.UTF16ToString(info.ProfileName[:]))
+			if name == "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, name)
+		}
+		procWlanFreeMemory.Call(uintptr(unsafe.Pointer(list)))
+	}
+	sort.Strings(out)
+	return out
 }
 
 func parseWindowsGUID(text string) ([16]byte, error) {

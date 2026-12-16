@@ -12,6 +12,8 @@
 /internal/**
 !/internal/**/
 !/internal/**/*.go
+!/internal/gateway/embed/
+!/internal/gateway/embed/wintun_amd64.dll
 !/docs/
 /docs/*
 !/docs/architecture.md

@@ -187,6 +187,7 @@ func applyFlClashRuntimeWithForce(runtimeProfile string, forceReloadRequest bool
 }
 
 func applyFlClashRuntimeWithDNSMode(runtimeProfile string, forceReloadRequest, deferSystemDNS bool) error {
+	defer invalidateProxyEnvProbeCache()
 	raw, err := os.ReadFile(runtimeProfile)
 	if err != nil {
 		return fmt.Errorf("读取 FlClash 运行配置失败：%w", err)
@@ -1069,7 +1070,7 @@ func describeFlClashRuntimeMismatch(client *http.Client, controller flClashContr
 	if err := getFlClashControllerJSON(client, controller, "/configs", &actualConfig); err == nil {
 		if expected.Tun.Enable != nil && *expected.Tun.Enable && !actualConfig.Tun.Enable &&
 			stringSetEqual(expected.Tun.RouteExcludeAddress, actualConfig.Tun.RouteExcludeAddress) {
-			return "代理内核已加载规则与排除项，但 TUN 未实际生效（请在代理客户端开启 TUN，或在「设置 → 代理与订阅」关闭代理内核联动）"
+			return "代理内核已加载规则与排除项，但 TUN 未实际生效（请在代理客户端开启 TUN，或在「设置 → 透明网关」关闭联动）"
 		}
 	}
 	return "代理内核已返回成功，但 TUN 或排除项未实际生效"

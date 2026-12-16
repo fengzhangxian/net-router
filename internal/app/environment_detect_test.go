@@ -150,20 +150,16 @@ func TestAdaptiveUIEnvBadgesAndAutoDetectAction(t *testing.T) {
 		t.Fatalf("topology missing auto-detected single-NIC no-proxy status:\n%s", topoTexts)
 	}
 
-	// Switch to Settings -> Proxy tab: subscription card should start cleanly
-	// collapsed when no proxy core is installed and no subscriptions exist, and expand on click.
+	// Switch to Settings -> Proxy tab: transparent gateway card renders without subscription UI.
 	a.page = pageSettings
 	a.settingsTab = settingsTabProxy
 	tester.Frame()
 	subTexts := strings.Join(tester.Texts(), "\n")
-	if !strings.Contains(subTexts, "未检测到代理内核") {
-		t.Fatalf("expected collapsed no-proxy subscription header, got:\n%s", subTexts)
+	if !strings.Contains(subTexts, "透明网关与代理转发") {
+		t.Fatalf("expected transparent gateway card on proxy tab, got:\n%s", subTexts)
 	}
-	if err := tester.Click("展开"); err != nil {
-		t.Fatal(err)
-	}
-	if !a.subscriptionCardExpanded {
-		t.Fatal("clicking 展开 did not expand subscription card")
+	if strings.Contains(subTexts, "订阅更新策略") || strings.Contains(subTexts, "YAML 配置覆盖") {
+		t.Fatalf("retired subscription/YAML UI still rendered:\n%s", subTexts)
 	}
 
 	// Simulate plugging in a Wi-Fi adapter and re-evaluating dual-NIC topology.

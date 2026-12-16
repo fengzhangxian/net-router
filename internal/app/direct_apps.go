@@ -31,6 +31,8 @@ type ProgramRule struct {
 	Publisher  string
 	Mode       string
 	ProxyGroup string
+	TargetID   string `json:",omitempty"`
+	TargetName string `json:",omitempty"`
 	Enabled    bool
 	CreatedAt  string
 	UpdatedAt  string
@@ -316,8 +318,14 @@ func normalizeProgramRules(values []ProgramRule) ([]ProgramRule, error) {
 			return nil, fmt.Errorf("程序分流模式无效：%s", value.Mode)
 		}
 		value.ProxyGroup = strings.TrimSpace(value.ProxyGroup)
+		value.TargetID = strings.TrimSpace(value.TargetID)
+		value.TargetName = strings.TrimSpace(value.TargetName)
 		if value.Mode == "proxy" && value.ProxyGroup == "" {
 			return nil, fmt.Errorf("程序 %s 使用代理时必须选择代理组", value.Process)
+		}
+		if value.Mode == "proxy" {
+			value.TargetID = ""
+			value.TargetName = ""
 		}
 		if value.Mode == "direct" {
 			value.ProxyGroup = ""

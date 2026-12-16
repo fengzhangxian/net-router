@@ -66,20 +66,20 @@ func TestStartupControlAndFailureReadback(t *testing.T) {
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("开机自启（登录系统后自动启动）"); err != nil {
+	if err := tester.Click("开机自启"); err != nil {
 		t.Fatal(err)
 	}
 	if !startup.enabled || startup.calls != 1 || !a.startupEnabled {
 		t.Fatal("startup enable switch not connected")
 	}
-	if err := tester.Click("开机自启（登录系统后自动启动）"); err != nil {
+	if err := tester.Click("开机自启"); err != nil {
 		t.Fatal(err)
 	}
 	if startup.enabled || startup.calls != 2 || a.startupEnabled {
 		t.Fatal("startup disable switch not connected")
 	}
 	startup.fail = true
-	if err := tester.Click("开机自启（登录系统后自动启动）"); err != nil {
+	if err := tester.Click("开机自启"); err != nil {
 		t.Fatal(err)
 	}
 	if a.startupEnabled || !strings.Contains(a.status, "失败") {

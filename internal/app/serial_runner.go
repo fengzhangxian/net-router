@@ -21,6 +21,7 @@ type serialRunner struct {
 	priority  chan serialCommand
 	commands  chan serialCommand
 	closed    chan struct{}
+	done      chan struct{}
 	closeOnce sync.Once
 	root      string
 	mu        sync.Mutex
@@ -37,6 +38,7 @@ func newSerialRunner(dataRoot ...string) *serialRunner {
 		priority: make(chan serialCommand),
 		commands: make(chan serialCommand),
 		closed:   make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	if len(dataRoot) > 0 {
 		runner.root = dataRoot[0]
@@ -46,6 +48,7 @@ func newSerialRunner(dataRoot ...string) *serialRunner {
 }
 
 func (r *serialRunner) loop() {
+	defer close(r.done)
 	run := func(command serialCommand) {
 		r.mu.Lock()
 		r.current = command.name
@@ -99,6 +102,25 @@ func (r *serialRunner) Close() {
 	r.closeOnce.Do(func() {
 		close(r.closed)
 	})
+}
+
+// CloseAndWait stops the consumer loop and waits up to timeout for any
+// in-flight command to finish so shutdown cleanup never races an active sync.
+func (r *serialRunner) CloseAndWait(timeout time.Duration) {
+	if r == nil {
+		return
+	}
+	r.Close()
+	if timeout <= 0 {
+		<-r.done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+	case <-timer.C:
+	}
 }
 
 // runSerialCommand isolates a command failure. Without this, a panic inside

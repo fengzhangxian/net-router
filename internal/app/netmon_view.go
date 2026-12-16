@@ -42,7 +42,7 @@ func (a *App) netMonitorPage(c *ui.Context) {
 	ui.Column(c).Fill().Gap(10).Children(func() {
 		a.netMonitorToolbar(c, st, compact)
 		if !st.Supported {
-			a.netMonitorEmptyCard(c, "当前系统不支持本地程序网络请求监控", "该功能使用 Windows 原生系统事件（ETW）采集，无需代理软件与第三方驱动。")
+			a.netMonitorEmptyCard(c, "当前系统不支持本地程序网络请求监控", "该功能使用 Windows 系统事件（ETW）采集本机网络访问记录。")
 			return
 		}
 		if st.Error != "" && !st.Running {
@@ -146,7 +146,7 @@ func (a *App) netMonitorToolbar(c *ui.Context, st netmon.Status, compact bool) {
 			actionLabel = "暂停监控"
 		}
 		primaryButtonState(c, actionLabel, !st.Supported).Height(30).Radius(8).Shrink(0).
-			Tooltip("纯 Windows 原生监控，完全独立于代理软件").
+			Tooltip("按程序记录本机访问的域名与 IP").
 			OnClick(a.toggleNetMonitorRunning)
 	})
 }
@@ -186,16 +186,14 @@ func (a *App) netMonitorFilterBar(c *ui.Context, isHistory bool, progCount, rowC
 		}
 
 		if ui.Select(c, &a.netMonUI.ProtocolChoice, netMonProtoOptions).Label("协议筛选").Width(96).Changed() {
-			a.netMonUI.liveProgItemListState.ScrollTo(0, ui.Start)
-			a.netMonUI.histProgItemListState.ScrollTo(0, ui.Start)
+			a.resetNetMonListScrolls()
 			if isHistory {
 				a.reloadNetMonHistory(true)
 			}
 		}
 
 		if ui.Checkbox(c, &a.netMonUI.DomainOnly, "仅看域名").Tooltip("隐藏无域名的纯 IP 连接").Changed() {
-			a.netMonUI.liveProgItemListState.ScrollTo(0, ui.Start)
-			a.netMonUI.histProgItemListState.ScrollTo(0, ui.Start)
+			a.resetNetMonListScrolls()
 			if isHistory {
 				a.reloadNetMonHistory(true)
 			}
@@ -316,23 +314,46 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 					} else {
 						row.Background(ui.Transparent).Border(1, ui.Transparent)
 					}
-					if p.ProcessPath != "" {
-						row.Tooltip(p.ProcessPath)
-					}
 					procName := p.Process
+					procPath := p.ProcessPath
+					canDragProc := !a.busy && isDraggableNetMonProcess(procName)
+					if canDragProc {
+						tip := "拖拽调整分流 · " + procName
+						if procPath != "" {
+							tip = procPath + "\n" + tip
+						}
+						row.Tooltip(tip)
+					} else if procPath != "" {
+						row.Tooltip(procPath)
+					}
 					row.OnClick(func() {
 						if !strings.EqualFold(*selectedProg, procName) {
 							*selectedProg = procName
 							progItemListState.ScrollTo(0, ui.Start)
 						}
 					})
+					if canDragProc {
+						payload := topoDragPayload{
+							Kind:        topoDragNetMonProgram,
+							Label:       procName,
+							ProcessPath: procPath,
+						}
+						row.Drag(payload)
+						if row.Dragging() {
+							row.Background(deep.Mix(teal, 0.25).Alpha(0.96)).Border(1.5, teal)
+							a.noteNetMonDragActive(payload)
+						}
+					}
 					row.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 							nameColor := ink
 							if active {
 								nameColor = teal
 							}
 							ui.Text(c, procName).FontSize(fontSmall).Bold().TextColor(nameColor).Grow(1).MinWidth(0).SingleLine()
+							if canDragProc && row.Hovered() {
+								ui.Icon(c, iconDrag).Size(12, 12).TextColor(teal.Alpha(0.8)).Shrink(0)
+							}
 							ui.Text(c, pv.CountText).FontSize(fontCaption).TextColor(muted).Shrink(0).SingleLine()
 						})
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -353,7 +374,30 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 		ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).FillHeight().Radius(14).
 			Background(panel).Border(1, line).Padding(12, 14).Gap(8).Label("程序访问目标面板").Children(func() {
 			ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, selected.Process).FontSize(fontHeading).Bold().TextColor(ink).Shrink(0).SingleLine()
+				canDragSel := !a.busy && isDraggableNetMonProcess(selected.Process)
+				progBadge := ui.Row(c).Shrink(0).Padding(2, 6).Gap(5).Radius(7).AlignItems(ui.Center)
+				if canDragSel {
+					progBadge.Cursor(ui.CursorPointer).Tooltip("拖拽调整「" + selected.Process + "」分流")
+					if progBadge.Hovered() {
+						progBadge.Background(glassHover)
+					}
+					payload := topoDragPayload{
+						Kind:        topoDragNetMonProgram,
+						Label:       selected.Process,
+						ProcessPath: selected.ProcessPath,
+					}
+					progBadge.Drag(payload)
+					if progBadge.Dragging() {
+						progBadge.Background(deep.Mix(teal, 0.25).Alpha(0.96)).Border(1.5, teal)
+						a.noteNetMonDragActive(payload)
+					}
+				}
+				progBadge.Children(func() {
+					ui.Text(c, selected.Process).FontSize(fontHeading).Bold().TextColor(ink).Shrink(0).SingleLine()
+					if canDragSel {
+						ui.Icon(c, iconDrag).Size(12, 12).TextColor(muted.Alpha(0.65)).Shrink(0)
+					}
+				})
 				if selected.ProcessPath != "" {
 					ui.Text(c, selected.ProcessPath).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine().Tooltip(selected.ProcessPath).Selectable()
 				} else {
@@ -404,7 +448,13 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 			}
 
 			rowPadY := a.netMonitorRowPadY()
-			progItemListState.Key = nil
+			progItemListState.Key = func(idx int) any {
+				if idx >= 0 && idx < len(items) {
+					it := items[idx]
+					return it.Process + "|" + it.Domain + "|" + it.DstIP + ":" + strconv.FormatUint(uint64(it.DstPort), 10) + "|" + it.Protocol
+				}
+				return idx
+			}
 			ui.List(c, progItemListState, len(items), func(idx int) {
 				item := items[idx]
 				if !itemViews[idx].ready {
@@ -483,9 +533,19 @@ func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, co
 			ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Children(func() {
 				ui.Row(c).FillWidth().Shrink(0).Padding(rowPadY, 6).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, vw.TimeText).FontSize(fontCaption).TextColor(muted).Width(62).Shrink(0).SingleLine()
-					ui.Text(c, ev.Process).FontSize(fontSmall).Bold().TextColor(ink).Width(136).Shrink(0).SingleLine().Tooltip(vw.ProcessTip)
-					ui.Text(c, vw.DomainText).FontSize(fontSmall).TextColor(domainCol).Grow(1).MinWidth(0).SingleLine().Tooltip(vw.DomainText).Selectable()
-					ui.Text(c, vw.Target).FontSize(fontSmall).TextColor(muted).Width(156).Shrink(0).SingleLine().Tooltip(vw.Target).Selectable()
+					a.netMonDraggableCell(c, ev.Process, 136, false, true, ink, vw.ProcessTip, topoDragPayload{
+						Kind:        topoDragNetMonProgram,
+						Label:       ev.Process,
+						ProcessPath: ev.ProcessPath,
+					}, vw.CanDragProc)
+					a.netMonDraggableCell(c, vw.DomainText, 0, true, false, domainCol, vw.DomainText, topoDragPayload{
+						Kind:  topoDragNetMonDomain,
+						Label: ev.Domain,
+					}, vw.HasDomain)
+					a.netMonDraggableCell(c, vw.Target, 156, false, false, muted, vw.Target, topoDragPayload{
+						Kind:  topoDragNetMonIP,
+						Label: vw.DragIP,
+					}, vw.CanDragIP)
 					if !compact {
 						ui.Text(c, ev.Protocol).FontSize(fontCaption).TextColor(protoColor(ev.Protocol)).Width(38).Shrink(0).SingleLine()
 						ui.Text(c, sourceLabel(ev.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(ev.DomainSource)).Width(54).Shrink(0).SingleLine()
@@ -515,37 +575,60 @@ func (a *App) netMonitorHistoryDetailPanel(c *ui.Context, records []netmon.Aggre
 	}
 	histViews := a.netMonUI.histDetailViews
 
+	procColW := float32(132)
+	ipColW := float32(156)
+	timeColW := float32(86)
+	if compact {
+		procColW = 104
+		ipColW = 128
+		timeColW = 72
+	}
 	rowPadY := a.netMonitorRowPadY()
 	ui.Column(c).FillWidth().Grow(1).MinHeight(0).Radius(14).
 		Background(panel).Border(1, line).Padding(12, 14).Gap(8).Label("历史请求明细面板").Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Padding(2, 6+netMonScrollRightPad, 2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(132).Shrink(0).SingleLine()
+			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(procColW).Shrink(0).SingleLine()
 			ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(156).Shrink(0).SingleLine()
+			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(ipColW).Shrink(0).SingleLine()
 			if !compact {
 				ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(38).Shrink(0).SingleLine()
 				ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(54).Shrink(0).SingleLine()
+				ui.Text(c, "次数").FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
 			}
-			ui.Text(c, "次数").FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
-			ui.Text(c, "最近访问").FontSize(fontCaption).TextColor(muted).Width(86).Shrink(0).SingleLine()
+			ui.Text(c, "最近访问").FontSize(fontCaption).TextColor(muted).Width(timeColW).Shrink(0).SingleLine()
 			ui.Box(c).Width(netMonCopyBtnWidth).Shrink(0)
 		})
 		ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.6))
 
-		a.netMonUI.histDetailListState.Key = nil
+		a.netMonUI.histDetailListState.Key = func(i int) any {
+			if i >= 0 && i < len(records) {
+				r := records[i]
+				return r.Process + "|" + r.Domain + "|" + r.DstIP + ":" + strconv.FormatUint(uint64(r.DstPort), 10) + "|" + r.Protocol
+			}
+			return i
+		}
 		ui.List(c, &a.netMonUI.histDetailListState, len(records), func(i int) {
 			rec := records[i]
 			if !histViews[i].ready {
 				histViews[i] = formatAggRowView(rec, false)
 			}
 			ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Children(func() {
-				a.netMonitorAggRowCached(c, rec, &histViews[i], compact, true, 86, rowPadY)
+				a.netMonitorAggRowCached(c, rec, &histViews[i], compact, true, timeColW, rowPadY)
 				if i < len(records)-1 {
 					ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.35))
 				}
 			})
 		}).FillWidth().Grow(1).MinHeight(0).Label("历史请求滚动列表")
 	})
+}
+
+func (a *App) resetNetMonListScrolls() {
+	a.netMonUI.liveProgListState.ScrollTo(0, ui.Start)
+	a.netMonUI.histProgListState.ScrollTo(0, ui.Start)
+	a.netMonUI.liveProgItemListState.ScrollTo(0, ui.Start)
+	a.netMonUI.histProgItemListState.ScrollTo(0, ui.Start)
+	a.netMonUI.liveDetailListState.ScrollTo(0, ui.Start)
+	a.netMonUI.histDetailListState.ScrollTo(0, ui.Start)
 }
 
 func (a *App) netMonitorRowPadY() float32 {
@@ -563,21 +646,85 @@ func (a *App) netMonitorAggRowCached(c *ui.Context, item netmon.AggregatedRecord
 	copyLabel := vw.CopyLabel
 	copyVal := vw.CopyVal
 
+	procColW := float32(132)
+	ipColW := float32(156)
+	if compact && showProcess {
+		procColW = 104
+		ipColW = 128
+	}
 	ui.Row(c).FillWidth().Shrink(0).Padding(rowPadY, 6).Gap(8).AlignItems(ui.Center).Children(func() {
 		if showProcess {
-			ui.Text(c, item.Process).FontSize(fontSmall).Bold().TextColor(ink).Width(132).Shrink(0).SingleLine().Tooltip(vw.ProcessTip)
+			a.netMonDraggableCell(c, item.Process, procColW, false, true, ink, vw.ProcessTip, topoDragPayload{
+				Kind:        topoDragNetMonProgram,
+				Label:       item.Process,
+				ProcessPath: item.ProcessPath,
+			}, vw.CanDragProc)
 		}
-		ui.Text(c, vw.DomainText).FontSize(fontSmall).TextColor(domainCol).Grow(1).MinWidth(0).SingleLine().Tooltip(vw.DomainText).Selectable()
-		ui.Text(c, vw.Target).FontSize(fontSmall).TextColor(muted).Width(156).Shrink(0).SingleLine().Tooltip(vw.Target).Selectable()
+		a.netMonDraggableCell(c, vw.DomainText, 0, true, false, domainCol, vw.DomainText, topoDragPayload{
+			Kind:  topoDragNetMonDomain,
+			Label: item.Domain,
+		}, vw.HasDomain)
+		a.netMonDraggableCell(c, vw.Target, ipColW, false, false, muted, vw.Target, topoDragPayload{
+			Kind:  topoDragNetMonIP,
+			Label: vw.DragIP,
+		}, vw.CanDragIP)
 		if !compact {
 			ui.Text(c, item.Protocol).FontSize(fontCaption).TextColor(protoColor(item.Protocol)).Width(38).Shrink(0).SingleLine()
 			ui.Text(c, sourceLabel(item.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(item.DomainSource)).Width(54).Shrink(0).SingleLine()
 		}
-		ui.Text(c, vw.CountText).FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
+		if !compact || !showProcess {
+			ui.Text(c, vw.CountText).FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
+		}
 		ui.Text(c, vw.TimeText).FontSize(fontCaption).TextColor(muted).Width(timeW).Shrink(0).SingleLine().Tooltip(vw.TimeTip)
 		ui.Button(c, "复制").Height(26).Width(netMonCopyBtnWidth).Padding(0, 8).Radius(6).Shrink(0).
 			Tooltip(vw.CopyTip).
 			OnClick(func() { a.copyNetMonValue(copyLabel, copyVal) })
+	})
+}
+
+func (a *App) netMonDraggableCell(
+	c *ui.Context,
+	text string,
+	width float32,
+	grow bool,
+	bold bool,
+	color ui.Color,
+	baseTip string,
+	payload topoDragPayload,
+	draggable bool,
+) {
+	cell := ui.Row(c).Padding(2, 5).Radius(6).AlignItems(ui.Center)
+	if grow {
+		cell.Grow(1).MinWidth(0)
+	} else {
+		cell.Width(width).Shrink(0)
+	}
+	textCol := color
+	if draggable && !a.busy {
+		cell.Cursor(ui.CursorPointer)
+		if cell.Hovered() {
+			cell.Background(glassHover)
+		}
+		tip := "拖拽调整分流 · " + payload.Label
+		if baseTip != "" && baseTip != payload.Label {
+			tip = baseTip + "\n" + tip
+		}
+		cell.Tooltip(tip)
+		cell.Drag(payload)
+		if cell.Dragging() {
+			// High-contrast frosted pill so MyGo's dragGhost stays crisp over dark topology canvas.
+			cell.Background(deep.Mix(teal, 0.28).Alpha(0.96)).Border(1.5, teal)
+			textCol = ink
+			a.noteNetMonDragActive(payload)
+		}
+	} else if baseTip != "" {
+		cell.Tooltip(baseTip)
+	}
+	cell.Children(func() {
+		t := ui.Text(c, text).FontSize(fontSmall).TextColor(textCol).Grow(1).MinWidth(0).SingleLine()
+		if bold {
+			t.Bold()
+		}
 	})
 }
 

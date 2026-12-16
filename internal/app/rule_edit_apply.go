@@ -345,7 +345,9 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 			a.status += "；" + cleanupWarning
 			a.applyStatus.Message += "；" + cleanupWarning
 		}
-		if applied && result.Generated {
+		if applied && result.GatewayRunning {
+			a.profileInfo = "规则已同步至透明网关并实时生效。"
+		} else if applied && result.Generated {
 			if result.FlClashApplied {
 				a.profileInfo = "路由与 FlClash 运行配置已同步。"
 			} else {

@@ -225,23 +225,24 @@ func TestDiscoverOpenSourceYAMLController(t *testing.T) {
 	}
 }
 
-func TestSettingsProxyTabLayoutWithOpenSourceCatalog(t *testing.T) {
+func TestSettingsGatewayTabLayout(t *testing.T) {
 	a := acceptanceLayoutApp(t)
 	a.page = pageSettings
 	a.settingsTab = settingsTabProxy
-	a.proxyCatalog.Initialized = true
-	a.proxyCatalog.Items[1].Installed = true
-	a.proxyCatalog.Items[1].InstalledVersion = "2.5.0"
-	a.proxyCatalog.Items[1].Checked = true
-	a.proxyCatalog.Items[1].LatestVersion = "2.6.0"
-	a.proxyCatalog.Items[1].UpdateAvailable = true
+	a.proxyCoreDisabled = false
+	a.gatewayEnabled = true
 
 	for _, size := range acceptanceLayoutSizes {
 		tester := ui.NewTester(a.view, size.Width, size.Height)
 		texts := strings.Join(tester.Texts(), "\n")
-		for _, want := range []string{"开源代理软件管理", "FlClash", "Clash Verge Rev", "Clash Party", "Clash Nyanpasu", "v2rayN", "Hiddify", "新版本 v2.6.0"} {
+		for _, want := range []string{"透明网关与代理转发", "默认上游代理", "默认代理 TUN 网卡", "透明网关 DNS"} {
 			if !strings.Contains(texts, want) {
 				t.Fatalf("%s missing %q in settingsTabProxy", size.Name, want)
+			}
+		}
+		for _, retired := range []string{"开源代理软件管理", "一键下载", "支持分流联动"} {
+			if strings.Contains(texts, retired) {
+				t.Fatalf("%s should not show retired %q in settingsTabProxy", size.Name, retired)
 			}
 		}
 		nodes := readLayoutNodes(t, tester)

@@ -36,29 +36,35 @@ type netMonProgRowView struct {
 }
 
 type netMonAggRowView struct {
-	ready      bool
-	ProcessTip string
-	DomainText string
-	HasDomain  bool
-	Target     string
-	CountText  string
-	TimeText   string
-	TimeTip    string
-	CopyVal    string
-	CopyLabel  string
-	CopyTip    string
+	ready       bool
+	ProcessTip  string
+	CanDragProc bool
+	DomainText  string
+	HasDomain   bool
+	Target      string
+	DragIP      string
+	CanDragIP   bool
+	CountText   string
+	TimeText    string
+	TimeTip     string
+	CopyVal     string
+	CopyLabel   string
+	CopyTip     string
 }
 
 type netMonLiveEventView struct {
-	ready      bool
-	TimeText   string
-	ProcessTip string
-	DomainText string
-	HasDomain  bool
-	Target     string
-	CopyVal    string
-	CopyLabel  string
-	CopyTip    string
+	ready       bool
+	TimeText    string
+	ProcessTip  string
+	CanDragProc bool
+	DomainText  string
+	HasDomain   bool
+	Target      string
+	DragIP      string
+	CanDragIP   bool
+	CopyVal     string
+	CopyLabel   string
+	CopyTip     string
 }
 
 type netMonitorUIState struct {
@@ -142,6 +148,11 @@ func (a *App) cachedLiveSnapshot(mon *netmon.Monitor) netmon.LiveSnapshot {
 	filter := a.currentNetMonFilter()
 	rev := mon.Revision()
 	uiState := &a.netMonUI
+	// Freeze live row order while dragging from Network Monitor so 1Hz packet
+	// arrivals never shift rows underneath the active drag source.
+	if a.quickRoute.activeDrag != nil && uiState.liveCacheRev != 0 && uiState.liveCacheFilter == filter {
+		return uiState.liveCacheSnap
+	}
 	if uiState.liveCacheRev == rev && uiState.liveCacheFilter == filter && rev != 0 {
 		return uiState.liveCacheSnap
 	}
@@ -229,18 +240,22 @@ func formatAggRowView(item netmon.AggregatedRecord, isLive bool) netMonAggRowVie
 	if item.ProcessPath != "" {
 		procTip = item.ProcessPath
 	}
+	dragIP, canDragIP := normalizeNetMonDraggableIP(item.DstIP)
 	return netMonAggRowView{
-		ready:      true,
-		ProcessTip: procTip,
-		DomainText: domainText,
-		HasDomain:  hasDomain,
-		Target:     target,
-		CountText:  strconv.FormatInt(item.Count, 10),
-		TimeText:   timeText,
-		TimeTip:    "首次：" + item.FirstSeen.Format("2006-01-02 15:04:05") + "\n最近：" + item.LastSeen.Format("2006-01-02 15:04:05"),
-		CopyVal:    copyVal,
-		CopyLabel:  copyLabel,
-		CopyTip:    "复制" + copyLabel + "：" + copyVal,
+		ready:       true,
+		ProcessTip:  procTip,
+		CanDragProc: isDraggableNetMonProcess(item.Process),
+		DomainText:  domainText,
+		HasDomain:   hasDomain,
+		Target:      target,
+		DragIP:      dragIP,
+		CanDragIP:   canDragIP,
+		CountText:   strconv.FormatInt(item.Count, 10),
+		TimeText:    timeText,
+		TimeTip:     "首次：" + item.FirstSeen.Format("2006-01-02 15:04:05") + "\n最近：" + item.LastSeen.Format("2006-01-02 15:04:05"),
+		CopyVal:     copyVal,
+		CopyLabel:   copyLabel,
+		CopyTip:     "复制" + copyLabel + "：" + copyVal,
 	}
 }
 
@@ -261,16 +276,20 @@ func formatLiveEventView(ev netmon.Event) netMonLiveEventView {
 	if ev.ProcessPath != "" {
 		procTip = ev.ProcessPath
 	}
+	dragIP, canDragIP := normalizeNetMonDraggableIP(ev.DstIP)
 	return netMonLiveEventView{
-		ready:      true,
-		TimeText:   ev.Timestamp.Format("15:04:05"),
-		ProcessTip: procTip,
-		DomainText: domainText,
-		HasDomain:  hasDomain,
-		Target:     target,
-		CopyVal:    copyVal,
-		CopyLabel:  copyLabel,
-		CopyTip:    "复制" + copyLabel + "：" + copyVal,
+		ready:       true,
+		TimeText:    ev.Timestamp.Format("15:04:05"),
+		ProcessTip:  procTip,
+		CanDragProc: isDraggableNetMonProcess(ev.Process),
+		DomainText:  domainText,
+		HasDomain:   hasDomain,
+		Target:      target,
+		DragIP:      dragIP,
+		CanDragIP:   canDragIP,
+		CopyVal:     copyVal,
+		CopyLabel:   copyLabel,
+		CopyTip:     "复制" + copyLabel + "：" + copyVal,
 	}
 }
 

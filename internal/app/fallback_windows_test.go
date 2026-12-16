@@ -611,7 +611,7 @@ func TestProxyCoreDisabledRunsPureRoutingWithoutFlClash(t *testing.T) {
 		if item.Name == "备用无线" {
 			t.Fatalf("single-NIC diagnostics reported missing secondary Wi-Fi: %+v", item)
 		}
-		if item.Name == "代理内核" && item.Status == "ok" {
+		if (item.Name == "代理内核" || item.Name == "透明网关") && item.Status == "ok" {
 			sawPureProxy = true
 		}
 	}

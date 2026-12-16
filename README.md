@@ -4,17 +4,15 @@
 [![Release](https://img.shields.io/github/v/release/fengzhangxian/net-router?color=0ea5e9)](https://github.com/fengzhangxian/net-router/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-blue.svg)](#安装与更新)
 
-跨平台智能网络路由管理工具（支持 **Windows amd64** 与 **macOS Apple Silicon / Intel**），基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建。支持单网卡与双网卡自动识别、可视化网络拓扑与拖拽分流、多 VPN 隧道共存、可选兼容 Clash/Mihomo 代理内核联动、独立 DNS 与出口保护，以及内置 GitHub 一键更新。
+跨平台智能网络路由管理工具（支持 **Windows amd64** 与 **macOS Apple Silicon / Intel**），基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建。支持高优先级 WinTUN 透明网关分流、多代理软件与多 VPN 隧道共存、可视化网络拓扑、实时网络监控与跨页拖拽快捷分流、四层异常退出自动还原保护，以及内置 GitHub 一键更新。
 
 ## 核心特性
 
-- **智能环境识别与自适应策略**：按 Windows 网卡类型与实时路由自动识别单网卡（台式机仅有线/仅无线）、双网卡（笔记本有线 + 无线、双有线工作站）及代理内核状态，插拔网线、扩展坞或开关代理 TUN 时自动切换，无需手工干预。
-- **单/双网卡原生支持，代理内核可选解耦**：无需强制安装 FlClash 或其他 Clash/Mihomo 客户端即可作为纯 Windows 系统路由工具使用；检测到本机代理内核在线时自动联动，自动识别本机代理配置源与控制器凭据。
-- **VPN 与云内网无缝共存**：生成的代理运行配置默认采用真实 IP 模式（`dns.enhanced-mode: redir-host`）+ 流量嗅探（HTTP/TLS/QUIC），自动排除所有在线局域网段、活跃 VPN 隧道推送路由（OpenVPN / WireGuard 等）及 VPN 内部 DNS，彻底避免私网与云内网域名被 `fake-ip` 劫持超时。
-- **按程序、域名、IP/CIDR 精细分流**：网卡分组看板可视化拖拽分配出口；重装驱动或跨机迁移后按唯一网卡名自动修复旧绑定；支持断线暂停访问（WFP 防火墙放行已绑定网卡）、回退默认出口或切换备用网卡。
-- **独立 DNS 与出口保护**：按线路自动获取或手动配置 IPv4 / DoH / DoT / TCP DNS；支持 IPv6 出口保护、有线 IPv4 转发保护与受管 DNS 核验。
-- **路由分析、网络诊断与配置历史**：实时连接筛选与路径查询、线路/网关/DNS/MTU/测速诊断、草稿预览与统一应用、配置快照历史与备份恢复。
-- **应用内 GitHub 检测与一键更新**：在「关于」页面检查 GitHub Releases 最新版本、查看更新说明，下载前自动校验 `SHA256SUMS.txt` 并根据安装版/便携版自动完成升级。
+- **高优先级透明网关（零侵入外部代理配置）**：内置 WinTUN `/1` 虚拟网卡与本地规则感知真 IP DNS（Windows NRPT + WFP 放行），无需改动任何代理软件配置文件或订阅，允许外部代理客户端同时保持 TUN 开启并由 Net Router 统一接管分流。
+- **通用两级代理出口与多代理协同**：支持本地 SOCKS5/HTTP 代理地址与外部代理 TUN 网卡直转两级出口，不依赖特定厂商 API；多个代理软件同时开启 TUN 时可指定默认代理，也可在拓扑中按程序、域名或 IP/网段指向备用代理 TUN、VPN 或物理网卡。
+- **实时网络监控与跨页拖拽分流**：基于 Windows 原生 ETW 与旁路 SNI 识别记录本机程序访问的域名与 IP；在实时监控与历史记录中可将任意程序、域名或 IP 直接拖至顶部「调整网络分流」传送门切到拓扑页投放，并支持右下角 10 秒倒计时一键撤销。
+- **四层异常退出自动还原保护**：内核自动回收虚拟网卡路由与动态 WFP 过滤器，配合零开销看门狗进程、信号/异常恢复与 `RunOnce` 开机应急清理，崩溃、强杀或断电后自动清理 NRPT 并还原网络状态。
+- **智能环境识别与多网卡自适应**：按系统网卡类型与实时路由自动识别单/双网卡、VPN 隧道与出口健康状态，支持主备切换、IPv6 出口保护、路径实测诊断、配置备份与一键更新。
 
 ## 安装与更新
 
@@ -63,8 +61,10 @@ cmd/
   icon/              图标资源生成工具
   winres/            Windows .syso 版本与清单生成工具
 internal/
-  app/               桌面界面、路由编排、代理联动、自动更新与回归测试
-  network/           网卡/路由模型与 Windows 网络 API
+  app/               桌面界面、路由编排、跨页快捷分流、看门狗、自动更新与回归测试
+  gateway/           WinTUN 高优先级透明网关、规则感知真 IP DNS、NRPT/WFP 与转发引擎
+  netmon/            Windows 原生 ETW + 旁路 SNI 网络请求监控与历史持久化
+  network/           网卡/路由模型与系统网络 API
   storage/           私有文件原子写入与 Windows 文件替换
   logging/           运行日志与凭据脱敏
 assets/              应用图标、托盘资源与 NSIS 安装脚本片段

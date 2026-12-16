@@ -57,9 +57,16 @@ type NetworkTopology struct {
 // installation and controller reachability) collected on background goroutines so
 // 60fps UI rendering performs zero disk, registry, or network I/O.
 type ProxyEnvironmentProbe struct {
-	ExecutablePath string
-	ControllerOK   bool
-	ProbedAt       time.Time
+	ExecutablePath    string
+	ControllerOK      bool
+	RuntimeChecked    bool
+	RuntimeSynced     bool
+	RuntimeMismatch   string
+	RuntimePath       string
+	LiveInterfaceName string
+	LiveRuleCount     int
+	ExpectedRuleCount int
+	ProbedAt          time.Time
 }
 
 // NetworkEnvironment combines hardware topology, proxy core availability, and the
@@ -82,13 +89,20 @@ type NetworkEnvironment struct {
 	ProxyExePath      string
 	ProxyControllerOK bool
 
-	StrategyCode    string
-	StrategyTitle   string
-	TopologyLabel   string
-	ProxyLabel      string
-	ProxyDetail     string
-	RecommendedMode string
-	UseProxyCore    bool
+	StrategyCode        string
+	StrategyTitle       string
+	TopologyLabel       string
+	ProxyLabel          string
+	ProxyDetail         string
+	ProxyRuntimeChecked bool
+	ProxyRuntimeSynced  bool
+	ProxySyncWarning    string
+	ProxyRuntimePath    string
+	ProxyLiveInterface  string
+	ProxyLiveRules      int
+	ProxyExpectedRules  int
+	RecommendedMode     string
+	UseProxyCore        bool
 }
 
 func isPhysicalAdapter(adapter network.Adapter) bool {
@@ -261,7 +275,7 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 	// Count active non-proxy VPN tunnels (e.g. corporate VPN / WireGuard / OpenVPN).
 	vpnCount := 0
 	for _, a := range snapshot.Adapters {
-		if !adapterIsTunnel(a) || !a.Up {
+		if !adapterIsTunnel(a) || !a.Up || isAnyNetRouterGatewayAdapter(a) {
 			continue
 		}
 		if tunnel.Online() && ((tunnel.Adapter.ID != "" && strings.EqualFold(tunnel.Adapter.ID, a.ID)) ||
@@ -272,22 +286,28 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 	}
 
 	env := NetworkEnvironment{
-		Topology:          topo.Kind,
-		PrimaryAdapter:    topo.Primary,
-		HasPrimary:        topo.HasPrimary,
-		PrimaryActive:     topo.PrimaryActive,
-		SecondaryAdapter:  topo.Secondary,
-		HasSecondary:      topo.HasSecondary,
-		SecondaryActive:   topo.SecondaryActive,
-		PhysicalAdapters:  topo.PhysicalAdapters,
-		PhysicalCount:     topo.PhysicalCount,
-		EthernetCount:     topo.EthernetCount,
-		WiFiCount:         topo.WiFiCount,
-		VPNCount:          vpnCount,
-		ProxyTunnel:       tunnel,
-		ProxyExePath:      strings.TrimSpace(probe.ExecutablePath),
-		ProxyControllerOK: probe.ControllerOK,
-		RecommendedMode:   "split",
+		Topology:            topo.Kind,
+		PrimaryAdapter:      topo.Primary,
+		HasPrimary:          topo.HasPrimary,
+		PrimaryActive:       topo.PrimaryActive,
+		SecondaryAdapter:    topo.Secondary,
+		HasSecondary:        topo.HasSecondary,
+		SecondaryActive:     topo.SecondaryActive,
+		PhysicalAdapters:    topo.PhysicalAdapters,
+		PhysicalCount:       topo.PhysicalCount,
+		EthernetCount:       topo.EthernetCount,
+		WiFiCount:           topo.WiFiCount,
+		VPNCount:            vpnCount,
+		ProxyTunnel:         tunnel,
+		ProxyExePath:        strings.TrimSpace(probe.ExecutablePath),
+		ProxyControllerOK:   probe.ControllerOK,
+		ProxyRuntimeChecked: probe.RuntimeChecked,
+		ProxyRuntimeSynced:  probe.RuntimeSynced,
+		ProxyRuntimePath:    strings.TrimSpace(probe.RuntimePath),
+		ProxyLiveInterface:  strings.TrimSpace(probe.LiveInterfaceName),
+		ProxyLiveRules:      probe.LiveRuleCount,
+		ProxyExpectedRules:  probe.ExpectedRuleCount,
+		RecommendedMode:     "split",
 	}
 
 	switch {
@@ -297,8 +317,14 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 		env.ProxyDetail = "纯系统路由"
 	case tunnel.Online():
 		env.ProxyState = EnvProxyTunnelOnline
-		env.ProxyLabel = "隧道在线"
-		env.ProxyDetail = fallbackText(tunnel.Adapter.Name, "代理隧道")
+		if probe.RuntimeChecked && !probe.RuntimeSynced {
+			env.ProxyLabel = "配置未同步"
+			env.ProxySyncWarning = fallbackText(strings.TrimSpace(probe.RuntimeMismatch), "代理内核当前运行的不是 Net Router 生成的配置，分流规则未生效")
+			env.ProxyDetail = env.ProxySyncWarning
+		} else {
+			env.ProxyLabel = "隧道在线"
+			env.ProxyDetail = fallbackText(tunnel.Adapter.Name, "代理隧道")
+		}
 		env.UseProxyCore = true
 	case probe.ControllerOK:
 		env.ProxyState = EnvProxyControllerReady
@@ -369,14 +395,21 @@ const (
 )
 
 var proxyEnvProbeCache = struct {
-	mu             sync.Mutex
-	exeKey         string
-	exePath        string
-	exeAt          time.Time
-	ctrlKey        string
-	ctrlOK         bool
-	ctrlAt         time.Time
+	mu      sync.Mutex
+	exeKey  string
+	exePath string
+	exeAt   time.Time
+	ctrlKey string
+	ctrlOK  bool
+	inspect liveProxyInspection
+	ctrlAt  time.Time
 }{}
+
+func invalidateProxyEnvProbeCache() {
+	proxyEnvProbeCache.mu.Lock()
+	proxyEnvProbeCache.ctrlAt = time.Time{}
+	proxyEnvProbeCache.mu.Unlock()
+}
 
 // ProbeProxyEnvironment performs fast, cached background detection of whether a
 // local proxy core executable is installed and whether a compatible local
@@ -406,10 +439,9 @@ func ProbeProxyEnvironment(dataRoot string, settings AppSettings) ProxyEnvironme
 		proxyEnvProbeCache.mu.Unlock()
 	}
 
-	// When proxy core linkage is disabled (pure routing mode), skip all local
-	// controller HTTP/TCP probes while still returning cached executable
-	// detection so onboarding and Settings can show an optional opt-in hint.
-	if settings.ProxyCoreDisabled {
+	// When proxy core linkage is disabled or transparent gateway mode is active,
+	// skip vendor-specific Clash 9090 /version HTTP probes completely.
+	if settings.ProxyCoreDisabled || settings.GatewayEnabled {
 		return ProxyEnvironmentProbe{
 			ExecutablePath: exePath,
 			ControllerOK:   false,

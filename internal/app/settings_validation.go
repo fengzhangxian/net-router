@@ -233,6 +233,11 @@ func (a *App) settingsDraft() AppSettings {
 	}
 	draft.ManagedDNS = managedDNS
 	draft.ProxyCoreDisabled = a.proxyCoreDisabled
+	draft.GatewayEnabled = a.gatewayEnabled
+	draft.GatewayUpstreamProxy = strings.TrimSpace(a.gatewayUpstreamProxy)
+	if normalized, _, err := normalizeGatewayUpstreamProxy(draft.GatewayUpstreamProxy); err == nil {
+		draft.GatewayUpstreamProxy = normalized
+	}
 	draft.AutoStartFlClash = a.autoStartFlClash
 	draft.FlClashExePath = strings.TrimSpace(a.flClashExePath)
 	draft.AutoConnectWifi = a.autoConnectWifi
@@ -309,6 +314,7 @@ func (a *App) settingsDraft() AppSettings {
 // while direct field mutations in tests or UI inputs invalidate immediately.
 type settingsValidationCacheKey struct {
 	proxyCoreDisabled          bool
+	gatewayUpstreamProxy       string
 	additionalDirectExclusions string
 	proxyTunnelInterface       string
 	proxyExecutablePath        string
@@ -350,6 +356,8 @@ type settingsComparableSnapshot struct {
 	BlockIPv6Egress             bool
 	AutoStartFlClash            bool
 	ProxyCoreDisabled           bool
+	GatewayEnabled              bool
+	GatewayUpstreamProxy        string
 	FlClashExePath              string
 	AutoConnectWifi             bool
 	WifiAutoConnectSSID         string
@@ -393,6 +401,8 @@ func comparableSettingsSnapshot(s AppSettings) settingsComparableSnapshot {
 		BlockIPv6Egress:             s.BlockIPv6Egress,
 		AutoStartFlClash:            s.AutoStartFlClash,
 		ProxyCoreDisabled:           s.ProxyCoreDisabled,
+		GatewayEnabled:              s.GatewayEnabled,
+		GatewayUpstreamProxy:        s.GatewayUpstreamProxy,
 		FlClashExePath:              s.FlClashExePath,
 		AutoConnectWifi:             s.AutoConnectWifi,
 		WifiAutoConnectSSID:         s.WifiAutoConnectSSID,
@@ -440,6 +450,8 @@ type settingsDirtyCacheKey struct {
 	managedDNS                 bool
 	managedDNSListen           string
 	proxyCoreDisabled          bool
+	gatewayEnabled             bool
+	gatewayUpstreamProxy       string
 	autoStartFlClash           bool
 	flClashExePath             string
 	autoConnectWifi            bool
@@ -491,6 +503,7 @@ func (a *App) settingsValidation() []settingsIssue {
 	}
 	key := settingsValidationCacheKey{
 		proxyCoreDisabled:          a.proxyCoreDisabled,
+		gatewayUpstreamProxy:       a.gatewayUpstreamProxy,
 		additionalDirectExclusions: a.additionalDirectExclusions,
 		proxyTunnelInterface:       a.proxyTunnelInterface,
 		proxyExecutablePath:        a.proxyExecutablePath,
@@ -556,20 +569,8 @@ func (a *App) settingsValidation() []settingsIssue {
 	checkName("wifiName", "备用线路显示名称", a.wifiDisplayName)
 	checkName("wifiSSID", "自动连接 SSID", a.wifiAutoConnectSSID)
 	if !a.proxyCoreDisabled {
-		if _, err := validateControllerURL(a.controllerURL); err != nil {
-			add("controllerURL", "代理内核控制地址", err.Error())
-		}
-		if utf8.RuneCountInString(strings.TrimSpace(a.defaultProxyGroup)) > 200 {
-			add("proxyGroup", "默认代理组", "不能超过 200 个字符")
-		}
-		if utf8.RuneCountInString(a.flClashExePath) > 1024 {
-			add("flclashPath", "代理程序路径", "不能超过 1024 个字符")
-		}
-		interval, err := strconv.Atoi(strings.TrimSpace(a.subscriptionInterval))
-		if err != nil {
-			add("subscriptionInterval", "订阅更新间隔", "请填写整数分钟")
-		} else if interval < 5 || interval > 1440 {
-			add("subscriptionInterval", "订阅更新间隔", "需在 5 到 1440 分钟之间")
+		if _, _, err := normalizeGatewayUpstreamProxy(a.gatewayUpstreamProxy); err != nil {
+			add("gatewayUpstreamProxy", "上游代理地址", err.Error())
 		}
 	}
 	if limitRaw := strings.TrimSpace(a.configurationHistoryLimit); limitRaw != "" {
@@ -578,68 +579,11 @@ func (a *App) settingsValidation() []settingsIssue {
 			add("historyLimit", "配置历史保留数量", "需为 1 到 1000 的整数")
 		}
 	}
-	if !a.proxyCoreDisabled {
-		if len(a.profileOverrides) > 1<<20 {
-			add("profileOverrides", "配置覆盖 YAML", "不能超过 1 MiB")
-		} else {
-			if !a.profileOverridesCacheValid || a.profileOverridesCacheInput != a.profileOverrides {
-				a.profileOverridesCacheInput = a.profileOverrides
-				a.profileOverridesCacheErr = validateProfileOverridesYAML(a.profileOverrides)
-				a.profileOverridesCacheValid = true
-			}
-			if a.profileOverridesCacheErr != nil {
-				add("profileOverrides", "配置覆盖 YAML", a.profileOverridesCacheErr.Error())
-			}
-		}
-	}
 	if _, err := normalizeDiagnosticsSettings(AppSettings{
 		DiagnosticsDNSHost:  a.diagnosticsDNSHost,
 		DiagnosticsDelayURL: a.diagnosticsDelayURL,
 	}); err != nil {
 		add("diagnosticsTargets", "诊断目标", err.Error())
-	}
-	if !a.proxyCoreDisabled && a.managedDNS {
-		draft := a.appSettings.ManagedDNS
-		draft.Enabled = true
-		draft.ListenAddress = strings.TrimSpace(a.managedDNSListen)
-		if draft.QueryTimeoutMilliseconds <= 0 {
-			draft.QueryTimeoutMilliseconds = 3000
-		}
-		if draft.MaxConcurrent <= 0 {
-			draft.MaxConcurrent = 64
-		}
-		if draft.MaxPublishedAddresses <= 0 {
-			draft.MaxPublishedAddresses = 1024
-		}
-		if _, err := normalizeManagedDNSSettings(draft); err != nil {
-			add("managedDNSListen", "监听地址", managedDNSListenMessage(draft.ListenAddress))
-		} else if a.managedDNSListenConflicts(draft.ListenAddress) {
-			_, port, _ := net.SplitHostPort(draft.ListenAddress)
-			add("managedDNSListen", "监听地址", "端口 "+port+" 已被占用")
-		}
-	}
-	if a.companyDNSManual {
-		if value := strings.TrimSpace(a.companyDNS); value != "" {
-			addr, err := netip.ParseAddr(value)
-			if err != nil || !addr.Is4() {
-				add("companyDNS", "回退 DNS", "无效的 IPv4 地址")
-			}
-		}
-	}
-	if !a.proxyCoreDisabled {
-		if raw := strings.TrimSpace(a.tunMTU); raw != "" {
-			mtu, err := strconv.Atoi(raw)
-			if err != nil {
-				add("tunMTU", "TUN MTU", "请填写整数")
-			} else if mtu < 576 || mtu > 9000 {
-				add("tunMTU", "TUN MTU", "需在 576 到 9000 之间")
-			}
-		}
-		switch strings.ToLower(strings.TrimSpace(a.tunStack)) {
-		case "", "system", "gvisor", "mixed":
-		default:
-			add("tunStack", "TUN 协议栈", "可选 system、gvisor、mixed 或留空")
-		}
 	}
 	a.settingsValCacheKey = key
 	a.settingsValCache = issues
@@ -672,6 +616,8 @@ func (a *App) settingsDirtyGiven(issues []settingsIssue) bool {
 		managedDNS:                 a.managedDNS,
 		managedDNSListen:           a.managedDNSListen,
 		proxyCoreDisabled:          a.proxyCoreDisabled,
+		gatewayEnabled:             a.gatewayEnabled,
+		gatewayUpstreamProxy:       a.gatewayUpstreamProxy,
 		autoStartFlClash:           a.autoStartFlClash,
 		flClashExePath:             a.flClashExePath,
 		autoConnectWifi:            a.autoConnectWifi,

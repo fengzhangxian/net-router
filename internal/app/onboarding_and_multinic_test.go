@@ -211,8 +211,8 @@ func TestPureRoutingUIHidesProxyClutterAndAllowsOptIn(t *testing.T) {
 
 	tester := ui.NewTester(a.view, 1180, 820)
 	topoTexts := strings.Join(tester.Texts(), "\n")
-	if !strings.Contains(topoTexts, "通用网络路由") {
-		t.Fatalf("pure routing mode missing 通用网络路由 badge:\n%s", topoTexts)
+	if !strings.Contains(topoTexts, "仅系统路由") || !strings.Contains(topoTexts, "透明网关 · 关") {
+		t.Fatalf("pure routing mode missing 仅系统路由 / 透明网关 · 关 badge:\n%s", topoTexts)
 	}
 	if strings.Contains(topoTexts, "代理内核 (FlClash)") || strings.Contains(topoTexts, "FlClash 代理") {
 		t.Fatalf("pure routing mode must hide proxy core card:\n%s", topoTexts)
@@ -238,13 +238,13 @@ func TestPureRoutingUIHidesProxyClutterAndAllowsOptIn(t *testing.T) {
 		t.Fatalf("topology NIC order did not follow DefaultEgress: %+v", g2.NICs)
 	}
 
-	// Settings -> 代理与订阅 shows optional proxy hint while disabled.
+	// Settings -> 透明网关 shows clean opt-in toggle while disabled (no vendor bloat).
 	a.page = pageSettings
 	a.settingsTab = settingsTabProxy
 	tester.Frame()
 	proxyTabTexts := strings.Join(tester.Texts(), "\n")
-	if !strings.Contains(proxyTabTexts, "检测到本机已安装代理程序") {
-		t.Fatalf("expected gentle detected-proxy hint on Settings proxy tab:\n%s", proxyTabTexts)
+	if !strings.Contains(proxyTabTexts, "启用透明网关") {
+		t.Fatalf("expected gateway opt-in toggle on Settings proxy tab:\n%s", proxyTabTexts)
 	}
 }
 
@@ -380,7 +380,7 @@ func TestAutostartWithoutSavedSchemeAutoSavesBaseline(t *testing.T) {
 	a.page = pageSettings
 	a.settingsTab = settingsTabGeneral
 	tester := ui.NewTester(a.view, 1180, 900)
-	if err := tester.Click("开机自启（登录系统后自动启动）"); err != nil {
+	if err := tester.Click("开机自启"); err != nil {
 		t.Fatalf("click autostart failed: %v", err)
 	}
 	if !startup.enabled || !a.startupEnabled {
@@ -802,8 +802,11 @@ func TestPureRoutingAuditSweepRegressions(t *testing.T) {
 	if strings.Contains(netTexts, "额外直连排除") || strings.Contains(netTexts, "DNS 接管与自定义直连排除") {
 		t.Fatalf("pure-routing network settings leaked proxy-only DNS/exclusion fields:\n%s", netTexts)
 	}
-	if !strings.Contains(netTexts, "回退 DNS 设置") {
-		t.Fatalf("expected 回退 DNS 设置 in pure-routing network settings:\n%s", netTexts)
+	if !strings.Contains(netTexts, "网络保护") || !strings.Contains(netTexts, "网络诊断目标") {
+		t.Fatalf("expected 网络保护 & 网络诊断目标 in pure-routing network settings:\n%s", netTexts)
+	}
+	if strings.Contains(netTexts, "回退 DNS 设置") {
+		t.Fatalf("retired 回退 DNS 设置 should not appear in network settings:\n%s", netTexts)
 	}
 
 	// Topology drawer: Direct node hides proxy-only IPv6/ManagedDNS; NIC node shows priority rank.

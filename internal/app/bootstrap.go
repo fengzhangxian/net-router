@@ -9,8 +9,10 @@ import (
 	"net-router/internal/logging"
 	"net-router/internal/network"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -40,7 +42,34 @@ func Run() {
 	updateFile := flag.String("update-file", "", "内部使用：已校验的更新文件路径")
 	updateTarget := flag.String("update-target", "", "内部使用：待替换或重启的程序路径")
 	updateInstaller := flag.Bool("update-installer", true, "内部使用：更新文件是否为安装程序")
+	gatewayWatchdog := flag.Bool("gateway-watchdog", false, "内部使用：透明网关异常退出自动还原看门狗")
+	watchdogParentPID := flag.Int("parent-pid", 0, "内部使用：看门狗监视的主进程 PID")
+	watchdogStopEvent := flag.String("stop-event", "", "内部使用：看门狗正常退出事件名")
+	cleanupGateway := flag.Bool("cleanup-gateway", false, "内部使用：清理异常退出遗留的透明网关网络状态")
 	flag.Parse()
+	if *gatewayWatchdog {
+		runGatewayCrashWatchdog(*watchdogParentPID, *watchdogStopEvent, *dataDir)
+		return
+	}
+	if *cleanupGateway {
+		// If a live Net Router instance already owns the singleton guard (e.g.
+		// logon Scheduled Task raced with RunOnce after a BSOD), exit without
+		// touching its active NRPT or egress guards.
+		root := *dataDir
+		if root == "" {
+			exePath, _ := os.Executable()
+			root = defaultDataDir(exePath)
+		}
+		guard, acquired, _ := acquireInstanceGuard(root)
+		if !acquired {
+			return
+		}
+		if guard != nil {
+			defer guard.Close()
+		}
+		restoreNetworkAfterGatewayCrash(root, "开机/启动应急清理")
+		return
+	}
 	if *applyUpdate {
 		runApplyUpdateHelper(*updatePID, *updateFile, *updateTarget, *updateInstaller)
 		return
@@ -219,6 +248,14 @@ func Run() {
 		// os.Exit skips deferred calls; the OS releases the mutex and the lock
 		// file handle when the process exits, so the guard cannot leak.
 		defer applyGuard.Close()
+		// Short-lived CLI apply must never start an in-process Gateway (which
+		// installs HKLM NRPT pointing to a loopback DNS that dies on exit).
+		gatewaySuppressRuntime.Store(true)
+		defer func() {
+			gatewaySuppressRuntime.Store(false)
+			stopGatewayRuntime(*dataDir)
+			cleanupGatewayOrphanState()
+		}()
 		if recovered, recoverErr := recoverInterruptedApply(*dataDir); recoverErr != nil {
 			logging.AppendRuntimeLog(*dataDir, "应用前恢复未完成的事务失败："+recoverErr.Error())
 		} else if recovered {
@@ -385,6 +422,7 @@ func Run() {
 	} else if recovered {
 		logging.AppendRuntimeLog(*dataDir, "启动恢复：上次应用中途退出，已恢复状态记录，巡检将重新协调网络")
 	}
+	cleanupGatewayOrphanState()
 	recoverOrphanedNetworkState(*dataDir)
 	app := newApp(Engine{Net: network.DefaultNetwork(), Store: Store{Root: *dataDir}})
 	app.startup = startup
@@ -491,7 +529,28 @@ func Run() {
 			go app.waitAndApplyScheme()
 		}
 	})
+	// Guarantee network cleanup on SIGINT/SIGTERM or unhandled Go panic.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		sig := <-sigCh
+		logging.AppendRuntimeLog(*dataDir, fmt.Sprintf("收到系统终止信号(%v)，正在清理透明网关并还原网络", sig))
+		app.stopBackground()
+		app.restoreTempFailoverMetric()
+		os.Exit(0)
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			logging.AppendRuntimeLog(*dataDir, fmt.Sprintf("主进程发生未捕获异常(%v)，正在紧急还原网络", r))
+			app.stopBackground()
+			app.restoreTempFailoverMetric()
+			restoreNetworkAfterGatewayCrash(*dataDir, fmt.Sprintf("主进程异常崩溃(%v)", r))
+			os.Exit(2)
+		}
+	}()
 	if err = mygo.App.Run(); err != nil {
+		app.stopBackground()
+		app.restoreTempFailoverMetric()
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -19,7 +19,7 @@ import (
 
 const appSettingsFileName = "app-settings.json"
 
-const appSettingsVersion = 13
+const appSettingsVersion = 15
 
 const defaultConfigurationHistoryLimit = 50
 
@@ -48,6 +48,12 @@ type AppSettings struct {
 	// ProxyCoreDisabled 为 true 时关闭本地代理内核（Mihomo/Clash API）联动，
 	// Net Router 以纯系统路由/网卡/DNS/保护模式独立运行，不依赖 FlClash。
 	ProxyCoreDisabled           bool
+	// GatewayEnabled 为 true 时启用 Net Router 高优先级透明网关（独立 WinTUN /1 路由 +
+	// 内置规则分流真实 IP DNS + Windows NRPT），不修改外部代理客户端配置，允许代理保持 TUN 开启。
+	GatewayEnabled              bool
+	// GatewayUpstreamProxy 可选指定透明网关上游代理监听地址（如 127.0.0.1:7890）；
+	// 留空时自动从本机代理客户端只读识别 mixed-port / socks-port。
+	GatewayUpstreamProxy        string
 	FlClashExePath              string
 	AutoConnectWifi             bool
 	WifiAutoConnectSSID         string
@@ -262,6 +268,16 @@ func parseAppSettingsBytes(raw []byte) (AppSettings, error) {
 	if settings.Version < 13 {
 		// ProxyClientID and GitHubMirrorPrefix default to empty (auto-detect & direct GitHub).
 	}
+	if settings.Version < 14 {
+		// GatewayEnabled defaults to false; GatewayUpstreamProxy defaults to empty (auto-detect).
+	}
+	if settings.Version < 15 {
+		// Subscriptions, FlClash YAML pushing, and legacy ManagedDNS are retired;
+		// transparent gateway is now the unified proxy-routing mode.
+		settings.AutoUpdateSubscription = false
+		settings.ManagedDNS.Enabled = false
+		settings.GatewayEnabled = !settings.ProxyCoreDisabled
+	}
 	settings.Version = appSettingsVersion
 	settings, err := normalizeAppSettings(settings)
 	if err != nil {
@@ -461,6 +477,18 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	}
 	settings.ControllerURL = strings.TrimSpace(settings.ControllerURL)
 	settings.ControllerSecret = strings.TrimSpace(settings.ControllerSecret)
+	if normalizedUpstream, _, err := normalizeGatewayUpstreamProxy(settings.GatewayUpstreamProxy); err != nil {
+		return AppSettings{}, err
+	} else {
+		settings.GatewayUpstreamProxy = normalizedUpstream
+	}
+	// Retired features: never auto-fetch subscriptions or run legacy ManagedDNS alongside Gateway.
+	settings.AutoUpdateSubscription = false
+	if settings.ProxyCoreDisabled {
+		settings.GatewayEnabled = false
+	} else if settings.GatewayEnabled {
+		settings.ManagedDNS.Enabled = false
+	}
 	// Register the value before anything can log it: error strings and journal
 	// details are redacted by value, not only by Authorization/URL shape.
 	logging.RememberSecret(settings.ControllerSecret)

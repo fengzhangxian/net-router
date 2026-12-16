@@ -20,7 +20,7 @@ func TestNativeViewNavigationAndOfflineGuard(t *testing.T) {
 	checks := []struct{ tab, text string }{
 		{"网络拓扑", "默认全部流量"},
 		{"诊断与日志", "运行诊断"},
-		{"设置", "启动与线路"},
+		{"设置", "启动与无线"},
 		{"关于", "软件更新"},
 	}
 	for _, check := range checks {
@@ -256,17 +256,17 @@ func TestCompactChromeAndSettingsCardBounds(t *testing.T) {
 			}
 		}
 		tester := ui.NewTester(a.settings, width, 1800)
-		if _, ok := tester.Find("启动与线路"); !ok {
+		if _, ok := tester.Find("启动与无线"); !ok {
 			t.Fatal("missing startup card on general tab")
 		}
 		a.settingsTab = settingsTabProxy
 		tester.Frame()
-		if _, ok := tester.Find("代理内核联动"); !ok {
-			t.Fatal("missing controller card on proxy tab")
+		if _, ok := tester.Find("透明网关与代理转发"); !ok {
+			t.Fatal("missing transparent gateway card on proxy tab")
 		}
 		a.settingsTab = settingsTabNetwork
 		tester.Frame()
-		if _, ok := tester.Find("保护与 DNS"); !ok {
+		if _, ok := tester.Find("网络保护"); !ok {
 			t.Fatal("missing network protection card on network tab")
 		}
 		if _, ok := tester.Find("配置备份与恢复"); !ok {
@@ -280,7 +280,7 @@ func TestAutoFallbackCheckboxPersistsDraft(t *testing.T) {
 	a.applyAppSettings(testSettingsBaseline())
 	tester := ui.NewTester(a.settingsNetworkCard, 520, 700)
 	for _, enabled := range []bool{true, false} {
-		if err := tester.Click("线路故障自动切换（假在线自动绕开）"); err != nil {
+		if err := tester.Click("线路故障自动切换"); err != nil {
 			t.Fatal(err)
 		}
 		if a.autoFallback != enabled || !a.settingsDirty() {
@@ -301,30 +301,55 @@ func TestAutoFallbackCheckboxPersistsDraft(t *testing.T) {
 	}
 }
 
-func TestSubscriptionSourceShowsURLEditing(t *testing.T) {
+func TestProxyTabHidesRetiredSubscriptionAndYAMLEditing(t *testing.T) {
 	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 	a.snapshot = fixture()
-	a.snapshot.Adapters[1].DNS = []string{"192.168.43.1"}
 	a.wired, a.wifi = "Ethernet", "WLAN"
-	a.subscriptions = normalizeSubscriptionSources([]SubscriptionSource{{Name: "主订阅", URL: "https://sub.example/config", Enabled: true, Priority: 1}})
+	a.proxyCoreDisabled = false
+	a.gatewayEnabled = true
 	tester := ui.NewTester(a.view, 1180, 820)
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tester.Click("代理与订阅"); err != nil {
+	if err := tester.Click("透明网关"); err != nil {
 		t.Fatal(err)
 	}
 	texts := strings.Join(tester.Texts(), "\n")
-	if !strings.Contains(texts, "https://sub.example/config") {
-		t.Fatal("subscription URL is not shown")
+	if !strings.Contains(texts, "透明网关与代理转发") || !strings.Contains(texts, "默认上游代理") || !strings.Contains(texts, "默认代理 TUN 网卡") || !strings.Contains(texts, "透明网关 DNS") {
+		t.Fatalf("proxy tab missing transparent gateway controls:\n%s", texts)
 	}
-	if err := tester.Click("编辑订阅"); err != nil {
-		t.Fatal(err)
+	for _, retired := range []string{
+		"默认代理组", "YAML 配置覆盖", "定时自动更新订阅", "远程订阅",
+		"应用方案时若代理程序未运行则自动启动", "高级只读检测参数", "只读控制器地址", "访问密钥", "代理程序路径",
+		"开源代理软件管理", "支持分流联动", "回退 DNS 设置",
+	} {
+		if strings.Contains(texts, retired) {
+			t.Fatalf("retired control %q should not appear on proxy tab", retired)
+		}
 	}
-	if a.subscriptionEditingID == "" || a.subscriptionFormURL != "https://sub.example/config" {
-		t.Fatalf("edit action did not load the source: %q %q", a.subscriptionEditingID, a.subscriptionFormURL)
+}
+
+func TestTopologyToolbarShowsQuickGatewayToggle(t *testing.T) {
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
+	a.snapshot = fixture()
+	a.wired, a.wifi = "Ethernet", "WLAN"
+	a.proxyCoreDisabled = false
+	a.gatewayEnabled = true
+	a.appSettings.ProxyCoreDisabled = false
+	a.appSettings.GatewayEnabled = true
+	tester := ui.NewTester(a.view, 1180, 820)
+	tester.Frame()
+	if texts := strings.Join(tester.Texts(), "\n"); !strings.Contains(texts, "透明网关 · 开") {
+		t.Fatalf("expected toolbar to show active gateway toggle, got:\n%s", texts)
 	}
-	if _, ok := tester.Find("保存修改"); !ok {
-		t.Fatal("save-edit button missing")
+
+	a.proxyCoreDisabled = true
+	a.gatewayEnabled = false
+	a.appSettings.ProxyCoreDisabled = true
+	a.appSettings.GatewayEnabled = false
+	a.topo.cachedGraphValid = false
+	tester.Frame()
+	if texts := strings.Join(tester.Texts(), "\n"); !strings.Contains(texts, "透明网关 · 关") {
+		t.Fatalf("expected toolbar to show disabled gateway toggle, got:\n%s", texts)
 	}
 }

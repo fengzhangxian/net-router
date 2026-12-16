@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -101,6 +102,15 @@ func (b *circuitBreaker) failure(err error) {
 		b.openedUntil = time.Now().Add(b.cooldown)
 		b.failures = 0
 	}
+}
+
+func (b *circuitBreaker) lastErrorText() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.lastError == nil {
+		return ""
+	}
+	return strings.TrimSpace(b.lastError.Error())
 }
 
 var flClashCircuitBreaker = newCircuitBreaker(3, 30*time.Second)

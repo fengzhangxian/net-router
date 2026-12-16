@@ -85,7 +85,7 @@ func ipv6InterfaceMissing(err error) bool {
 // temporarily runs over Wi-Fi keeps IPv6 untouched, just as it does on the
 // wired line.
 func protectIPv6EgressFor(root string, settings AppSettings, mode, persistedMode string, scheme DesktopScheme, snapshot network.Snapshot) error {
-	return protectIPv6EgressForSync(root, settings, mode, persistedMode, scheme, snapshot, ResolveProxyTunnel(root, snapshot, settings).Online())
+	return protectIPv6EgressForSync(root, settings, mode, persistedMode, scheme, snapshot, ResolveProxyTunnel(root, snapshot, settings).Online() || settings.GatewayEnabled)
 }
 
 func protectIPv6EgressForSync(root string, settings AppSettings, mode, persistedMode string, scheme DesktopScheme, snapshot network.Snapshot, proxyActive bool) error {
@@ -109,7 +109,7 @@ func ipv6GuardRequired(settings AppSettings, mode, persistedMode string, scheme 
 	if !settings.BlockIPv6Egress || (mode != "split" && mode != "wifi") {
 		return false
 	}
-	return !effectiveModeDirect(persistedMode, mode) && proxyCoreActive(settings, scheme)
+	return !effectiveModeDirect(persistedMode, mode) && (proxyCoreActive(settings, scheme) || settings.GatewayEnabled)
 }
 
 // reconcileIPv6EgressGuard 让所选网卡的 IPv6 默认路由与保护开关一致。
@@ -210,25 +210,48 @@ func enableIPv6Guard(root, path string, state *ipv6EgressGuardState, ids []strin
 		}
 	}
 	errs := readErrs
+	wroteAny := false
 	for _, flag := range state.Flags {
-		if setErr := ops.SetIgnoreDefaultRoutes(flag.InterfaceID, true); setErr != nil && !ipv6InterfaceMissing(setErr) {
-			errs = append(errs, fmt.Errorf("禁止 IPv6 默认路由自动安装失败：%w", setErr))
+		needIgnore := true
+		if !changed && ops.ReadIgnoreDefaultRoutes != nil {
+			if curVal, rErr := ops.ReadIgnoreDefaultRoutes(flag.InterfaceID); rErr == nil && curVal {
+				needIgnore = false
+			}
+		}
+		if needIgnore {
+			wroteAny = true
+			if setErr := ops.SetIgnoreDefaultRoutes(flag.InterfaceID, true); setErr != nil && !ipv6InterfaceMissing(setErr) {
+				errs = append(errs, fmt.Errorf("禁止 IPv6 默认路由自动安装失败：%w", setErr))
+			}
 		}
 		// 仅靠 IgnoreDefaultRoutes 不足：实测系统仍会按路由器通告装回默认
 		// 路由。关闭路由发现，网卡不再处理通告。
 		if flag.RouterDiscovery != nil && ops.SetRouterDiscovery != nil {
-			if setErr := ops.SetRouterDiscovery(flag.InterfaceID, network.IPv6RouterDiscoveryDisabled); setErr != nil && !ipv6InterfaceMissing(setErr) {
-				errs = append(errs, fmt.Errorf("关闭 IPv6 路由发现失败：%w", setErr))
+			needRD := true
+			if !changed && ops.ReadRouterDiscovery != nil {
+				if curRD, rErr := ops.ReadRouterDiscovery(flag.InterfaceID); rErr == nil && curRD == network.IPv6RouterDiscoveryDisabled {
+					needRD = false
+				}
+			}
+			if needRD {
+				wroteAny = true
+				if setErr := ops.SetRouterDiscovery(flag.InterfaceID, network.IPv6RouterDiscoveryDisabled); setErr != nil && !ipv6InterfaceMissing(setErr) {
+					errs = append(errs, fmt.Errorf("关闭 IPv6 路由发现失败：%w", setErr))
+				}
 			}
 		}
 	}
 	// 设置标志可能已让系统撤掉默认路由，重新读取再删除，避免删除不存在的路由
-	// 报错。标志设置失败时仍删除现有默认路由，尽量缩小直连窗口；下次巡检重试。
-	if current, err = ops.List(); err != nil {
-		return errors.Join(append(errs, err)...)
-	}
-	if defaults := ipv6DefaultRoutes(current, ids); len(defaults) > 0 {
-		errs = append(errs, removeIPv6Defaults(root, ids, defaults, ops))
+	// 报错。若稳态未改任何标志且当前已无默认路由，则跳过二次 List 系统调用。
+	if wroteAny || len(ipv6DefaultRoutes(current, ids)) > 0 {
+		if wroteAny {
+			if current, err = ops.List(); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+		}
+		if defaults := ipv6DefaultRoutes(current, ids); len(defaults) > 0 {
+			errs = append(errs, removeIPv6Defaults(root, ids, defaults, ops))
+		}
 	}
 	return errors.Join(errs...)
 }

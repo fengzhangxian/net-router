@@ -442,7 +442,7 @@ tun:
 	if strings.Contains(err.Error(), "FlClash") {
 		t.Fatalf("error message leaked hardcoded vendor name: %v", err)
 	}
-	if !strings.Contains(err.Error(), "TUN 未实际生效") || !strings.Contains(err.Error(), "关闭代理内核联动") {
+	if !strings.Contains(err.Error(), "TUN 未实际生效") || !strings.Contains(err.Error(), "关闭联动") {
 		t.Fatalf("unexpected error message: %v", err)
 	}
 }

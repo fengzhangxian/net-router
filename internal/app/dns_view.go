@@ -1,76 +1,82 @@
 package app
 
-import "github.com/egoist/mygo/ui"
+import (
+	"strings"
 
-// Manual servers accept endpoint URLs, but automatic mode reads the adapter's
-// DNS list, where only IPv4 addresses are usable as resolvers.
-const (
-	dnsServersPlaceholder = "IPv4 或 https:// tls:// tcp://，每行一个"
-	dnsServersHelp        = "支持 IPv4、https:// DoH、tls:// DoT、tcp:// TCP DNS；自动 DNS 只使用线路网卡下发的 IPv4 地址。"
-	dnsAutoTooltip        = "自动 DNS 只使用该线路网卡下发的 IPv4 地址；手动地址在更换网络后可能不可达。"
-	dnsHostsPlaceholder   = "域名 地址，每行一个"
-	dnsHostsHelp          = "每行“域名 地址”，例如 app.example.com 203.0.113.10；支持 *.example.com。地址变更后需同步修改。"
+	"github.com/egoist/mygo/ui"
 )
 
-func (a *App) dnsPage(c *ui.Context) {
-	ui.Column(c).FillWidth().Gap(14).Children(func() {
-		cardIcon(c, iconGlobe, "DNS 接管", "", func() {
-			if a.proxyCoreDisabled {
-				ui.Text(c, "纯路由模式未联动本地代理内核，此页配置仅在启用代理内核联动后生效").FontSize(fontSmall).TextColor(muted)
-				return
-			}
-			ui.Checkbox(c, &a.dnsSettings.Enabled, "由 Net Router 管理 DNS").Disabled(a.busy)
-			if !a.dnsSettings.Enabled {
-				ui.Text(c, "当前使用订阅自带 DNS").FontSize(fontSmall).TextColor(muted)
-			} else if !a.detectedEnvironment().UseProxyCore {
-				ui.Text(c, "当前未检测到在线代理隧道，配置将在代理隧道启用后自动生效").FontSize(fontSmall).TextColor(muted)
-			}
-		})
-		if !a.proxyCoreDisabled && a.dnsSettings.Enabled {
-			cardIcon(c, iconRoute, "直连流量", "", func() {
-				a.dnsLineSelector(c, &a.dnsSettings.DirectViaWifi, "解析线路")
-				ui.Checkbox(c, &a.dnsSettings.DirectAuto, "自动使用该线路的 DNS").Disabled(a.busy).Tooltip(dnsAutoTooltip)
-				if !a.dnsSettings.DirectAuto {
-					ui.TextArea(c, &a.dnsSettings.DirectServers).Placeholder(dnsServersPlaceholder).Tooltip(dnsServersHelp).Height(80).FillWidth().Disabled(a.busy)
-				}
-				ui.Checkbox(c, &a.dnsSettings.DomesticDirect, "国内域名也使用这组 DNS").Disabled(a.busy)
-				ui.Checkbox(c, &a.dnsSettings.FollowPolicy, "直连解析遵循订阅中的域名 DNS 策略").Disabled(a.busy)
-			})
-			cardIcon(c, iconServer, "代理节点", "", func() {
-				viaWifi := !a.dnsSettings.NodeViaWired
-				a.dnsLineSelector(c, &viaWifi, "解析线路")
-				a.dnsSettings.NodeViaWired = !viaWifi
-				ui.Checkbox(c, &a.dnsSettings.NodeAuto, "自动使用该线路的 DNS").Disabled(a.busy).Tooltip(dnsAutoTooltip)
-				if !a.dnsSettings.NodeAuto {
-					ui.TextArea(c, &a.dnsSettings.NodeServers).Placeholder(dnsServersPlaceholder).Tooltip(dnsServersHelp).Height(80).FillWidth().Disabled(a.busy)
-				}
-			})
-			cardIcon(c, iconBolt, "域名地址覆盖", "", func() {
-				ui.TextArea(c, &a.dnsSettings.HostOverrides).Placeholder(dnsHostsPlaceholder).Tooltip(dnsHostsHelp).Height(64).FillWidth().Disabled(a.busy)
-			})
-		}
-	})
+const (
+	dnsServersPlaceholder = "如 https://223.5.5.5/dns-query、tls://223.5.5.5:853 或 IPv4，每行一个"
+	proxyDNSPlaceholder   = "如 1.1.1.1、8.8.8.8（每行一个）"
+)
+
+var directDNSPresets = []settingsPresetOption{
+	{label: "默认（阿里 + 腾讯 DoH）", value: ""},
+	{label: "阿里公共 DNS（223.5.5.5 DoH）", value: "https://223.5.5.5/dns-query"},
+	{label: "腾讯 DNSPod（1.12.12.12 DoH）", value: "https://1.12.12.12/dns-query"},
+	{label: "阿里 + 腾讯 DoH", value: "https://223.5.5.5/dns-query\nhttps://1.12.12.12/dns-query"},
 }
 
-func (a *App) dnsLineSelector(c *ui.Context, viaWifi *bool, label string) {
-	wired := a.displayWiredName()
-	if a.wired != "" && a.wired != wired {
-		wired += "（" + a.wired + "）"
+var proxyDNSPresets = []settingsPresetOption{
+	{label: "默认（Cloudflare + Google）", value: ""},
+	{label: "Cloudflare（1.1.1.1）", value: "https://1.1.1.1/dns-query\n1.1.1.1"},
+	{label: "Google（8.8.8.8）", value: "https://8.8.8.8/dns-query\n8.8.8.8"},
+}
+
+func normalizePresetLines(raw string) string {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		if t := strings.TrimSpace(ln); t != "" {
+			out = append(out, t)
+		}
 	}
-	if !a.hasSecondaryWifi() {
-		selected := wired
-		ui.Select(c, &selected, []string{wired}).Label(label).FillWidth().Disabled(true)
-		return
+	return strings.Join(out, "\n")
+}
+
+func renderDNSPresetOrArea(c *ui.Context, value *string, customFlag *bool, label, placeholder string, presets []settingsPresetOption, disabled bool) {
+	opts := make([]string, 0, len(presets)+1)
+	byLabel := make(map[string]string, len(presets))
+	cur := normalizePresetLines(*value)
+	matchedLabel := ""
+	for _, p := range presets {
+		opts = append(opts, p.label)
+		byLabel[p.label] = p.value
+		if strings.EqualFold(cur, normalizePresetLines(p.value)) {
+			matchedLabel = p.label
+		}
 	}
-	wifi := a.displayWifiName()
-	if a.wifi != "" && a.wifi != wifi {
-		wifi += "（" + a.wifi + "）"
+	opts = append(opts, settingsCustomChoiceLabel)
+
+	sel := presets[0].label
+	switch {
+	case *customFlag || (cur != "" && matchedLabel == ""):
+		sel = settingsCustomChoiceLabel
+	case matchedLabel != "":
+		sel = matchedLabel
 	}
-	selected := wired
-	if *viaWifi {
-		selected = wifi
+	if settingsSelect(c, &sel, label, opts, 0, "").Disabled(disabled).Changed() {
+		if sel == settingsCustomChoiceLabel {
+			*customFlag = true
+		} else {
+			*customFlag = false
+			*value = byLabel[sel]
+		}
 	}
-	if ui.Select(c, &selected, []string{wired, wifi}).Label(label).FillWidth().Disabled(a.busy).Changed() {
-		*viaWifi = selected == wifi
+	if *customFlag || (cur != "" && matchedLabel == "") {
+		ui.TextArea(c, value).
+			Placeholder(placeholder).
+			Height(68).FillWidth().Disabled(disabled)
 	}
+}
+
+func (a *App) dnsPage(c *ui.Context) {
+	ui.Column(c).FillWidth().Gap(12).Children(func() {
+		if a.proxyCoreDisabled {
+			return
+		}
+		renderDNSPresetOrArea(c, &a.dnsSettings.DirectServers, &a.customDirectDNSInput, "直连与 VPN 上游 DNS", dnsServersPlaceholder, directDNSPresets, a.busy)
+		renderDNSPresetOrArea(c, &a.dnsSettings.NodeServers, &a.customProxyDNSInput, "代理域名上游 DNS", proxyDNSPlaceholder, proxyDNSPresets, a.busy)
+	})
 }

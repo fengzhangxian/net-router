@@ -155,6 +155,31 @@ func (t *interfaceTrafficTracker) BPS(now time.Time, adapterID string, minBPS fl
 	return effectiveSampleBPS(now, s, minBPS)
 }
 
+// LookupMany acquires the tracker lock once and lets the caller query multiple
+// adapter rates in a single critical section during UI frame rendering.
+func (t *interfaceTrafficTracker) LookupMany(now time.Time, fn func(lookup func(adapterID string, minBPS float64) float64)) {
+	if !t.hasSamples.Load() {
+		fn(func(string, float64) float64 { return 0 })
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	fn(func(adapterID string, minBPS float64) float64 {
+		if adapterID == "" {
+			return 0
+		}
+		key := normalizeTrafficAdapterKey(adapterID)
+		if key == "" {
+			return 0
+		}
+		s, ok := t.samples[key]
+		if !ok || s.lastActive.IsZero() {
+			return 0
+		}
+		return effectiveSampleBPS(now, s, minBPS)
+	})
+}
+
 func effectiveSampleBPS(now time.Time, s interfaceTrafficSample, minBPS float64) float64 {
 	if s.lastActive.IsZero() {
 		return 0

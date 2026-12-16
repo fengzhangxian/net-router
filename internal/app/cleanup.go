@@ -42,6 +42,8 @@ func cleanupNetworkState(dataRoot, executable string, snapshot network.Snapshot,
 	// Stop any active in-process managed DNS listener first so live queries
 	// cannot republish guards or routes while cleanup tears them down.
 	netmon.StopOrphanSession()
+	stopGatewayRuntime(dataRoot)
+	cleanupGatewayOrphanState()
 	if stopErr := stopManagedDNSRuntime(dataRoot); stopErr != nil {
 		report.Errors = append(report.Errors, "停止受管 DNS 监听失败："+stopErr.Error())
 		errs = append(errs, stopErr)

@@ -125,7 +125,7 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 		defer probeWG.Done()
 		checkDNS(&dnsReport, snapshot, resolvedScheme, settings)
 	}()
-	if !settings.ProxyCoreDisabled {
+	if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
 		probeWG.Add(1)
 		go func() {
 			defer probeWG.Done()
@@ -145,7 +145,16 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	report.Items = append(report.Items, dnsReport.Items...)
 	report.Items = append(report.Items, managedRoutesReport.Items...)
 	if settings.ProxyCoreDisabled {
-		add("代理内核", "ok", "已关闭联动（纯路由模式）")
+		add("透明网关", "ok", "已关闭（纯路由模式）")
+	} else if settings.GatewayEnabled {
+		if eng := activeGatewayEngine(dataRoot); eng != nil && eng.Running() {
+			st := eng.Stats()
+			detail := fmt.Sprintf("运行中 · 上游 %s · NRPT %t · 活动会话 TCP=%d UDP=%d",
+				fallbackText(st.UpstreamProxy, "自动"), st.NRPTActive, st.ActiveTCP, st.ActiveUDP)
+			add("透明网关", "ok", detail)
+		} else {
+			add("透明网关", "warn", "已开启但当前未运行，请确认已以管理员权限运行并应用方案")
+		}
 	} else {
 		if controllerErr != nil {
 			add("代理内核控制器", "warn", controllerErr.Error())
@@ -157,7 +166,7 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	for _, conflict := range conflicts {
 		add("VPN / TUN 冲突", conflict.Severity, conflict.Adapter+"："+conflict.Detail)
 	}
-	if !settings.ProxyCoreDisabled {
+	if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
 		add("TUN MTU", "info", fmt.Sprintf("配置 MTU=%s，栈=%s；请结合下方路径 MTU 探测判断是否过大", tunMTUText(settings), tunStackText(settings)))
 	}
 	return report
@@ -657,7 +666,7 @@ func (a *App) runNetworkDiagnostics() {
 			report.Items = append(report.Items, DiagnosticItem{Name: "网络快照", Status: "error", Detail: snapshotErr.Error()})
 		} else {
 			report = RunNetworkDiagnostics(a.engine.Store.Root, scheme, settings, snapshot)
-			if !settings.ProxyCoreDisabled {
+			if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
 				if controllerReachableInReport(report) {
 					report.Items = append(report.Items, probeProxyDelay(a.engine.Store.Root))
 				} else {
@@ -699,7 +708,23 @@ func (a *App) runSpeedProbe() {
 		direct := ProbeDownload(ctx, target, 5*1024*1024)
 		var proxy SpeedProbe
 		includeProxy := !settings.ProxyCoreDisabled
-		if includeProxy {
+		if includeProxy && settings.GatewayEnabled {
+			rawUpstream := strings.TrimSpace(settings.GatewayUpstreamProxy)
+			if rawUpstream == "" {
+				includeProxy = false
+			} else {
+				proxyURLStr := rawUpstream
+				if !strings.Contains(proxyURLStr, "://") {
+					proxyURLStr = "http://" + proxyURLStr
+				}
+				parsedURL, parseErr := url.Parse(proxyURLStr)
+				if parseErr != nil || parsedURL.Host == "" {
+					includeProxy = false
+				} else {
+					proxy = probeDownloadWithProxy(ctx, target, 5*1024*1024, parsedURL)
+				}
+			}
+		} else if includeProxy {
 			proxyURL, proxyErr := proxyProbeConfig(a.engine.Store.Root)
 			proxy = SpeedProbe{URL: target}
 			if proxyErr != nil {

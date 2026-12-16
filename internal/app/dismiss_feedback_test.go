@@ -15,7 +15,6 @@ func TestRuleFeedbackDismissAcrossPages(t *testing.T) {
 		{"programs", func(a *App) func(*ui.Context) { return a.programsPage }},
 		{"domains", func(a *App) func(*ui.Context) { return a.domainRulesPage }},
 		{"rules", func(a *App) func(*ui.Context) { return a.adapterRulesPage }},
-		{"dual", func(a *App) func(*ui.Context) { return a.dualNetwork }},
 	}
 	for _, item := range views {
 		t.Run(item.name, func(t *testing.T) {

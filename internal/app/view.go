@@ -18,6 +18,7 @@ import (
 )
 
 func (a *App) view(c *ui.Context) {
+	a.beginQuickRouteFrame(c.Now())
 	applySkin(skinByID(a.uiTheme))
 	applyUIFont(a.uiFont)
 	c.SetTheme(appTheme())
@@ -105,6 +106,12 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 	vibrant := c.Vibrancy()
 	_, padding := pageLayout(c)
 	main := ui.Column(c).Grow(1).MinWidth(0).FillHeight()
+	if p, ok := ui.DragOver[topoDragPayload](main); ok && p.FromNetMon() {
+		a.noteNetMonDragActive(p)
+	}
+	if p, ok := ui.Drop[topoDragPayload](main); ok && p.FromNetMon() {
+		a.clearQuickRouteDrag()
+	}
 	main.Draw(func(p *ui.Painter, r ui.Rect) { drawAmbient(p, r, vibrant, a.overlayAlpha()) })
 	main.Children(func() {
 		a.topBar(c, bar)
@@ -164,6 +171,8 @@ func (a *App) workspace(c *ui.Context, bar ui.TitleBar) {
 			adaptivePageBodyWithScroll(c, &a.pageScroll, func() { a.pageBody(c, settingsIssues) })
 		}
 		a.statusBar(c)
+		a.renderNetMonQuickRouteOverlay(c)
+		a.renderQuickRouteUndoToast(c)
 	})
 }
 
@@ -383,11 +392,21 @@ type detectedEnvCacheKey struct {
 	probeProbedAt     int64
 }
 
+// snapshotCacheKey returns the monotonic snapshotVersion in O(1) when the
+// snapshot was updated via setSnapshot, falling back to structural FNV hashing
+// for unit tests that mutate a.snapshot directly.
+func (a *App) snapshotCacheKey() uint64 {
+	if a.snapshotVersion > 0 {
+		return a.snapshotVersion
+	}
+	return uiCacheSnapshotHash(a.snapshot)
+}
+
 func (a *App) cachedDetectedEnvironment() NetworkEnvironment {
 	tunnel := a.cachedProxyTunnel()
 	key := detectedEnvCacheKey{
 		lastRefresh:       a.lastRefresh,
-		snapHash:          uiCacheSnapshotHash(a.snapshot),
+		snapHash:          a.snapshotCacheKey(),
 		adaptersLen:       len(a.snapshot.Adapters),
 		routesLen:         len(a.snapshot.Routes),
 		elevated:          a.snapshot.Elevated,
@@ -435,7 +454,7 @@ type cachedPhysicalLine struct {
 func (a *App) cachedPhysicalLines() ([]cachedPhysicalLine, []EgressPreference) {
 	key := physicalLineOrderCacheKey{
 		lastRefresh: a.lastRefresh,
-		snapHash:    uiCacheSnapshotHash(a.snapshot),
+		snapHash:    a.snapshotCacheKey(),
 		adaptersLen: len(a.snapshot.Adapters),
 		routesLen:   len(a.snapshot.Routes),
 	}
@@ -544,7 +563,7 @@ func (a *App) cachedTopBarLinePills() []topBarLinePill {
 	key := topBarPillsCacheKey{
 		skinID:          activeSkinID,
 		lastRefresh:     a.lastRefresh,
-		snapHash:        uiCacheSnapshotHash(a.snapshot),
+		snapHash:        a.snapshotCacheKey(),
 		adaptersLen:     len(a.snapshot.Adapters),
 		routesLen:       len(a.snapshot.Routes),
 		gatewayStamp:    a.lineGateways.stateStamp(),
@@ -950,9 +969,6 @@ func (a *App) dualNetwork(c *ui.Context) {
 			a.nicSelectors(c)
 		})
 		defaultEgressCard(c, a.egressEdit, a.snapshot, a.busy, func(s string) { a.status = s })
-		if !a.proxyCoreDisabled {
-			a.subscriptionCard(c)
-		}
 		a.renderApplyPlan(c)
 		card(c, "应用方案", "", func() {
 			ui.Row(c).Wrap().Gap(10).Children(func() {
@@ -1249,13 +1265,13 @@ const (
 	settingsTabNetwork = 2
 )
 
-var settingsTabTitles = []string{"常规", "代理与订阅", "网络与备份"}
+var settingsTabTitles = []string{"常规", "透明网关", "网络与备份"}
 
 func settingsIssueTab(key string) int {
 	switch key {
 	case "wiredName", "wifiName", "wifiSSID":
 		return settingsTabGeneral
-	case "controllerURL", "proxyGroup", "flclashPath", "subscriptionInterval", "profileOverrides":
+	case "gatewayUpstreamProxy", "proxyDiscovery":
 		return settingsTabProxy
 	default:
 		return settingsTabNetwork
@@ -1347,10 +1363,8 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 		case settingsTabProxy:
 			a.settingsFlClashCard(c, issues)
 			if !a.proxyCoreDisabled {
-				a.subscriptionCard(c)
-				a.settingsSubscriptionCard(c, issues)
+				a.settingsGatewayDNSCard(c)
 			}
-			a.settingsOpenSourceProxyCard(c)
 		case settingsTabNetwork:
 			if twoCol {
 				ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Stretch).Children(func() {
@@ -1370,21 +1384,54 @@ func (a *App) settingsBodyWithIssues(c *ui.Context, issues []settingsIssue) {
 	})
 }
 
+const settingsCustomChoiceLabel = "自定义…"
+
 func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) ui.Element {
-	return cardIcon(c, iconPower, "启动与线路", "", func() {
-		if ui.Checkbox(c, &a.startupEnabled, "开机自启（登录系统后自动启动）").
+	return cardIcon(c, iconPower, "启动与无线", "", func() {
+		if ui.Checkbox(c, &a.startupEnabled, "开机自启").
 			Disabled(a.busy || a.startup == nil).Changed() {
 			a.setStartup(a.startupEnabled)
 		}
-		if ui.Checkbox(c, &a.autoApplyOnStart, "启动时自动应用已保存的网络方案").Changed() {
-			a.setAutoApplyOnStart(a.autoApplyOnStart)
-		}
-		if ui.Checkbox(c, &a.silentStart, "静默启动（启动时隐藏到系统托盘）").Changed() {
+		if ui.Checkbox(c, &a.silentStart, "静默启动").Changed() {
 			a.setSilentStart(a.silentStart)
 		}
-		ui.Checkbox(c, &a.autoConnectWifi, "自动连接指定的无线网络")
+		ui.Checkbox(c, &a.autoConnectWifi, "自动连接无线网络")
 		if a.autoConnectWifi {
-			settingsInput(c, &a.wifiAutoConnectSSID, "开机自动连接的无线网络", "无线网络名称 (SSID)", 0, settingsIssueFor(issues, "wifiSSID"))
+			const unsetLabel = "未选择"
+			options := make([]string, 0, len(a.savedWifiProfiles)+2)
+			options = append(options, unsetLabel)
+			curSSID := strings.TrimSpace(a.wifiAutoConnectSSID)
+			inSaved := false
+			for _, name := range a.savedWifiProfiles {
+				options = append(options, name)
+				if name == curSSID {
+					inSaved = true
+				}
+			}
+			options = append(options, settingsCustomChoiceLabel)
+
+			selected := unsetLabel
+			switch {
+			case a.customWifiInput || (curSSID != "" && !inSaved):
+				selected = settingsCustomChoiceLabel
+			case curSSID != "":
+				selected = curSSID
+			}
+			if settingsSelect(c, &selected, "目标无线网络", options, 0, settingsIssueFor(issues, "wifiSSID")).Changed() {
+				switch selected {
+				case unsetLabel:
+					a.customWifiInput = false
+					a.wifiAutoConnectSSID = ""
+				case settingsCustomChoiceLabel:
+					a.customWifiInput = true
+				default:
+					a.customWifiInput = false
+					a.wifiAutoConnectSSID = selected
+				}
+			}
+			if a.customWifiInput || (curSSID != "" && !inSaved) {
+				settingsInput(c, &a.wifiAutoConnectSSID, "无线网络名称", "输入已保存的 Wi-Fi 名称", 0, settingsIssueFor(issues, "wifiSSID"))
+			}
 			if strings.TrimSpace(a.wifiAutoConnectSSID) != "" && !a.wifiLocationAllowed {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "位置服务未开启").FontSize(fontCaption).TextColor(warning)
@@ -1448,17 +1495,8 @@ func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 	width, _ := c.Size()
 	compactRow := width < 920
 	lines, order := a.cachedPhysicalLines()
-	subtitle := "排第 1 的是默认主线路，断线时按顺序自动切换，恢复后自动切回（支持拖拽、上下移动或一键设为主线路）。"
-	if a.scheme == nil || len(a.scheme.DefaultEgress) == 0 {
-		env := a.detectedEnvironment()
-		subtitle = onboardingTopologySummary(NetworkTopology{
-			PhysicalCount: env.PhysicalCount,
-			EthernetCount: env.EthernetCount,
-			WiFiCount:     env.WiFiCount,
-		})
-	}
 	dirty := a.egressEdit != nil && a.egressEdit.Dirty
-	secondaryCard(c, iconLines, "主线路与多网卡优先级", subtitle, func() {
+	secondaryCard(c, iconLines, "主线路与多网卡优先级", "", func() {
 		if !dirty && len(order) > 1 {
 			ui.Button(c, "按联网状态推荐排序").Height(26).Radius(7).Shrink(0).Disabled(a.busy).OnClick(func() {
 				if ed := a.ensureEgressEditor(); ed != nil {
@@ -1468,7 +1506,6 @@ func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 			})
 		}
 	}, func() {
-		ui.Text(c, subtitle).FontSize(fontSmall).TextColor(muted)
 		if len(order) == 0 {
 			ui.Text(c, "未检测到物理网卡，请连接网线或 Wi-Fi 后刷新。").FontSize(fontSmall).TextColor(muted)
 			return
@@ -1648,81 +1685,168 @@ func (a *App) settingsPrimaryLineCard(c *ui.Context) {
 }
 
 func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
-	cardIcon(c, iconPlug, "代理内核联动", "可选扩展 · 不开启也能完整使用多网卡主备、规则分流、VPN 共存与 DNS 等全部路由能力", func() {
+	cardIcon(c, iconPlug, "透明网关与代理转发", "", func() {
 		enabled := !a.proxyCoreDisabled
-		if ui.Checkbox(c, &enabled, "启用本地代理内核联动（兼容开源 Mihomo 内核）").Changed() {
+		if ui.Checkbox(c, &enabled, "启用透明网关").Changed() {
 			a.proxyCoreDisabled = !enabled
+			a.gatewayEnabled = enabled
 		}
 		if a.proxyCoreDisabled {
-			if a.envProbe.ExecutablePath != "" || a.envProbe.ControllerOK {
-				detectedName := resolveActiveProxyDisplayName(a.appSettings, a.envProbe.ExecutablePath)
-				hint := "检测到本机已安装代理程序，可一键开启联动，接管订阅与程序/域名分流。"
-				if detectedName != "" {
-					hint = fmt.Sprintf("检测到本机已安装代理程序（%s），可一键开启联动，接管订阅与程序/域名分流。", detectedName)
-				}
-				ui.Row(c).FillWidth().Wrap().Padding(10, 12).Gap(10).Radius(9).
-					Background(blue.Alpha(0.08)).Border(1, blue.Alpha(0.28)).AlignItems(ui.Center).Children(func() {
-					statusLed(c, blue, 6)
-					ui.Text(c, hint).
-						FontSize(fontSmall).TextColor(blue).Grow(1).MinWidth(180)
-					ui.Button(c, "开启联动").Height(28).Radius(8).Shrink(0).
-						Background(blue.Alpha(0.14)).Border(1, blue.Alpha(0.42)).TextColor(blue).
-						Disabled(a.busy).OnClick(func() {
-						a.proxyCoreDisabled = false
-					})
-				})
-			}
-			ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Radius(10).Background(raised.Alpha(0.55)).Border(1, line).Children(func() {
-				ui.Text(c, "开启代理内核联动后将解锁以下能力").FontSize(fontCaption).Bold().TextColor(muted)
-				secondaryPoint(c, iconRoute, "按程序与域名细粒度分流，并可在拓扑图直接拖拽调整走直连或代理", muted)
-				secondaryPoint(c, iconCloud, "多订阅源集中管理、定时自动更新与配置合并", muted)
-				secondaryPoint(c, iconShield, "受管 DNS 预装路由、防回环保护与代理内核控制器状态监控", muted)
-			})
 			return
 		}
-		ui.Checkbox(c, &a.autoStartFlClash, "应用方案时若代理程序未运行则自动启动")
-		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
-			settingsSelect(c, &a.defaultProxyGroup, "默认代理组", a.proxyGroups, 0, settingsIssueFor(issues, "proxyGroup"))
-			iconButton(c, iconRefresh, "读取代理组").OnClick(a.refreshProxyGroups)
-		})
-		if settingsIssueFor(issues, "controllerURL") != "" || settingsIssueFor(issues, "flclashPath") != "" || settingsIssueFor(issues, "profileOverrides") != "" {
-			a.showCustomProxyParams = true
-		}
-		ui.Collapsible(c, "高级连接与 YAML 覆盖", &a.showCustomProxyParams, func() {
-			ui.Column(c).FillWidth().Gap(8).Padding(6, 0, 0, 0).Children(func() {
-				ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.End).Children(func() {
-					settingsInput(c, &a.controllerURL, "控制器地址", "http://127.0.0.1:9090", 0, settingsIssueFor(issues, "controllerURL"))
-					settingsInput(c, &a.controllerSecret, "访问密钥", "留空自动检测", 0, "").Password()
-					iconButton(c, iconBolt, "测试控制器连接").OnClick(a.testControllerConnection)
-				})
-				if a.controllerTest != "" {
-					ui.Text(c, a.controllerTest).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(a.controllerTest)
-				}
-				settingsInput(c, &a.flClashExePath, "代理程序路径", "留空自动检测", 0, settingsIssueFor(issues, "flclashPath"))
-				ui.Text(c, "YAML 配置覆盖").FontSize(fontCaption).TextColor(muted)
-				ui.TextArea(c, &a.profileOverrides).Placeholder("name: value   # null 删除").Height(120).FillWidth()
-				if message := settingsIssueFor(issues, "profileOverrides"); message != "" {
-					ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
-				}
-			})
-		})
-	})
-}
 
-func (a *App) settingsSubscriptionCard(c *ui.Context, issues []settingsIssue) {
-	cardIcon(c, iconCloud, "订阅更新策略", "", func() {
-		ui.Row(c).FillWidth().Wrap().Gap(12).AlignItems(ui.End).Children(func() {
-			ui.Checkbox(c, &a.autoUpdateSubscription, "定时自动更新订阅")
-			if a.autoUpdateSubscription {
-				settingsInput(c, &a.subscriptionInterval, "更新间隔（分钟）", "30", 140, settingsIssueFor(issues, "subscriptionInterval"))
+		// 1. Tier-1 Upstream Proxy selector (auto-detected local SOCKS5/HTTP listeners + TUN fallback + custom).
+		const autoTUNLabel = "自动走代理 TUN 网卡"
+		curUpstream := strings.TrimSpace(a.gatewayUpstreamProxy)
+		upstreamOpts := make([]string, 0, len(a.detectedProxyListeners)+2)
+		upstreamOptAddr := make(map[string]string, len(a.detectedProxyListeners))
+		upstreamOpts = append(upstreamOpts, autoTUNLabel)
+		matchedUpstreamLabel := ""
+		for _, ln := range a.detectedProxyListeners {
+			lbl := fmt.Sprintf("%s (%s)", ln.Addr, ln.ProcessName)
+			upstreamOpts = append(upstreamOpts, lbl)
+			upstreamOptAddr[lbl] = ln.Addr
+			if strings.EqualFold(curUpstream, ln.Addr) ||
+				strings.EqualFold(curUpstream, "socks5://"+ln.Addr) ||
+				strings.EqualFold(curUpstream, "http://"+ln.Addr) {
+				matchedUpstreamLabel = lbl
+			}
+		}
+		upstreamOpts = append(upstreamOpts, settingsCustomChoiceLabel)
+
+		upstreamSel := autoTUNLabel
+		switch {
+		case a.customUpstreamInput || (curUpstream != "" && matchedUpstreamLabel == ""):
+			upstreamSel = settingsCustomChoiceLabel
+		case matchedUpstreamLabel != "":
+			upstreamSel = matchedUpstreamLabel
+		}
+		if settingsSelect(c, &upstreamSel, "默认上游代理", upstreamOpts, 0, settingsIssueFor(issues, "gatewayUpstreamProxy")).Changed() {
+			switch upstreamSel {
+			case autoTUNLabel:
+				a.customUpstreamInput = false
+				a.gatewayUpstreamProxy = ""
+			case settingsCustomChoiceLabel:
+				a.customUpstreamInput = true
+			default:
+				a.customUpstreamInput = false
+				if addr, ok := upstreamOptAddr[upstreamSel]; ok {
+					a.gatewayUpstreamProxy = addr
+				}
+			}
+		}
+		if a.customUpstreamInput || (curUpstream != "" && matchedUpstreamLabel == "") {
+			settingsInput(c, &a.gatewayUpstreamProxy, "自定义上游地址", "127.0.0.1:7890 / socks5://... / http://...", 0, settingsIssueFor(issues, "gatewayUpstreamProxy"))
+		}
+
+		// 2. Tier-2 Default Proxy TUN adapter selector (directly visible; handles multiple proxy apps cleanly).
+		candidates := listGatewayProxyTUNCandidates(a.engine.Store.Root, a.snapshot, a.appSettings)
+		onlineCount := 0
+		firstOnlineName := ""
+		for _, ad := range candidates {
+			if ad.Up {
+				onlineCount++
+				if firstOnlineName == "" {
+					firstOnlineName = ad.Name
+				}
+			}
+		}
+		autoProxyTUNLabel := "自动识别"
+		if onlineCount == 1 && firstOnlineName != "" {
+			autoProxyTUNLabel = "自动识别 (" + firstOnlineName + ")"
+		} else if onlineCount > 1 {
+			autoProxyTUNLabel = fmt.Sprintf("自动识别（检测到 %d 个代理 TUN）", onlineCount)
+		}
+		tunOpts := make([]string, 0, len(candidates)+2)
+		tunOptValue := make(map[string]string, len(candidates)+1)
+		tunOpts = append(tunOpts, autoProxyTUNLabel)
+		curTUN := strings.TrimSpace(a.proxyTunnelInterface)
+		matchedTUNLabel := ""
+		for _, ad := range candidates {
+			ip := firstUsableAdapterIPv4(ad.Addresses)
+			lbl := ad.Name
+			if ip.IsValid() {
+				lbl = fmt.Sprintf("%s (%s)", ad.Name, ip.String())
+			}
+			if !ad.Up {
+				lbl += " · 离线"
+			}
+			tunOpts = append(tunOpts, lbl)
+			tunOptValue[lbl] = ad.Name
+			if curTUN != "" && adapterMatchesInterface(ad, curTUN) {
+				matchedTUNLabel = lbl
+			}
+		}
+		if curTUN != "" && matchedTUNLabel == "" {
+			lbl := curTUN + " · 未在线"
+			tunOpts = append(tunOpts, lbl)
+			tunOptValue[lbl] = curTUN
+			matchedTUNLabel = lbl
+		}
+		tunSel := autoProxyTUNLabel
+		if matchedTUNLabel != "" {
+			tunSel = matchedTUNLabel
+		}
+		if settingsSelect(c, &tunSel, "默认代理 TUN 网卡", tunOpts, 0, settingsIssueFor(issues, "proxyDiscovery")).Changed() {
+			if tunSel == autoProxyTUNLabel {
+				a.proxyTunnelInterface = ""
+			} else if val, ok := tunOptValue[tunSel]; ok {
+				a.proxyTunnelInterface = val
+			}
+		}
+
+		// 3. Optional extra anti-loop process selector under collapsed Advanced.
+		ui.Collapsible(c, "高级", &a.showCustomProxyParams, func() {
+			const autoExeLabel = "自动识别"
+			curExe := strings.TrimSpace(a.proxyExecutableName)
+			exeOpts := []string{autoExeLabel}
+			seenExe := map[string]bool{}
+			matchedExe := ""
+			for _, ln := range a.detectedProxyListeners {
+				name := strings.TrimSpace(ln.ProcessName)
+				if name == "" || seenExe[strings.ToLower(name)] {
+					continue
+				}
+				seenExe[strings.ToLower(name)] = true
+				exeOpts = append(exeOpts, name)
+				if strings.EqualFold(curExe, name) {
+					matchedExe = name
+				}
+			}
+			exeOpts = append(exeOpts, settingsCustomChoiceLabel)
+			exeSel := autoExeLabel
+			switch {
+			case a.customProxyExeInput || (curExe != "" && matchedExe == ""):
+				exeSel = settingsCustomChoiceLabel
+			case matchedExe != "":
+				exeSel = matchedExe
+			}
+			if settingsSelect(c, &exeSel, "额外防回环代理进程", exeOpts, 0, "").Changed() {
+				switch exeSel {
+				case autoExeLabel:
+					a.customProxyExeInput = false
+					a.proxyExecutableName = ""
+				case settingsCustomChoiceLabel:
+					a.customProxyExeInput = true
+				default:
+					a.customProxyExeInput = false
+					a.proxyExecutableName = exeSel
+				}
+			}
+			if a.customProxyExeInput || (curExe != "" && matchedExe == "") {
+				settingsInput(c, &a.proxyExecutableName, "自定义进程名", "如 sing-box.exe", 0, "")
 			}
 		})
 	})
 }
 
-func (a *App) settingsFallbackCard(c *ui.Context) {
-	cardIcon(c, iconUndo, "自动回退", "", func() {
-		ui.Checkbox(c, &a.autoFallback, "启用自动探测与回退")
+func (a *App) settingsGatewayDNSCard(c *ui.Context) {
+	cardIcon(c, iconGlobe, "透明网关 DNS", "", func() {
+		a.dnsPage(c)
+		ui.Row(c).FillWidth().Children(func() {
+			ui.Box(c).Grow(1)
+			primaryButton(c, "保存并应用 DNS").Disabled(a.busy).OnClick(a.saveDNSSettings)
+		})
 	})
 }
 
@@ -1731,50 +1855,12 @@ func (a *App) settingsNetworkCard(c *ui.Context) {
 }
 
 func (a *App) settingsNetworkCardWithIssues(c *ui.Context, issues []settingsIssue) ui.Element {
-	return cardIcon(c, iconShield, "保护与 DNS", "", func() {
-		ui.Checkbox(c, &a.autoFallback, "线路故障自动切换（假在线自动绕开）")
+	return cardIcon(c, iconShield, "网络保护", "", func() {
+		ui.Checkbox(c, &a.autoFallback, "线路故障自动切换")
 		if !a.proxyCoreDisabled {
-			ui.Checkbox(c, &a.protectProxyEgress, "防回环出口保护（关闭物理网卡 IPv4 转发）")
-			ui.Checkbox(c, &a.blockIPv6Egress, "拦截 IPv6 默认出口绕行")
-			ui.Checkbox(c, &a.managedDNS, "域名解析先装路由再返回（受管 DNS）")
-			if a.managedDNS {
-				settingsInput(c, &a.managedDNSListen, "监听地址", "127.0.0.1:5359", 240, settingsIssueFor(issues, "managedDNSListen"))
-				a.settingsManagedDNSStatus(c)
-			}
+			ui.Checkbox(c, &a.protectProxyEgress, "防回环出口保护")
+			ui.Checkbox(c, &a.blockIPv6Egress, "拦截 IPv6 默认出口")
 		}
-		if settingsIssueFor(issues, "companyDNS") != "" || (!a.proxyCoreDisabled && settingsIssueFor(issues, "additionalDirectExclusions") != "") {
-			a.showNetworkDNSAdvanced = true
-		}
-		dnsSectionTitle := "回退 DNS 设置"
-		if !a.proxyCoreDisabled {
-			dnsSectionTitle = "DNS 接管与自定义直连排除"
-		}
-		ui.Collapsible(c, dnsSectionTitle, &a.showNetworkDNSAdvanced, func() {
-			ui.Column(c).FillWidth().Gap(10).Padding(8, 0, 0, 0).Children(func() {
-				ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Checkbox(c, &a.companyDNSManual, "手动指定回退 DNS")
-					if !a.companyDNSManual {
-						detected := a.detectCompanyDNS()
-						ui.Text(c, "自动 · "+fallbackText(detected, "检测中")).FontSize(fontSmall).TextColor(muted)
-					}
-				})
-				if a.companyDNSManual {
-					settingsInput(c, &a.companyDNS, "回退 DNS", "192.168.1.1", 240, settingsIssueFor(issues, "companyDNS"))
-				}
-				if !a.proxyCoreDisabled {
-					ui.Text(c, "额外直连排除").FontSize(fontCaption).TextColor(muted)
-					ui.TextArea(c, &a.additionalDirectExclusions).Placeholder("每行一个 IP、CIDR 或域名").Height(76).FillWidth()
-					if message := settingsIssueFor(issues, "additionalDirectExclusions"); message != "" {
-						ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
-					}
-					a.dnsPage(c)
-					ui.Row(c).FillWidth().Children(func() {
-						ui.Box(c).Grow(1)
-						primaryButton(c, "保存并应用 DNS").Disabled(a.busy).OnClick(a.saveDNSSettings)
-					})
-				}
-			})
-		})
 	})
 }
 
@@ -1982,7 +2068,7 @@ func truncateRunes(value string, limit int) string {
 
 func (a *App) settingsBackupCard(c *ui.Context) {
 	backupDir := filepath.Join(a.engine.Store.Root, "backups")
-	secondaryCard(c, iconArchive, "配置备份与恢复", "备份目录："+backupDir, func() {
+	secondaryCard(c, iconArchive, "配置备份与恢复", "", func() {
 		ui.Button(c, "立即备份").Height(28).Radius(8).Shrink(0).Disabled(a.busy).OnClick(a.createConfigurationBackupNow)
 		ui.Button(c, "导出配置").Height(28).Radius(8).Shrink(0).Disabled(a.busy).OnClick(a.exportConfigurationBackup)
 		ui.Button(c, "导入恢复").Height(28).Radius(8).Shrink(0).Disabled(a.busy).OnClick(a.importConfigurationBackup)
@@ -1990,7 +2076,7 @@ func (a *App) settingsBackupCard(c *ui.Context) {
 		info := a.configBackupInfo
 		infoColor := teal
 		if info == "" || info == "尚未创建本地备份" {
-			info = "备份目录：" + backupDir + "（支持一键打包导出或跨机导入配置）"
+			info = backupDir
 			infoColor = muted
 		}
 		ui.Text(c, info).FontSize(fontCaption).TextColor(infoColor).SingleLine().Tooltip(info)
@@ -2142,7 +2228,6 @@ func (a *App) diagnosticOverviewCard(c *ui.Context) {
 						}
 						diagStatPill(c, txt, col)
 					}
-					ui.Text(c, "点击右侧「运行诊断」检测网卡、网关、DNS 与路由健康状态").FontSize(fontCaption).TextColor(muted).SingleLine()
 				}
 			})
 			ui.Row(c).Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -2205,26 +2290,54 @@ func diagnosticResultRow(c *ui.Context, item DiagnosticItem) {
 }
 
 func (a *App) ruleSimulatorCard(c *ui.Context) {
-	cardIcon(c, iconRoute, "规则模拟器", "", func() {
+	cardIcon(c, iconRoute, "流向实测", "", func() {
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.End).Children(func() {
 			target := formInput(c, &a.simulationInput, "目标", "域名 / IP / 程序路径", 0)
 			ui.Select(c, &a.simulationKind, []string{"自动", "域名", "IP", "程序"}).Label("类型").Width(96)
-			ui.Button(c, "模拟").Width(84).Height(34).Radius(9).Shrink(0).Disabled(a.simulationRunning).OnClick(a.runSimulation)
+			ui.Button(c, "实测").Width(84).Height(34).Radius(9).Shrink(0).Disabled(a.simulationRunning).OnClick(a.runSimulation)
 			if target.Submitted() && !a.simulationRunning {
 				a.runSimulation()
 			}
 		})
 		if a.simulationResult.Input != "" {
-			ui.Column(c).FillWidth().Gap(6).Padding(10, 12).Radius(9).Background(raised).Border(1, line).Children(func() {
+			res := a.simulationResult
+			summaryCol := teal
+			borderCol := line
+			if res.Diverged {
+				summaryCol = danger
+				borderCol = danger.Alpha(0.45)
+			}
+			ui.Column(c).FillWidth().Gap(6).Padding(10, 12).Radius(9).Background(raised).Border(1, borderCol).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, simulationSummary(a.simulationResult)).FontSize(fontSmall).Bold().TextColor(teal).Grow(1).MinWidth(0)
-					iconButton(c, iconCollapse, "关闭模拟结果").Disabled(a.simulationRunning).OnClick(func() { a.simulationResult = SimulationResult{} })
+					ui.Text(c, simulationSummary(res)).FontSize(fontSmall).Bold().TextColor(summaryCol).Grow(1).MinWidth(0)
+					iconButton(c, iconCollapse, "关闭实测结果").Disabled(a.simulationRunning).OnClick(func() { a.simulationResult = SimulationResult{} })
 				})
-				ui.Text(c, "出口："+fallbackText(a.displayAdapterName(a.simulationResult.Adapter), "默认线路")).FontSize(fontCaption).TextColor(muted)
-				if a.simulationResult.Note != "" {
-					ui.Text(c, a.simulationResult.Note).FontSize(fontCaption).TextColor(warning)
+				ui.Text(c, "实际出口："+fallbackText(a.displayAdapterName(res.Adapter), "默认线路")).FontSize(fontCaption).TextColor(muted)
+				if res.LiveChecked && res.Diverged && res.ExpectedAdapter != "" {
+					ui.Text(c, "配置预期："+fallbackText(res.ExpectedLine, "直连")+" → "+a.displayAdapterName(res.ExpectedAdapter)).FontSize(fontCaption).TextColor(warning)
 				}
-				for _, step := range a.simulationResult.Steps {
+				if len(res.ResolvedIPs) > 0 {
+					dnsText := "DNS 解析：" + strings.Join(res.ResolvedIPs, ", ")
+					dnsCol := muted
+					if res.ResolvedFakeIP {
+						dnsText += "（Fake-IP）"
+						dnsCol = warning
+					}
+					ui.Text(c, dnsText).FontSize(fontCaption).TextColor(dnsCol)
+				}
+				if res.OSRoutePrefix != "" {
+					ui.Text(c, fmt.Sprintf("系统路由：%s → %s（%s）", res.OSRoutePrefix, a.displayAdapterName(res.OSRouteAdapter), fallbackText(res.OSRouteNextHop, "直连"))).FontSize(fontCaption).TextColor(muted)
+				}
+				if res.ProxyLiveMatched != "" {
+					ui.Text(c, "代理内核实测："+res.ProxyLiveMatched).FontSize(fontCaption).TextColor(muted)
+				}
+				if res.DuplicateRule != "" {
+					ui.Text(c, "重复规则："+res.DuplicateRule).FontSize(fontCaption).TextColor(warning)
+				}
+				if res.Note != "" {
+					ui.Text(c, res.Note).FontSize(fontCaption).TextColor(warning)
+				}
+				for _, step := range res.Steps {
 					ui.Text(c, "· "+step).FontSize(fontCaption).TextColor(muted)
 				}
 			})
@@ -2276,46 +2389,63 @@ func (a *App) pathMTUCard(c *ui.Context) {
 	})
 }
 
+type settingsPresetOption struct {
+	label string
+	value string
+}
+
+var diagDNSHostPresets = []settingsPresetOption{
+	{label: "默认 (www.baidu.com)", value: ""},
+	{label: "www.qq.com", value: "www.qq.com"},
+	{label: "www.google.com", value: "www.google.com"},
+	{label: "github.com", value: "github.com"},
+}
+
+var diagDelayURLPresets = []settingsPresetOption{
+	{label: "默认 (gstatic 204)", value: ""},
+	{label: "Cloudflare 204", value: "https://cp.cloudflare.com/generate_204"},
+	{label: "Google 204", value: "https://www.google.com/generate_204"},
+}
+
+func renderPresetSelectOrInput(c *ui.Context, value *string, customFlag *bool, label, customPlaceholder string, presets []settingsPresetOption, issue string) {
+	opts := make([]string, 0, len(presets)+1)
+	byLabel := make(map[string]string, len(presets))
+	cur := strings.TrimSpace(*value)
+	matchedLabel := ""
+	for _, p := range presets {
+		opts = append(opts, p.label)
+		byLabel[p.label] = p.value
+		if strings.EqualFold(cur, p.value) {
+			matchedLabel = p.label
+		}
+	}
+	opts = append(opts, settingsCustomChoiceLabel)
+
+	sel := presets[0].label
+	switch {
+	case *customFlag || (cur != "" && matchedLabel == ""):
+		sel = settingsCustomChoiceLabel
+	case matchedLabel != "":
+		sel = matchedLabel
+	}
+	if settingsSelect(c, &sel, label, opts, 0, issue).Changed() {
+		if sel == settingsCustomChoiceLabel {
+			*customFlag = true
+		} else {
+			*customFlag = false
+			*value = byLabel[sel]
+		}
+	}
+	if *customFlag || (cur != "" && matchedLabel == "") {
+		settingsInput(c, value, "自定义"+label, customPlaceholder, 0, issue)
+	}
+}
+
 func (a *App) settingsAdvancedNetworkCard(c *ui.Context, issues []settingsIssue) ui.Element {
-	return cardIcon(c, iconSliders, "高级网络参数", "", func() {
-		if !a.proxyCoreDisabled {
-			ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
-				settingsInput(c, &a.tunMTU, "TUN MTU", "1452", 160, settingsIssueFor(issues, "tunMTU"))
-				settingsInput(c, &a.tunStack, "TUN 栈", "system / gvisor / mixed", 220, settingsIssueFor(issues, "tunStack"))
-			})
-			ui.Text(c, "TUN 排除网段").FontSize(fontCaption).TextColor(muted)
-			ui.TextArea(c, &a.exclusions).Height(100).FillWidth()
-		}
-		hasExtraIssue := settingsIssueFor(issues, "proxyDiscovery") != "" || settingsIssueFor(issues, "diagnosticsTargets") != ""
-		if hasExtraIssue {
-			a.showCustomProxyParams = true
-		}
-		sectionTitle := "自定义代理内核与诊断参数"
-		if a.proxyCoreDisabled {
-			sectionTitle = "自定义诊断参数"
-		}
-		ui.Collapsible(c, sectionTitle, &a.showCustomProxyParams, func() {
-			ui.Column(c).FillWidth().Gap(8).Padding(6, 0, 0, 0).Children(func() {
-				if !a.proxyCoreDisabled {
-					ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
-						settingsInput(c, &a.proxyTunnelInterface, "隧道接口", "留空自动识别", 0, "")
-						settingsInput(c, &a.proxyExecutableName, "程序文件名", "留空用默认", 0, "")
-					})
-					ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
-						settingsInput(c, &a.proxyExecutablePath, "程序路径覆盖", "留空自动查找", 0, "")
-						settingsInput(c, &a.proxyDataDirectory, "程序数据目录", "留空自动查找", 0, "")
-					})
-				}
-				ui.Row(c).FillWidth().Wrap().Gap(10).Children(func() {
-					settingsInput(c, &a.diagnosticsDNSHost, "解析诊断域名", "留空用默认", 0, settingsIssueFor(issues, "diagnosticsTargets"))
-					settingsInput(c, &a.diagnosticsDelayURL, "延迟测试地址", "留空用默认", 0, "")
-				})
-				if !a.proxyCoreDisabled {
-					if message := settingsIssueFor(issues, "proxyDiscovery"); message != "" {
-						ui.Text(c, message).FontSize(fontCaption).TextColor(danger)
-					}
-				}
-			})
+	return cardIcon(c, iconSliders, "网络诊断目标", "", func() {
+		ui.Column(c).FillWidth().Gap(10).Children(func() {
+			renderPresetSelectOrInput(c, &a.diagnosticsDNSHost, &a.customDiagHostInput, "解析诊断域名", "如 example.com", diagDNSHostPresets, settingsIssueFor(issues, "diagnosticsTargets"))
+			renderPresetSelectOrInput(c, &a.diagnosticsDelayURL, &a.customDiagDelayInput, "延迟测试地址", "如 https://cp.cloudflare.com/generate_204", diagDelayURLPresets, "")
 		})
 	})
 }
@@ -2359,7 +2489,7 @@ func (a *App) modeStatus() (string, ui.Color) {
 		return "仅无线", blue
 	}
 	if a.scheme.Mode == "wired" {
-		return "主线路优先", warning
+		return "主线路直连", warning
 	}
 	return "智能分流", teal
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"net-router/internal/gateway"
 	"net/netip"
 	"sort"
 	"strings"
@@ -25,18 +26,26 @@ const (
 type topoDragKind string
 
 const (
-	topoDragDefault topoDragKind = "default"
-	topoDragProgram topoDragKind = "program"
-	topoDragDomain  topoDragKind = "domain"
-	topoDragRoute   topoDragKind = "route"
-	topoDragProxy   topoDragKind = "proxy"
-	topoDragNIC     topoDragKind = "nic"
+	topoDragDefault       topoDragKind = "default"
+	topoDragProgram       topoDragKind = "program"
+	topoDragDomain        topoDragKind = "domain"
+	topoDragRoute         topoDragKind = "route"
+	topoDragProxy         topoDragKind = "proxy"
+	topoDragNIC           topoDragKind = "nic"
+	topoDragNetMonProgram topoDragKind = "netmon-program"
+	topoDragNetMonDomain  topoDragKind = "netmon-domain"
+	topoDragNetMonIP      topoDragKind = "netmon-ip"
 )
 
 type topoDragPayload struct {
-	Kind  topoDragKind
-	ID    string
-	Label string
+	Kind        topoDragKind
+	ID          string
+	Label       string
+	ProcessPath string
+}
+
+func (p topoDragPayload) FromNetMon() bool {
+	return p.Kind == topoDragNetMonProgram || p.Kind == topoDragNetMonDomain || p.Kind == topoDragNetMonIP
 }
 
 type routeRuleTargetDraft struct {
@@ -54,7 +63,9 @@ type TopologyDraft struct {
 	PrimaryNICID      string
 	ProxyUplinkNICID  string // "" = unchanged, "auto" = automatic dual-NIC, or specific adapter ID
 	ProgramModes      map[string]string
+	ProgramTargets    map[string]routeRuleTargetDraft
 	DomainModes       map[string]string
+	DomainTargets     map[string]routeRuleTargetDraft
 	RouteRuleTargets  map[string]routeRuleTargetDraft
 }
 
@@ -98,7 +109,7 @@ func (d *TopologyDraft) ChangeCount() int {
 	if d.ProxyUplinkNICID != "" {
 		n++
 	}
-	n += len(d.ProgramModes) + len(d.DomainModes) + len(d.RouteRuleTargets)
+	n += len(d.ProgramModes) + len(d.ProgramTargets) + len(d.DomainModes) + len(d.DomainTargets) + len(d.RouteRuleTargets)
 	return n
 }
 
@@ -110,7 +121,17 @@ func (d *TopologyDraft) SetProgramMode(id, mode string) {
 	if d.ProgramModes == nil {
 		d.ProgramModes = make(map[string]string)
 	}
+	delete(d.ProgramTargets, id)
 	d.ProgramModes[id] = mode
+	d.Revision++
+}
+
+func (d *TopologyDraft) SetProgramTarget(id, targetID, targetName string) {
+	if d.ProgramTargets == nil {
+		d.ProgramTargets = make(map[string]routeRuleTargetDraft)
+	}
+	delete(d.ProgramModes, id)
+	d.ProgramTargets[id] = routeRuleTargetDraft{ID: targetID, Name: targetName}
 	d.Revision++
 }
 
@@ -118,7 +139,17 @@ func (d *TopologyDraft) SetDomainMode(id, mode string) {
 	if d.DomainModes == nil {
 		d.DomainModes = make(map[string]string)
 	}
+	delete(d.DomainTargets, id)
 	d.DomainModes[id] = mode
+	d.Revision++
+}
+
+func (d *TopologyDraft) SetDomainTarget(id, targetID, targetName string) {
+	if d.DomainTargets == nil {
+		d.DomainTargets = make(map[string]routeRuleTargetDraft)
+	}
+	delete(d.DomainModes, id)
+	d.DomainTargets[id] = routeRuleTargetDraft{ID: targetID, Name: targetName}
 	d.Revision++
 }
 
@@ -137,6 +168,7 @@ type TopologyWorkbenchState struct {
 	DrawerGroupTarget  string // optional target node filter when opening rules/programs drawer from a sub-group
 	DrawerGroupLabel   string
 	DrawerOpen         bool
+	DrawerWidth        float32
 	ShowOfflineNICs    bool
 	TraceInput         string
 	TraceLastInput     string
@@ -146,7 +178,8 @@ type TopologyWorkbenchState struct {
 	DrawerRenameID     string
 	DrawerRenameText   string
 	QuickRuleInput     string
-	QuickRuleMode      string // "proxy", "direct", or adapter ID
+	QuickRuleMode      string // "proxy", "direct", or adapter label
+	QuickProgTarget    string // target label for adding program rule in drawer
 	Draft              TopologyDraft
 	rulesRev           uint64
 	traceTimerMu       sync.Mutex
@@ -191,35 +224,46 @@ type topoGraphCacheKey struct {
 	wifiDisplay        string
 	adapterNamesRev    uint64
 	proxyDisabled      bool
+	gatewayEnabled     bool
+	gatewayRunning     bool
+	gatewayUpstream    string
+	gatewayNRPT        bool
+	gatewayLastError   string
 	autoFallback       bool
 	proxyClientID      string
 	proxyExeName       string
 	proxyExePath       string
 	flClashExePath     string
-	probeProbedAt      int64
-	probeCtrlOK        bool
-	probeExe           string
-	gatewayStamp       uint64
-	programsLen        int
-	domainsLen         int
-	routeRulesLen      int
-	rulesRev           uint64
-	draftRevision      uint64
-	draftChanges       int
-	draftMode          string
-	draftPrimary       string
-	draftProxyUp       string
-	draftProxyOff      int8 // -1 unset, 0 false, 1 true
-	selectedNode       string
-	selectedGroup      string
-	drawerOpen         bool
-	traceInput         string
-	traceResultPresent bool
-	traceResultInput   string
-	traceResultKind    string
-	traceResultMatched string
-	traceResultLine    string
-	traceResultAdapter string
+	probeProbedAt        int64
+	probeCtrlOK          bool
+	probeExe             string
+	probeRuntimeChecked  bool
+	probeRuntimeSynced   bool
+	probeRuntimeMismatch string
+	gatewayStamp         uint64
+	programsLen          int
+	domainsLen           int
+	routeRulesLen        int
+	rulesRev             uint64
+	draftRevision        uint64
+	draftChanges         int
+	draftMode            string
+	draftPrimary         string
+	draftProxyUp         string
+	draftProxyOff        int8 // -1 unset, 0 false, 1 true
+	selectedNode         string
+	selectedGroup        string
+	drawerOpen           bool
+	traceInput           string
+	traceResultPresent   bool
+	traceResultInput     string
+	traceResultKind      string
+	traceResultMatched   string
+	traceResultLine      string
+	traceResultAdapter   string
+	traceResultDiverged  bool
+	traceResultLive      bool
+	traceResultReason    string
 }
 
 type topoCachedEdge struct {
@@ -246,6 +290,7 @@ type FlowChip struct {
 	TargetNode string // mid:proxy, mid:direct, mid:vpn:..., or nic:...
 	TargetText string
 	Modified   bool
+	Duplicate  bool
 }
 
 // FlowRuleGroup partitions source rules by their actual destination handler or
@@ -269,6 +314,7 @@ type FlowVPNNode struct {
 	RouteCount  int
 	SampleCIDRs []string
 	TrafficBPS  float64
+	IsProxyTUN  bool
 }
 
 // FlowNICHealth classifies live reachability of a physical adapter.
@@ -322,30 +368,47 @@ type FlowGraph struct {
 	PersistedMode      string
 	FallbackReason     string
 	WifiAutoFailover   bool
-	ProxyFeatureEnabled bool
-	ProxyEnabled        bool
-	ProxyOnline         bool
-	ProxyStatusLabel    string
-	ProxyNodeTitle      string
-	ProxyTrafficBPS     float64
-	ProxyUplinkNICID   string
-	ProxyUplinkName    string
-	DirectNICID        string
-	DirectNICName      string
-	DirectTrafficBPS   float64
-	ProgramChips       []FlowChip
-	DomainAndRuleChips []FlowChip
-	ProgramGroups      []FlowRuleGroup
-	RuleGroups         []FlowRuleGroup
-	TotalPrograms      int
-	TotalRules         int
-	VPNs               []FlowVPNNode
-	NICs               []FlowNICNode
-	Edges              []FlowEdge
-	TraceActive        bool
-	TraceHighlightNode map[string]bool
-	TraceSummary       string
-	hasTraffic         bool
+	ProxyFeatureEnabled  bool
+	ProxyEnabled         bool
+	ProxyOnline          bool
+	GatewayEnabled       bool
+	GatewayRunning       bool
+	GatewayStats         gateway.Stats
+	MultiProxyTUNCount   int
+	ProxyStatusLabel     string
+	ProxyNodeTitle       string
+	ProxyRuntimeChecked  bool
+	ProxyRuntimeSynced   bool
+	ProxySyncWarning     string
+	ProxyRuntimePath     string
+	ProxyLiveInterface   string
+	ProxyLiveRules       int
+	ProxyExpectedRules   int
+	ProxyTrafficBPS      float64
+	ProxyUplinkNICID     string
+	ProxyUplinkName      string
+	DirectNICID          string
+	DirectNICName        string
+	DirectTrafficBPS     float64
+	ProgramChips         []FlowChip
+	DomainAndRuleChips   []FlowChip
+	ProgramGroups        []FlowRuleGroup
+	RuleGroups           []FlowRuleGroup
+	TotalPrograms        int
+	TotalRules           int
+	VPNs                 []FlowVPNNode
+	NICs                 []FlowNICNode
+	Edges                []FlowEdge
+	TraceActive          bool
+	TraceHighlightNode   map[string]bool
+	TraceSummary         string
+	TraceLiveChecked     bool
+	TraceDiverged        bool
+	TraceDivergeReason   string
+	TraceExpectedSummary string
+	TraceLiveDetail      string
+	TraceDuplicateRule   string
+	hasTraffic           bool
 }
 
 func rawEgressPrefsEqual(a, b []EgressPreference) bool {
@@ -389,8 +452,10 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		}
 	}
 	tunnel := a.cachedProxyTunnel()
+	gwStats := activeGatewayStats(a.engine.Store.Root)
 	traceResPresent := false
-	traceResInput, traceResKind, traceResMatched, traceResLine, traceResAdapter := "", "", "", "", ""
+	traceResInput, traceResKind, traceResMatched, traceResLine, traceResAdapter, traceResReason := "", "", "", "", "", ""
+	traceResDiverged, traceResLive := false, false
 	if a.topo.TraceResult != nil {
 		traceResPresent = true
 		traceResInput = a.topo.TraceResult.Input
@@ -398,63 +463,78 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		traceResMatched = a.topo.TraceResult.Matched
 		traceResLine = a.topo.TraceResult.Line
 		traceResAdapter = a.topo.TraceResult.Adapter
+		traceResDiverged = a.topo.TraceResult.Diverged
+		traceResLive = a.topo.TraceResult.LiveChecked
+		traceResReason = a.topo.TraceResult.DivergeReason
 	}
 	cacheKey := topoGraphCacheKey{
-		lastRefresh:        a.lastRefresh,
-		snapHash:           uiCacheSnapshotHash(snapshot),
-		adaptersLen:        len(snapshot.Adapters),
-		routesLen:          len(snapshot.Routes),
-		elevated:           snapshot.Elevated,
-		tunnelState:        tunnel.State,
-		tunnelAdapterID:    tunnel.Adapter.ID,
-		tunnelAdapterName:  tunnel.Adapter.Name,
-		tunnelAdapterLUID:  tunnel.Adapter.LUID,
-		hasScheme:          a.scheme != nil,
-		schemeMode:         baseScheme.Mode,
-		schemeWiredID:      baseScheme.WiredID,
-		schemeWiredName:    baseScheme.WiredName,
-		schemeWifiID:       baseScheme.WifiID,
-		schemeWifiName:     baseScheme.WifiName,
-		schemeEnabled:       baseScheme.Enabled,
-		schemeAutoAdapt:     baseScheme.AutoAdaptNICs,
-		schemeProfileActive: profileConfigured(baseScheme),
-		wired:               a.wired,
-		wifi:               a.wifi,
-		wiredDisplay:       a.wiredDisplayName,
-		wifiDisplay:        a.wifiDisplayName,
-		adapterNamesRev:    a.adapterNamesRev,
-		proxyDisabled:      settings.ProxyCoreDisabled,
-		autoFallback:       settings.AutoFallback,
-		proxyClientID:      settings.ProxyClientID,
-		proxyExeName:       settings.ProxyExecutableName,
-		proxyExePath:       settings.ProxyExecutablePath,
-		flClashExePath:     settings.FlClashExePath,
-		probeProbedAt:      a.envProbe.ProbedAt.UnixNano(),
-		probeCtrlOK:        a.envProbe.ControllerOK,
-		probeExe:           a.envProbe.ExecutablePath,
-		gatewayStamp:       a.lineGateways.stateStamp(),
-		programsLen:        len(a.programs),
-		domainsLen:         len(a.domainRules),
-		routeRulesLen:      len(a.routeRules),
-		rulesRev:           a.topo.rulesRev,
-		draftRevision:      a.topo.Draft.Revision,
-		draftChanges:       a.topo.Draft.ChangeCount(),
-		draftMode:          a.topo.Draft.ModeOverride,
-		draftPrimary:       a.topo.Draft.PrimaryNICID,
-		draftProxyUp:       a.topo.Draft.ProxyUplinkNICID,
-		draftProxyOff:      draftProxyOff,
-		selectedNode:       a.topo.SelectedNodeID,
-		selectedGroup:      a.topo.SelectedGroupKey,
-		drawerOpen:         a.topo.DrawerOpen,
-		traceInput:         strings.TrimSpace(a.topo.TraceInput),
-		traceResultPresent: traceResPresent,
-		traceResultInput:   traceResInput,
-		traceResultKind:    traceResKind,
-		traceResultMatched: traceResMatched,
-		traceResultLine:    traceResLine,
-		traceResultAdapter: traceResAdapter,
+		lastRefresh:          a.lastRefresh,
+		snapHash:             a.snapshotCacheKey(),
+		adaptersLen:          len(snapshot.Adapters),
+		routesLen:            len(snapshot.Routes),
+		elevated:             snapshot.Elevated,
+		tunnelState:          tunnel.State,
+		tunnelAdapterID:      tunnel.Adapter.ID,
+		tunnelAdapterName:    tunnel.Adapter.Name,
+		tunnelAdapterLUID:    tunnel.Adapter.LUID,
+		hasScheme:            a.scheme != nil,
+		schemeMode:           baseScheme.Mode,
+		schemeWiredID:        baseScheme.WiredID,
+		schemeWiredName:      baseScheme.WiredName,
+		schemeWifiID:         baseScheme.WifiID,
+		schemeWifiName:       baseScheme.WifiName,
+		schemeEnabled:        baseScheme.Enabled,
+		schemeAutoAdapt:      baseScheme.AutoAdaptNICs,
+		schemeProfileActive:  profileConfigured(baseScheme),
+		wired:                a.wired,
+		wifi:                 a.wifi,
+		wiredDisplay:         a.wiredDisplayName,
+		wifiDisplay:          a.wifiDisplayName,
+		adapterNamesRev:      a.adapterNamesRev,
+		proxyDisabled:        settings.ProxyCoreDisabled,
+		gatewayEnabled:       settings.GatewayEnabled,
+		gatewayRunning:       gwStats.Running,
+		gatewayUpstream:      gwStats.UpstreamProxy,
+		gatewayNRPT:          gwStats.NRPTActive,
+		gatewayLastError:     gwStats.LastError,
+		autoFallback:         settings.AutoFallback,
+		proxyClientID:        settings.ProxyClientID,
+		proxyExeName:         settings.ProxyExecutableName,
+		proxyExePath:         settings.ProxyExecutablePath,
+		flClashExePath:       settings.FlClashExePath,
+		probeProbedAt:        a.envProbe.ProbedAt.UnixNano(),
+		probeCtrlOK:          a.envProbe.ControllerOK,
+		probeExe:             a.envProbe.ExecutablePath,
+		probeRuntimeChecked:  a.envProbe.RuntimeChecked,
+		probeRuntimeSynced:   a.envProbe.RuntimeSynced,
+		probeRuntimeMismatch: a.envProbe.RuntimeMismatch,
+		gatewayStamp:         a.lineGateways.stateStamp(),
+		programsLen:          len(a.programs),
+		domainsLen:           len(a.domainRules),
+		routeRulesLen:        len(a.routeRules),
+		rulesRev:             a.topo.rulesRev,
+		draftRevision:        a.topo.Draft.Revision,
+		draftChanges:         a.topo.Draft.ChangeCount(),
+		draftMode:            a.topo.Draft.ModeOverride,
+		draftPrimary:         a.topo.Draft.PrimaryNICID,
+		draftProxyUp:         a.topo.Draft.ProxyUplinkNICID,
+		draftProxyOff:        draftProxyOff,
+		selectedNode:         a.topo.SelectedNodeID,
+		selectedGroup:        a.topo.SelectedGroupKey,
+		drawerOpen:           a.topo.DrawerOpen,
+		traceInput:           strings.TrimSpace(a.topo.TraceInput),
+		traceResultPresent:   traceResPresent,
+		traceResultInput:     traceResInput,
+		traceResultKind:      traceResKind,
+		traceResultMatched:   traceResMatched,
+		traceResultLine:      traceResLine,
+		traceResultAdapter:   traceResAdapter,
+		traceResultDiverged:  traceResDiverged,
+		traceResultLive:      traceResLive,
+		traceResultReason:    traceResReason,
 	}
 	if a.topo.cachedGraphValid && a.topo.cachedGraphKey == cacheKey && rawEgressPrefsEqual(a.topo.cachedGraphEgress, baseScheme.DefaultEgress) {
+		a.topo.cachedGraph.GatewayStats = gwStats
 		a.refreshFlowGraphTraffic(&a.topo.cachedGraph)
 		return a.topo.cachedGraph
 	}
@@ -532,21 +612,56 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	effectiveScheme.Mode = effectiveMode
 	effectiveScheme = effectiveSplitSchemeForGateways(effectiveScheme, snapshot, wiredDown, wifiDown)
 
-	proxyEnabled := !settings.ProxyCoreDisabled && env.ProxyState != EnvProxyNotInstalled
-	proxyOnline := proxyEnabled && env.ProxyState == EnvProxyTunnelOnline
+	proxyEnabled := (!settings.ProxyCoreDisabled && env.ProxyState != EnvProxyNotInstalled) || gwStats.Running
+	proxyOnline := (proxyEnabled && env.ProxyState == EnvProxyTunnelOnline) || gwStats.Running
 	proxyActiveFlow := proxyEnabled && proxyOnline && effectiveMode != "wired"
 
+	runtimePath := env.ProxyRuntimePath
+	if runtimePath == "" && !gwStats.Running {
+		runtimePath = expectedRuntimeProfilePath(a.engine.Store.Root, effectiveMode)
+	}
+	proxyStatusLabel := env.ProxyLabel
+	proxySyncWarning := env.ProxySyncWarning
+	proxyRuntimeSynced := env.ProxyRuntimeSynced
+	if gwStats.Running {
+		proxyStatusLabel = "透明网关接管"
+		proxySyncWarning = ""
+		if !gwStats.NRPTActive && gwStats.LastError != "" {
+			proxySyncWarning = gwStats.LastError
+		}
+		proxyRuntimeSynced = true
+	} else if settings.GatewayEnabled && gwStats.LastError != "" {
+		proxyStatusLabel = "透明网关异常"
+		proxySyncWarning = "透明网关启动失败：" + gwStats.LastError
+	}
+	onlineProxyTUNs := 0
+	for _, cand := range listGatewayProxyTUNCandidates(a.engine.Store.Root, snapshot, settings) {
+		if cand.Up {
+			onlineProxyTUNs++
+		}
+	}
 	g := FlowGraph{
 		Environment:         env,
 		EffectiveMode:       effectiveMode,
 		PersistedMode:       workingScheme.Mode,
 		FallbackReason:      fallbackReason,
 		WifiAutoFailover:    wifiDown && !wiredDown && effectiveMode == "split" && workingScheme.WifiID != "" && workingScheme.WifiID != workingScheme.WiredID,
-		ProxyFeatureEnabled: !settings.ProxyCoreDisabled,
+		ProxyFeatureEnabled: !settings.ProxyCoreDisabled || settings.GatewayEnabled,
 		ProxyEnabled:        proxyEnabled,
 		ProxyOnline:         proxyOnline,
-		ProxyStatusLabel:    env.ProxyLabel,
+		GatewayEnabled:      settings.GatewayEnabled,
+		GatewayRunning:      gwStats.Running,
+		GatewayStats:        gwStats,
+		MultiProxyTUNCount:  onlineProxyTUNs,
+		ProxyStatusLabel:    proxyStatusLabel,
 		ProxyNodeTitle:      a.activeProxyNodeTitle(),
+		ProxyRuntimeChecked: env.ProxyRuntimeChecked,
+		ProxyRuntimeSynced:  proxyRuntimeSynced,
+		ProxySyncWarning:    proxySyncWarning,
+		ProxyRuntimePath:    runtimePath,
+		ProxyLiveInterface:  env.ProxyLiveInterface,
+		ProxyLiveRules:      env.ProxyLiveRules,
+		ProxyExpectedRules:  env.ProxyExpectedRules,
 		TraceHighlightNode:  make(map[string]bool),
 	}
 
@@ -703,7 +818,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	vpnIndexByID := make(map[string]int, 4)
 	vpnAdapterIndices := make([]int, 0, 4)
 	for i, ad := range snapshot.Adapters {
-		if !ad.Up || !adapterIsTunnel(ad) || ad.ID == proxyTunnelID {
+		if !ad.Up || !adapterIsTunnel(ad) || ad.ID == proxyTunnelID || isAnyNetRouterGatewayAdapter(ad) {
 			continue
 		}
 		vpnIndexByID[ad.ID] = len(vpnAdapterIndices)
@@ -774,9 +889,29 @@ func (a *App) BuildFlowGraph() FlowGraph {
 				IPv4:        ipText,
 				RouteCount:  len(parsed),
 				SampleCIDRs: sample,
+				IsProxyTUN:  isCandidateProxyTUN(a.engine.Store.Root, snapshot, settings, ad),
 			})
 		}
-		sort.SliceStable(g.VPNs, func(i, j int) bool { return g.VPNs[i].Name < g.VPNs[j].Name })
+		sort.SliceStable(g.VPNs, func(i, j int) bool {
+			if g.VPNs[i].IsProxyTUN != g.VPNs[j].IsProxyTUN {
+				return g.VPNs[i].IsProxyTUN
+			}
+			return g.VPNs[i].Name < g.VPNs[j].Name
+		})
+	}
+
+	resolveTunnelOrNICNode := func(targetID, targetName string) (string, string) {
+		for _, vpn := range g.VPNs {
+			if (targetID != "" && vpn.ID == targetID) || (targetName != "" && strings.EqualFold(vpn.Name, targetName)) {
+				return vpn.NodeID, fallbackText(vpn.DisplayName, vpn.Name)
+			}
+		}
+		if targetID != "" && targetID != directID {
+			if ad, err := snapshot.Adapter(targetID); err == nil && isPhysicalAdapter(ad) {
+				return topoNodeNICPref + ad.ID, a.topologyAdapterLabelByID(ad.ID, ad.Name)
+			}
+		}
+		return "", ""
 	}
 
 	// Collect draggable Program chips (Column 1).
@@ -786,14 +921,24 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		}
 		g.TotalPrograms++
 		mode := prog.Mode
+		targetID, targetName := prog.TargetID, prog.TargetName
 		modified := false
-		if override, ok := a.topo.Draft.ProgramModes[prog.ID]; ok {
+		if override, ok := a.topo.Draft.ProgramTargets[prog.ID]; ok {
+			mode = "direct"
+			targetID, targetName = override.ID, override.Name
+			modified = targetID != prog.TargetID || prog.Mode != "direct"
+		} else if override, ok := a.topo.Draft.ProgramModes[prog.ID]; ok {
 			mode = override
-			modified = override != prog.Mode
+			targetID, targetName = "", ""
+			modified = override != prog.Mode || prog.TargetID != ""
 		}
 		targetNode := topoNodeDirect
 		targetText := "系统直连"
-		if mode == "proxy" && proxyActiveFlow {
+		if mode != "proxy" && (targetID != "" || targetName != "") {
+			if tn, tt := resolveTunnelOrNICNode(targetID, targetName); tn != "" {
+				targetNode, targetText = tn, tt
+			}
+		} else if mode == "proxy" && proxyActiveFlow {
 			targetNode = topoNodeProxy
 			targetText = "代理内核"
 		} else if mode == "proxy" && proxyEnabled {
@@ -810,24 +955,41 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	}
 
 	// Collect draggable Domain + user RouteRule chips (Column 1).
+	routeRuleDomainSet := make(map[string]bool)
+	for _, rr := range a.routeRules {
+		if rr.Enabled && !rr.BuiltIn && rr.Kind == "domain" {
+			key := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimPrefix(rr.Match, "*."), "."), "."))
+			if key != "" {
+				routeRuleDomainSet[key] = true
+			}
+		}
+	}
 	for _, dom := range a.domainRules {
 		if !dom.Enabled {
 			continue
 		}
 		mode := dom.Mode
 		modified := false
-		if override, ok := a.topo.Draft.DomainModes[dom.ID]; ok {
-			mode = override
-			modified = override != dom.Mode
-		}
 		targetNode := topoNodeDirect
 		targetText := "系统直连"
-		if mode == "proxy" && proxyActiveFlow {
-			targetNode = topoNodeProxy
-			targetText = "代理内核"
-		} else if mode == "proxy" && proxyEnabled {
-			targetText = "系统直连（代理待生效）"
+		if targetOv, ok := a.topo.Draft.DomainTargets[dom.ID]; ok {
+			modified = true
+			if tn, tt := resolveTunnelOrNICNode(targetOv.ID, targetOv.Name); tn != "" {
+				targetNode, targetText = tn, tt
+			}
+		} else {
+			if override, ok := a.topo.Draft.DomainModes[dom.ID]; ok {
+				mode = override
+				modified = override != dom.Mode
+			}
+			if mode == "proxy" && proxyActiveFlow {
+				targetNode = topoNodeProxy
+				targetText = "代理内核"
+			} else if mode == "proxy" && proxyEnabled {
+				targetText = "系统直连（代理待生效）"
+			}
 		}
+		normDom := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimPrefix(dom.Target, "*."), "."), "."))
 		g.DomainAndRuleChips = append(g.DomainAndRuleChips, FlowChip{
 			ID:         dom.ID,
 			Kind:       topoDragDomain,
@@ -835,6 +997,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 			TargetNode: targetNode,
 			TargetText: targetText,
 			Modified:   modified,
+			Duplicate:  dom.Kind == "domain" && routeRuleDomainSet[normDom],
 		})
 	}
 	for _, rr := range a.routeRules {
@@ -1048,9 +1211,17 @@ func (a *App) BuildFlowGraph() FlowGraph {
 
 	// Keep traffic sampler scoped strictly to visible topology adapters and prune
 	// stale anchor entries for removed NICs/VPNs/rule groups.
-	tracked := make([]string, 0, len(g.NICs)+len(g.VPNs)+1)
+	tracked := make([]string, 0, len(g.NICs)+len(g.VPNs)+2)
 	if proxyTunnelID != "" {
 		tracked = append(tracked, proxyTunnelID)
+	}
+	if gwLUID := activeGatewayLUID(a.engine.Store.Root); gwLUID != 0 {
+		for _, ad := range a.snapshot.Adapters {
+			if ad.LUID == gwLUID && ad.ID != "" && ad.ID != proxyTunnelID {
+				tracked = append(tracked, ad.ID)
+				break
+			}
+		}
 	}
 	for _, nic := range g.NICs {
 		tracked = append(tracked, nic.ID)
@@ -1121,38 +1292,51 @@ func (a *App) refreshFlowGraphTraffic(g *FlowGraph) {
 	anyTraffic := false
 	proxyActiveFlow := g.ProxyEnabled && g.ProxyOnline && g.EffectiveMode != "wired"
 	proxyTunnelID := g.Environment.ProxyTunnel.Adapter.ID
-	if proxyActiveFlow {
-		g.ProxyTrafficBPS = a.traffic.BPS(now, proxyTunnelID, trafficMinBPSTunnel)
-		if g.ProxyTrafficBPS > 0 {
-			anyTraffic = true
+	if proxyTunnelID == "" && g.GatewayRunning {
+		// In Tier-1 (SOCKS5/HTTP without external proxy TUN) or non-Fake-IP TUN
+		// modes, reflect NetRouter's own WinTUN adapter traffic for the pulse.
+		luid := activeGatewayLUID(a.engine.Store.Root)
+		for _, ad := range a.snapshot.Adapters {
+			if ad.Up && isNetRouterGatewayAdapter(ad, luid) {
+				proxyTunnelID = ad.ID
+				break
+			}
 		}
-	} else {
-		g.ProxyTrafficBPS = 0
 	}
 	totalVPNBPS := 0.0
-	for i := range g.VPNs {
-		bps := a.traffic.BPS(now, g.VPNs[i].ID, trafficMinBPSTunnel)
-		g.VPNs[i].TrafficBPS = bps
-		totalVPNBPS += bps
-		if bps > 0 {
-			anyTraffic = true
-		}
-	}
 	directNICBPS := 0.0
 	proxyUplinkNICBPS := 0.0
-	for i := range g.NICs {
-		bps := a.traffic.BPS(now, g.NICs[i].ID, trafficMinBPSPhysical)
-		g.NICs[i].TrafficBPS = bps
-		if bps > 0 {
-			anyTraffic = true
+	a.traffic.LookupMany(now, func(lookup func(adapterID string, minBPS float64) float64) {
+		if proxyActiveFlow {
+			g.ProxyTrafficBPS = lookup(proxyTunnelID, trafficMinBPSTunnel)
+			if g.ProxyTrafficBPS > 0 {
+				anyTraffic = true
+			}
+		} else {
+			g.ProxyTrafficBPS = 0
 		}
-		if g.NICs[i].ID == g.DirectNICID {
-			directNICBPS = bps
+		for i := range g.VPNs {
+			bps := lookup(g.VPNs[i].ID, trafficMinBPSTunnel)
+			g.VPNs[i].TrafficBPS = bps
+			totalVPNBPS += bps
+			if bps > 0 {
+				anyTraffic = true
+			}
 		}
-		if g.NICs[i].ID == g.ProxyUplinkNICID {
-			proxyUplinkNICBPS = bps
+		for i := range g.NICs {
+			bps := lookup(g.NICs[i].ID, trafficMinBPSPhysical)
+			g.NICs[i].TrafficBPS = bps
+			if bps > 0 {
+				anyTraffic = true
+			}
+			if g.NICs[i].ID == g.DirectNICID {
+				directNICBPS = bps
+			}
+			if g.NICs[i].ID == g.ProxyUplinkNICID {
+				proxyUplinkNICBPS = bps
+			}
 		}
-	}
+	})
 	directOverlayBPS := totalVPNBPS
 	if proxyActiveFlow && g.ProxyUplinkNICID == g.DirectNICID {
 		directOverlayBPS += g.ProxyTrafficBPS
@@ -1376,7 +1560,7 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 				if a.isQuitting() {
 					return
 				}
-				res := SimulateRouting(root, scheme, snap, q, "auto")
+				res := TraceLiveRouting(root, scheme, snap, q, "auto")
 				a.postUI(func() {
 					if strings.TrimSpace(a.topo.TraceInput) != q {
 						return
@@ -1395,28 +1579,63 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 		return
 	}
 	g.TraceActive = true
-	srcNode := topoNodeDefault
-	switch res.Kind {
-	case "process":
-		srcNode = topoNodePrograms
-	case "ip", "domain":
-		if res.Matched != "" && res.Matched != "MATCH" && res.Matched != "系统路由" && res.Matched != "本地/内网直连" && res.Matched != "GEOIP,LAN,DIRECT" {
-			srcNode = topoNodeRules
+	g.TraceLiveChecked = res.LiveChecked
+	g.TraceDiverged = res.Diverged
+	g.TraceDivergeReason = res.DivergeReason
+	g.TraceDuplicateRule = res.DuplicateRule
+
+	var detailParts []string
+	if res.DNSError != "" {
+		detailParts = append(detailParts, "DNS 失败："+res.DNSError)
+	} else if len(res.ResolvedIPs) > 0 {
+		if res.ResolvedFakeIP {
+			detailParts = append(detailParts, "Fake-IP "+res.ResolvedIPs[0])
+		} else {
+			detailParts = append(detailParts, "IP "+res.ResolvedIPs[0])
 		}
 	}
+	if res.ProxyLiveMatched != "" {
+		detailParts = append(detailParts, "内核 "+res.ProxyLiveMatched)
+	} else if res.OSRoutePrefix != "" && !res.ResolvedFakeIP {
+		detailParts = append(detailParts, "路由 "+res.OSRoutePrefix)
+	}
+	g.TraceLiveDetail = strings.Join(detailParts, " · ")
+
+	if res.Diverged {
+		expLine := fallbackText(res.ExpectedLine, "直连")
+		expAdapter := a.topologyAdapterLabel(fallbackText(res.ExpectedAdapter, g.DirectNICName))
+		if expAdapter != "" && !strings.EqualFold(expLine, expAdapter) {
+			g.TraceExpectedSummary = expLine + " → " + expAdapter
+		} else {
+			g.TraceExpectedSummary = expLine
+		}
+	}
+
+	if res.DNSError != "" {
+		g.TraceSummary = fmt.Sprintf("%s → DNS 解析失败", query)
+		return
+	}
+
+	srcNode := traceSourceNodeForResult(res)
 	midNode := topoNodeDirect
-	if res.Line != "" && res.Line != "直连" && g.ProxyEnabled && g.EffectiveMode != "wired" {
+	actualEnteredProxy := res.ResolvedFakeIP ||
+		(res.LiveChecked && res.ProxyChecked && res.ProxyLiveLine != "" && !strings.EqualFold(res.ProxyLiveLine, "DIRECT")) ||
+		(res.LiveChecked && res.Line != "" && !isDirectExpectation(res.Line) && !strings.HasPrefix(res.Line, "直连") && res.Line != "DNS 解析失败" && res.Line != "目标离线") ||
+		(!res.LiveChecked && res.Line != "" && res.Line != "直连" && g.ProxyEnabled && g.EffectiveMode != "wired")
+	if actualEnteredProxy && g.ProxyEnabled {
 		midNode = topoNodeProxy
 	}
-	// Check if matched adapter is a live VPN tunnel
+	// Check if actual adapter is a live VPN tunnel (only when traffic did not enter Proxy TUN).
 	nicNode := ""
-	for _, vpn := range g.VPNs {
-		if strings.EqualFold(vpn.Name, res.Adapter) {
-			midNode = vpn.NodeID
-			if g.DirectNICID != "" {
-				nicNode = topoNodeNICPref + g.DirectNICID
+	if midNode != topoNodeProxy {
+		for _, vpn := range g.VPNs {
+			if strings.EqualFold(vpn.Name, res.Adapter) {
+				midNode = vpn.NodeID
+				if g.DirectNICID != "" {
+					nicNode = topoNodeNICPref + g.DirectNICID
+				}
+				break
 			}
-			break
 		}
 	}
 	if nicNode == "" {
@@ -1459,24 +1678,70 @@ func (a *App) applyTraceHighlight(g *FlowGraph, scheme DesktopScheme) {
 		e := &g.Edges[i]
 		if srcEdgeMatch(e.FromID) && e.ToID == midNode {
 			e.Highlighted = true
+			if res.Diverged {
+				e.Kind = "failover"
+			}
 			matchedFirst = true
 		} else if e.FromID == midNode && e.ToID == nicNode {
 			e.Highlighted = true
+			if res.Diverged {
+				e.Kind = "failover"
+			}
 			matchedSecond = true
 		} else {
 			e.Dimmed = true
 		}
 	}
+	edgeKind := "proxy"
+	if res.Diverged {
+		edgeKind = "failover"
+	}
 	if !matchedFirst {
-		g.Edges = append(g.Edges, FlowEdge{FromID: srcNode, ToID: midNode, Kind: "proxy", Highlighted: true})
+		g.Edges = append(g.Edges, FlowEdge{FromID: srcNode, ToID: midNode, Kind: edgeKind, Highlighted: true})
 	}
 	if !matchedSecond && nicNode != "" {
-		g.Edges = append(g.Edges, FlowEdge{FromID: midNode, ToID: nicNode, Kind: "proxy", Highlighted: true})
+		g.Edges = append(g.Edges, FlowEdge{FromID: midNode, ToID: nicNode, Kind: edgeKind, Highlighted: true})
 	}
 
 	lineLabel := fallbackText(res.Line, "直连")
-	adapterLabel := a.displayAdapterName(fallbackText(res.Adapter, g.DirectNICName))
+	adapterLabel := a.topologyAdapterLabel(fallbackText(res.Adapter, g.DirectNICName))
 	g.TraceSummary = fmt.Sprintf("%s → %s → %s", query, lineLabel, adapterLabel)
+}
+
+func isDefaultOrSystemTraceMatch(matched string) bool {
+	m := strings.TrimPrefix(strings.TrimSpace(matched), "透明网关：")
+	if m == "" || m == "MATCH" || m == "default" ||
+		m == "DEFAULT-PROXY" || m == "DEFAULT-DIRECT" || m == "PRIVATE-LAN" ||
+		m == "系统路由" || m == "本地/内网直连" || m == "GEOIP,LAN,DIRECT" {
+		return true
+	}
+	if strings.HasPrefix(m, "anti-loop:") || strings.HasPrefix(m, "实测命中代理") || strings.HasPrefix(m, "内核实测：MATCH") {
+		return true
+	}
+	return false
+}
+
+func traceSourceNodeForResult(res *SimulationResult) string {
+	if res == nil {
+		return topoNodeDefault
+	}
+	if res.Kind == "process" || strings.Contains(res.Matched, "PROGRAM:") {
+		return topoNodePrograms
+	}
+	if res.Diverged {
+		return topoNodeDefault
+	}
+	m := strings.TrimPrefix(strings.TrimSpace(res.Matched), "透明网关：")
+	if strings.HasPrefix(m, "系统路由 ") {
+		if !isDefaultOrSystemTraceMatch(res.ExpectedMatched) {
+			return topoNodeRules
+		}
+		return topoNodeDefault
+	}
+	if isDefaultOrSystemTraceMatch(m) {
+		return topoNodeDefault
+	}
+	return topoNodeRules
 }
 
 // applyTopologyDraft commits all staged drag-and-drop policy changes atomically
@@ -1559,9 +1824,26 @@ func (a *App) applyTopologyDraft() {
 		for i := range nextPrograms {
 			if newMode, ok := draft.ProgramModes[nextPrograms[i].ID]; ok {
 				nextPrograms[i].Mode = newMode
+				nextPrograms[i].TargetID = ""
+				nextPrograms[i].TargetName = ""
 				if newMode == "proxy" && nextPrograms[i].ProxyGroup == "" {
-					nextPrograms[i].ProxyGroup = a.defaultProxyGroup
+					if a.gatewayEnabled {
+						nextPrograms[i].ProxyGroup = fallbackText(a.defaultProxyGroup, "PROXY")
+					} else {
+						nextPrograms[i].ProxyGroup = a.defaultProxyGroup
+					}
 				}
+				policyChanged = true
+			}
+		}
+	}
+	if len(draft.ProgramTargets) > 0 {
+		for i := range nextPrograms {
+			if target, ok := draft.ProgramTargets[nextPrograms[i].ID]; ok {
+				nextPrograms[i].Mode = "direct"
+				nextPrograms[i].ProxyGroup = ""
+				nextPrograms[i].TargetID = target.ID
+				nextPrograms[i].TargetName = target.Name
 				policyChanged = true
 			}
 		}
@@ -1571,7 +1853,11 @@ func (a *App) applyTopologyDraft() {
 			if newMode, ok := draft.DomainModes[nextDomains[i].ID]; ok {
 				nextDomains[i].Mode = newMode
 				if newMode == "proxy" && nextDomains[i].ProxyGroup == "" {
-					nextDomains[i].ProxyGroup = a.defaultProxyGroup
+					if a.gatewayEnabled {
+						nextDomains[i].ProxyGroup = fallbackText(a.defaultProxyGroup, "PROXY")
+					} else {
+						nextDomains[i].ProxyGroup = a.defaultProxyGroup
+					}
 				}
 				policyChanged = true
 			}
@@ -1580,6 +1866,39 @@ func (a *App) applyTopologyDraft() {
 
 	nextRoutes := append([]RouteRule(nil), a.routeRules...)
 	routeRulesChanged := false
+	if len(draft.DomainTargets) > 0 {
+		keptDomains := make([]DomainRule, 0, len(nextDomains))
+		for _, dom := range nextDomains {
+			target, moved := draft.DomainTargets[dom.ID]
+			if !moved {
+				keptDomains = append(keptDomains, dom)
+				continue
+			}
+			policyChanged = true
+			routeRulesChanged = true
+			updated := false
+			for i := range nextRoutes {
+				if strings.EqualFold(nextRoutes[i].Match, dom.Target) {
+					nextRoutes[i].TargetID = target.ID
+					nextRoutes[i].TargetName = target.Name
+					nextRoutes[i].Enabled = true
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				nextRoutes = append(nextRoutes, RouteRule{
+					ID:         newRouteRuleID(),
+					Match:      dom.Target,
+					Kind:       dom.Kind,
+					TargetID:   target.ID,
+					TargetName: target.Name,
+					Enabled:    true,
+				})
+			}
+		}
+		nextDomains = keptDomains
+	}
 	if len(draft.RouteRuleTargets) > 0 {
 		for i := range nextRoutes {
 			if target, ok := draft.RouteRuleTargets[nextRoutes[i].ID]; ok {
@@ -1617,6 +1936,9 @@ func (a *App) applyTopologyDraft() {
 		var err error
 		savedSettings, err = a.appSettingsStore.Update(func(s *AppSettings) error {
 			s.ProxyCoreDisabled = newProxyDisabled
+			s.GatewayEnabled = !newProxyDisabled
+			s.AutoUpdateSubscription = false
+			s.ManagedDNS.Enabled = false
 			return nil
 		})
 		if err != nil {

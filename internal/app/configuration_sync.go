@@ -235,6 +235,8 @@ type ConfigurationSyncResult struct {
 	EffectiveMode   string
 	DidFetchProfile      bool
 	FlClashApplied       bool
+	GatewayRunning       bool
+	GatewayUpstream      string
 	ProxyCoreAutoSkipped bool
 	FallbackReason       string
 }
@@ -288,18 +290,21 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 		return ctx, fmt.Errorf("应用设置读取失败：%w", err)
 	}
 	ctx.Settings = settings
-	ruleFakeRanges := flClashRuntimeFakeIPRangeValues(dataRoot, flClashRuntimeName(effectiveMode), settings.FakeIPRanges)
+	var ruleFakeRanges []string
+	if settings.GatewayEnabled {
+		ruleFakeRanges = append([]string(nil), settings.FakeIPRanges...)
+	} else {
+		ruleFakeRanges = flClashRuntimeFakeIPRangeValues(dataRoot, flClashRuntimeName(effectiveMode), settings.FakeIPRanges)
+	}
 	previousRoutes := peekProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes
 	if repair {
 		previousRoutes = loadProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes
 	}
 	prepareDomainRouteRetention(snapshot, rules, previousRoutes, ruleFakeRanges)
-	// Resolve through the live core when available. During a subscription reload
-	// the Windows resolver can fail for every rule at once while the controller
-	// already answers correctly; using the OS resolver here only produced a burst
-	// of "保留上次已知地址" warnings that the later refresh immediately replaced.
+	// Resolve through the live core when available in legacy proxy mode. In
+	// Gateway mode, never query vendor-specific Clash 9090 HTTP endpoints.
 	var domainLookup func(context.Context, string, string) ([]netip.Addr, error)
-	proxyOnline := !settings.ProxyCoreDisabled && ResolveProxyTunnel(dataRoot, snapshot, settings).Online()
+	proxyOnline := !settings.ProxyCoreDisabled && !settings.GatewayEnabled && ResolveProxyTunnel(dataRoot, snapshot, settings).Online()
 	if proxyOnline {
 		if controller, controllerErr := configuredFlClashController(dataRoot); controllerErr == nil {
 			client := newFlClashHTTPClient(4 * time.Second)
@@ -416,12 +421,11 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	// profile, so every rule root must already have protection and routes.
 	// When local proxy core linkage is disabled, no core queries the listener,
 	// so keep managed DNS disabled and shut down any leftover listener cleanly.
-	proxyWanted := proxyCoreActive(ctx.Settings, scheme)
-	proxyAutoSkipped := proxyWanted && !forceSubscription && !ResolveProxyTunnel(dataRoot, snapshot, ctx.Settings).Online()
+	proxyWanted := false
+	gatewayMode := ctx.Settings.GatewayEnabled && !ctx.Settings.ProxyCoreDisabled && snapshot.Elevated
+	proxyAutoSkipped := false
 	effectiveManagedDNSSettings := ctx.Settings
-	if effectiveManagedDNSSettings.ProxyCoreDisabled || proxyAutoSkipped {
-		effectiveManagedDNSSettings.ManagedDNS.Enabled = false
-	}
+	effectiveManagedDNSSettings.ManagedDNS.Enabled = false
 	pubChanged, err := prepareManagedDNSRuntime(dataRoot, effectiveManagedDNSSettings, snapshot, ctx.Rules, ctx.Options.CompanyDNS)
 	if err != nil {
 		return result, fmt.Errorf("受管 DNS 准备失败：%w", err)
@@ -567,7 +571,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 			return err
 		}
 		if err = tx.Step("IPv6 出口保护", func() error {
-			return protectIPv6EgressForSync(dataRoot, settings, result.EffectiveMode, persisted, scheme, snapshot, proxyWanted && !proxyAutoSkipped)
+			return protectIPv6EgressForSync(dataRoot, settings, result.EffectiveMode, persisted, scheme, snapshot, (proxyWanted && !proxyAutoSkipped) || gatewayMode)
 		}); err != nil {
 			return err
 		}
@@ -584,7 +588,35 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		if proxyAutoSkipped {
 			result.ProxyCoreAutoSkipped = true
 		}
-		if proxyWanted && !result.ProxyCoreAutoSkipped {
+		prevGWRunning, prevGWPolicy := activeGatewayState(dataRoot)
+		if gatewayMode {
+			if err = tx.Step("启动高优先级透明网关", func() error {
+				gwStats, gwErr := syncGatewayRuntime(dataRoot, scheme, snapshot, settings, result.EffectiveMode, ctx.Rules, ctx.Policy)
+				if gwErr != nil {
+					return gwErr
+				}
+				tx.OnRestore(func() error {
+					return restoreGatewayState(dataRoot, prevGWRunning, prevGWPolicy)
+				})
+				result.GatewayRunning = gwStats.Running
+				result.GatewayUpstream = gwStats.UpstreamProxy
+				if !settings.ProxyCoreDisabled && result.EffectiveMode != "wired" && strings.TrimSpace(gwStats.UpstreamProxy) == "" {
+					result.Warnings = append(result.Warnings, "透明网关已启动，但暂未检测到上游代理地址或代理 TUN 网卡，默认流量将暂时直连主线路（可在 设置 → 透明网关 配置上游代理）")
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		} else {
+			stopGatewayRuntime(dataRoot)
+			cleanupGatewayOrphanState()
+			if prevGWRunning {
+				tx.OnRestore(func() error {
+					return restoreGatewayState(dataRoot, prevGWRunning, prevGWPolicy)
+				})
+			}
+		}
+		if proxyWanted && !result.ProxyCoreAutoSkipped && !gatewayMode {
 			if err = tx.Step("准备订阅", func() error {
 				if forceSubscription {
 					invalidateProxyEndpointCache()
@@ -719,7 +751,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		if result.EffectiveMode == "split" {
 			_, proxyRouteAdapter, _ = splitProxyAdapter(scheme, snapshot)
 		}
-		preserveProxyRoutes := result.EffectiveMode == "split" && proxyWanted && !result.ProxyCoreAutoSkipped
+		preserveProxyRoutes := result.EffectiveMode == "split" && proxyWanted && !result.ProxyCoreAutoSkipped && !gatewayMode
 		publication := configurationPublishSteps{
 			RebuildRoutes: func() error {
 				routeWarnings, routeErr := ReconcileManagedRoutes(dataRoot, snapshot, result.EffectiveMode, proxyRouteAdapter, scheme.WiredName, result.ProxyEndpoints, result.ResolvedRules, preserveProxyRoutes)
@@ -730,7 +762,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 				return nil
 			},
 			FlushDNS: func() error {
-				if hasEnabledDomainRule(ctx.Rules) {
+				if hasEnabledDomainRule(ctx.Rules) || gatewayMode {
 					// Guards and routes are now in place before publishing fresh answers.
 					if flushErr := flushWindowsDNSCache(); flushErr != nil {
 						result.Warnings = append(result.Warnings, "Windows DNS 缓存刷新未确认："+flushErr.Error())

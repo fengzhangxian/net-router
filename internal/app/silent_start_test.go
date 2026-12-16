@@ -94,7 +94,7 @@ func TestSettingsPageShowsSilentStartCheckbox(t *testing.T) {
 		t.Fatalf("open settings page: %v", err)
 	}
 	texts := strings.Join(tester.Texts(), "\n")
-	const label = "静默启动（启动时隐藏到系统托盘）"
+	const label = "静默启动"
 	if !strings.Contains(texts, label) {
 		t.Fatalf("settings general tab missing silent start checkbox %q", label)
 	}

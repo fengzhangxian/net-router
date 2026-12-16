@@ -9,7 +9,7 @@ func configurationApplyError(result ConfigurationSyncResult, err error, profileR
 	if err != nil {
 		return err
 	}
-	if result.ProxyCoreAutoSkipped {
+	if result.GatewayRunning || result.ProxyCoreAutoSkipped {
 		return nil
 	}
 	if profileRequired && (!result.Generated || !result.FlClashApplied) {
@@ -68,6 +68,6 @@ func (a *App) saveDNSSettings() {
 			return nil
 		}
 		result, err := a.synchronizeSavedScheme(false, true)
-		return configurationApplyError(result, err, proxyCoreActive(settings, *scheme))
+		return configurationApplyError(result, err, !settings.GatewayEnabled && proxyCoreActive(settings, *scheme))
 	})
 }

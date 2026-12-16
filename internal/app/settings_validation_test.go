@@ -53,10 +53,10 @@ func TestSettingsDirtyTracksPersistedBaseline(t *testing.T) {
 func TestSettingsValidationBlocksSave(t *testing.T) {
 	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 	a.applyAppSettings(testSettingsBaseline())
-	a.controllerURL = "ftp://invalid"
-	a.subscriptionInterval = "2"
+	a.gatewayUpstreamProxy = "ftp://127.0.0.1:7890"
+	a.configurationHistoryLimit = "0"
 	issues := a.settingsValidation()
-	if settingsIssueFor(issues, "controllerURL") == "" || settingsIssueFor(issues, "subscriptionInterval") == "" {
+	if settingsIssueFor(issues, "gatewayUpstreamProxy") == "" || settingsIssueFor(issues, "historyLimit") == "" {
 		t.Fatalf("expected field issues, got %#v", issues)
 	}
 	a.saveAppSettings()
@@ -66,8 +66,8 @@ func TestSettingsValidationBlocksSave(t *testing.T) {
 	if !strings.Contains(a.status, "需要修正") {
 		t.Fatalf("save should explain the blocked validation, got %q", a.status)
 	}
-	a.controllerURL = "http://127.0.0.1:9090"
-	a.subscriptionInterval = "30"
+	a.gatewayUpstreamProxy = ""
+	a.configurationHistoryLimit = "50"
 	a.saveAppSettings()
 	if !strings.Contains(a.status, "没有未保存") {
 		t.Fatalf("unchanged save should be a no-op, got %q", a.status)
@@ -78,7 +78,7 @@ func TestSettingsPageShowsValidationSummary(t *testing.T) {
 	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 	a.snapshot = fixture()
 	a.applyAppSettings(testSettingsBaseline())
-	a.controllerURL = "ftp://invalid"
+	a.gatewayUpstreamProxy = "ftp://127.0.0.1:7890"
 	tester := ui.NewTester(a.view, 1180, 820)
 	if err := tester.Click("设置"); err != nil {
 		t.Fatal(err)
@@ -143,34 +143,32 @@ func TestSettingsNameLimitsCountCharactersNotBytes(t *testing.T) {
 	}
 }
 
-func TestSettingsValidationChecksProfileOverridesYAML(t *testing.T) {
+func TestSettingsValidationChecksGatewayUpstreamProxy(t *testing.T) {
 	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
 	a.applyAppSettings(testSettingsBaseline())
 
-	a.profileOverrides = "dns:\n  [broken"
-	if msg := settingsIssueFor(a.settingsValidation(), "profileOverrides"); msg == "" {
-		t.Fatal("malformed YAML override should produce a validation issue")
+	a.gatewayUpstreamProxy = "ftp://127.0.0.1:7890"
+	if msg := settingsIssueFor(a.settingsValidation(), "gatewayUpstreamProxy"); msg == "" {
+		t.Fatal("ftp:// upstream proxy should produce a validation issue")
+	}
+	a.gatewayUpstreamProxy = "http://127.0.0.1:10809"
+	if msg := settingsIssueFor(a.settingsValidation(), "gatewayUpstreamProxy"); msg != "" {
+		t.Fatalf("valid http upstream proxy rejected: %q", msg)
+	}
+	a.gatewayUpstreamProxy = "127.0.0.1:99999"
+	if msg := settingsIssueFor(a.settingsValidation(), "gatewayUpstreamProxy"); msg == "" {
+		t.Fatal("out-of-range port should produce a validation issue")
+	}
+	a.gatewayUpstreamProxy = "socks5://127.0.0.1:7890"
+	if msg := settingsIssueFor(a.settingsValidation(), "gatewayUpstreamProxy"); msg != "" {
+		t.Fatalf("valid socks5 upstream proxy rejected: %q", msg)
 	}
 	s := testSettingsBaseline()
-	s.ProfileOverrides = a.profileOverrides
+	s.ProfileOverrides = "dns:\n  [broken"
 	if _, err := normalizeAppSettings(s); err == nil {
-		t.Fatal("normalizeAppSettings should reject malformed YAML override")
+		t.Fatal("normalizeAppSettings should still reject malformed legacy YAML override on disk")
 	}
-
-	a.profileOverrides = "- not\n- a\n- mapping"
-	if msg := settingsIssueFor(a.settingsValidation(), "profileOverrides"); msg == "" {
-		t.Fatal("non-mapping YAML override should produce a validation issue")
-	}
-	s.ProfileOverrides = a.profileOverrides
-	if _, err := normalizeAppSettings(s); err == nil {
-		t.Fatal("normalizeAppSettings should reject non-mapping YAML override")
-	}
-
-	a.profileOverrides = "dns:\n  ipv6: false"
-	if msg := settingsIssueFor(a.settingsValidation(), "profileOverrides"); msg != "" {
-		t.Fatalf("valid YAML override rejected: %q", msg)
-	}
-	s.ProfileOverrides = a.profileOverrides
+	s.ProfileOverrides = "dns:\n  ipv6: false"
 	if _, err := normalizeAppSettings(s); err != nil {
 		t.Fatalf("normalizeAppSettings rejected valid YAML override: %v", err)
 	}

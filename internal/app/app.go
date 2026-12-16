@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
+	"net-router/internal/gateway"
 	"net-router/internal/logging"
 	"net-router/internal/netmon"
 	"net-router/internal/network"
@@ -44,6 +45,7 @@ type App struct {
 	quitting                    bool
 	engine                      Engine
 	snapshot                    network.Snapshot
+	snapshotVersion             uint64
 	backups                     []Backup
 	page                        int
 	activePage                  atomic.Int32
@@ -51,6 +53,7 @@ type App struct {
 	settingsTab                 int
 	diagTab                     int
 	topo                        TopologyWorkbenchState
+	quickRoute                  netMonQuickRouteState
 	onboarding                  OnboardingState
 	traffic                     interfaceTrafficTracker
 	trafficWatch                bool
@@ -90,6 +93,15 @@ type App struct {
 	subscriptionCardExpanded    bool
 	manualSingleNIC             bool
 	envProbe                    ProxyEnvironmentProbe
+	savedWifiProfiles           []string
+	detectedProxyListeners      []gateway.LocalProxyListener
+	customWifiInput             bool
+	customUpstreamInput         bool
+	customDirectDNSInput        bool
+	customProxyDNSInput         bool
+	customDiagHostInput         bool
+	customDiagDelayInput        bool
+	customProxyExeInput         bool
 	exclusions                  string
 	profileReady                bool
 	profileInfo                 string
@@ -216,6 +228,8 @@ type App struct {
 	ipv6GuardStatus             string
 	ipv6GuardItem               *mygo.MenuItem
 	proxyCoreDisabled           bool
+	gatewayEnabled              bool
+	gatewayUpstreamProxy        string
 	autoStartFlClash            bool
 	flClashExePath              string
 	autoConnectWifi             bool
@@ -330,6 +344,7 @@ type TopologyRow struct {
 }
 
 func newApp(e Engine) *App {
+	markGatewayShuttingDown(e.Store.Root, false)
 	a := &App{
 		engine: e, schemeStore: SchemeStore{Root: e.Store.Root}, ruleStore: RouteRuleStore{Root: e.Store.Root},
 		routingPolicyStore: RoutingPolicyStore{Root: e.Store.Root},
@@ -387,11 +402,16 @@ func (a *App) refresh() {
 		var discoveredProfile string
 		if settingsErr == nil {
 			envProbe = ProbeProxyEnvironment(a.engine.Store.Root, appSettings)
-			if !appSettings.ProxyCoreDisabled && (scheme == nil || len(schemeSubscriptionSources(*scheme, false)) == 0) {
+			if !appSettings.ProxyCoreDisabled && !appSettings.GatewayEnabled && (scheme == nil || len(schemeSubscriptionSources(*scheme, false)) == 0) {
 				discoveredProfile = discoverFlClashActiveProfile(appSettings.ProxyDataDirectory)
 			}
 		}
 		proxyGroups := loadProxyGroups(a.engine.Store.Root)
+		savedWifiProfiles := listSavedWifiProfiles(s)
+		var detectedProxyListeners []gateway.LocalProxyListener
+		if settingsErr == nil {
+			detectedProxyListeners = gateway.DiscoverLocalProxyListeners(knownGatewayProxyExeSet(appSettings))
+		}
 		// Build the persisted editor base before touching the UI. A dirty draft
 		// is kept as-is; only BaseStale is updated when disk content changed.
 		persistedRules := RuleEditSnapshot{
@@ -416,6 +436,8 @@ func (a *App) refresh() {
 				}
 				a.envProbe = envProbe
 			}
+			a.savedWifiProfiles = savedWifiProfiles
+			a.detectedProxyListeners = detectedProxyListeners
 			a.proxyGroups = proxyGroups
 			if a.programProxyGroup == "" {
 				a.programProxyGroup = a.appSettings.DefaultProxyGroup
@@ -469,7 +491,7 @@ func (a *App) refresh() {
 				a.status = "读取失败：" + err.Error()
 				return
 			}
-			a.snapshot = s
+			a.setSnapshot(s)
 			a.proxyTunnelCacheKey = ""
 			a.adapterBoard.IsManagedTunnel = func(adapter network.Adapter) bool {
 				resolved := a.cachedProxyTunnel()
@@ -928,6 +950,8 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.managedDNSListen = settings.ManagedDNS.ListenAddress
 	a.refreshIPv6GuardStatus()
 	a.proxyCoreDisabled = settings.ProxyCoreDisabled
+	a.gatewayEnabled = settings.GatewayEnabled
+	a.gatewayUpstreamProxy = settings.GatewayUpstreamProxy
 	if a.tray != nil && a.trayMenuProxyDisabled != a.proxyCoreDisabled {
 		a.syncStartupMenu()
 	}
@@ -1601,7 +1625,13 @@ func (a *App) stopAutoApplyRetry() {
 	a.autoRetry.mu.Unlock()
 }
 
+func (a *App) setSnapshot(s network.Snapshot) {
+	a.snapshot = s
+	a.snapshotVersion++
+}
+
 func (a *App) stopBackground() {
+	markGatewayShuttingDown(a.engine.Store.Root, true)
 	a.settingsWriteMu.Lock()
 	if a.adapterLabelTimer != nil {
 		a.adapterLabelTimer.Stop()
@@ -1613,6 +1643,7 @@ func (a *App) stopBackground() {
 	}
 	a.settingsWriteMu.Unlock()
 	a.topo.stopTraceTimer()
+	a.stopQuickRouteUndoTimer()
 	a.cancelUpdateDownload()
 	a.cancelAllProxyDownloads()
 	a.stopOnce.Do(func() {
@@ -1622,9 +1653,28 @@ func (a *App) stopBackground() {
 	})
 	a.stopNetMonitor()
 	if a.networkRunner != nil {
-		a.networkRunner.Close()
+		a.networkRunner.CloseAndWait(3 * time.Second)
 	}
 	_ = stopManagedDNSRuntime(a.engine.Store.Root)
+	hadGateway := activeGatewayEngine(a.engine.Store.Root) != nil
+	if !hadGateway {
+		if st, err := a.appSettingsStore.Load(); err == nil && st.GatewayEnabled {
+			hadGateway = true
+		}
+	}
+	stopGatewayRuntime(a.engine.Store.Root)
+	if hadGateway && isElevated() {
+		cleanupGatewayOrphanState()
+	}
+	if isElevated() {
+		root := a.engine.Store.Root
+		if _, err := os.Stat(filepath.Join(root, ipv6EgressGuardFileName)); err == nil {
+			_ = reconcileIPv6EgressGuard(root, false, nil, platformIPv6EgressOps())
+		}
+		if _, err := os.Stat(filepath.Join(root, forwardingGuardFileName)); err == nil {
+			_ = reconcileForwardingGuard(root, false, network.Adapter{}, physicalForwarding)
+		}
+	}
 	clearInspectedSubscription()
 	flClashHTTPTransport.CloseIdleConnections()
 	managedDoHTransport.CloseIdleConnections()
@@ -1877,10 +1927,29 @@ func (a *App) saveAppSettings() {
 			}
 		})
 		if scheme == nil {
+			if !saved.GatewayEnabled {
+				dataRoot := a.engine.Store.Root
+				return a.networkRunner.DoPriority("停止透明网关并还原保护", func() error {
+					var errs []error
+					stopGatewayRuntime(dataRoot)
+					cleanupGatewayOrphanState()
+					if fresh, snapErr := a.engine.Net.Snapshot(); snapErr == nil && fresh.Elevated {
+						if err := reconcileIPv6EgressGuard(dataRoot, false, nil, platformIPv6EgressOps()); err != nil {
+							errs = append(errs, err)
+						}
+						if _, exists, fErr := loadForwardingGuardState(filepath.Join(dataRoot, forwardingGuardFileName)); fErr == nil && exists {
+							if err := reconcileForwardingGuard(dataRoot, false, network.Adapter{}, physicalForwarding); err != nil {
+								errs = append(errs, err)
+							}
+						}
+					}
+					return errors.Join(errs...)
+				})
+			}
 			return nil
 		}
 		result, err := a.synchronizeSavedScheme(false, true)
-		return configurationApplyError(result, err, proxyCoreActive(saved, *scheme))
+		return configurationApplyError(result, err, !saved.GatewayEnabled && proxyCoreActive(saved, *scheme))
 	})
 }
 
@@ -2268,7 +2337,7 @@ func (a *App) operation(kind operationKind, label string, fn func() error) {
 			a.agreed = false
 			a.restorePreview = ""
 			if readErr == nil {
-				a.snapshot = s
+				a.setSnapshot(s)
 				a.lastRefresh = time.Now().Format("15:04:05")
 			}
 			if bErr == nil && backups != nil {
@@ -2293,6 +2362,7 @@ func (a *App) operation(kind operationKind, label string, fn func() error) {
 			if bErr != nil {
 				a.status += "；备份读取失败：" + bErr.Error()
 			}
+			a.onQuickRouteOperationFinished(err)
 		})
 	}()
 }
@@ -2351,6 +2421,99 @@ func (a *App) syncAdapterChoices() {
 
 func (a *App) applyAndSaveScheme() {
 	a.applyMode("split")
+}
+
+func (a *App) setGatewayEnabled(enabled bool) {
+	if a.busy {
+		return
+	}
+	saved, err := a.appSettingsStore.Update(func(s *AppSettings) error {
+		s.GatewayEnabled = enabled
+		s.ProxyCoreDisabled = !enabled
+		s.AutoUpdateSubscription = false
+		s.ManagedDNS.Enabled = false
+		return nil
+	})
+	if err != nil {
+		a.status = "保存透明网关设置失败：" + err.Error()
+		return
+	}
+	a.applyAppSettings(saved)
+	invalidateProxyEnvProbeCache()
+	if strings.TrimSpace(a.topo.TraceInput) != "" {
+		a.topo.TraceLastInput = ""
+		a.topo.TraceResult = nil
+	}
+	a.topo.cachedGraphValid = false
+
+	if !enabled {
+		// Unconditionally tear down NetRouter WinTUN, /1 routes, dynamic WFP
+		// DNS permit, NRPT catch-all policy, OS DNS cache, IPv6 guard, and
+		// forwarding guard inside networkRunner.DoPriority so startRouteWatch
+		// cannot race and reinstall them.
+		dataRoot := a.engine.Store.Root
+		a.operation(operationScheme, "关闭透明网关并还原网络", func() error {
+			return a.networkRunner.DoPriority("关闭透明网关并还原网络", func() error {
+				var errs []error
+				stopGatewayRuntime(dataRoot)
+				cleanupGatewayOrphanState()
+				fresh, snapErr := a.engine.Net.Snapshot()
+				if snapErr == nil && fresh.Elevated {
+					if err := reconcileIPv6EgressGuard(dataRoot, false, nil, platformIPv6EgressOps()); err != nil {
+						errs = append(errs, err)
+					}
+					if _, exists, fErr := loadForwardingGuardState(filepath.Join(dataRoot, forwardingGuardFileName)); fErr == nil && exists {
+						if err := reconcileForwardingGuard(dataRoot, false, network.Adapter{}, physicalForwarding); err != nil {
+							errs = append(errs, err)
+						}
+					}
+					if scheme, loadErr := a.schemeStore.Load(); loadErr == nil && scheme != nil {
+						effective := resolveSchemeAdapters(*scheme, fresh)
+						effective.Mode, _ = a.resolveEffectiveMode(effective, fresh, saved)
+						if _, syncErr := a.syncConfigurationLocked(effective, fresh, false, scheme.Mode, false); syncErr != nil {
+							errs = append(errs, syncErr)
+						}
+					}
+				}
+				return errors.Join(errs...)
+			})
+		})
+		return
+	}
+
+	mode := "split"
+	if a.scheme != nil && (a.scheme.Mode == "split" || a.scheme.Mode == "wired") {
+		mode = a.scheme.Mode
+	}
+	a.applyMode(mode)
+}
+
+func (a *App) saveGatewayUpstreamProxy(raw string) {
+	if a.busy {
+		return
+	}
+	normalized, _, err := normalizeGatewayUpstreamProxy(raw)
+	if err != nil {
+		a.status = err.Error()
+		return
+	}
+	saved, saveErr := a.appSettingsStore.Update(func(s *AppSettings) error {
+		s.GatewayUpstreamProxy = normalized
+		return nil
+	})
+	if saveErr != nil {
+		a.status = "保存上游代理地址失败：" + saveErr.Error()
+		return
+	}
+	a.applyAppSettings(saved)
+	a.status = "已保存透明网关上游代理地址"
+	if saved.GatewayEnabled {
+		mode := "split"
+		if a.scheme != nil && (a.scheme.Mode == "split" || a.scheme.Mode == "wired") {
+			mode = a.scheme.Mode
+		}
+		a.applyMode(mode)
+	}
 }
 
 func (a *App) applyWiredMode() {
@@ -2530,7 +2693,12 @@ func (a *App) applyMode(mode string) {
 			}
 			// The temporary wireless mode leaves NIC metrics untouched so the
 			// persisted mode can resume once the wired line recovers.
-			return a.applyModeMetrics(scheme, snapshot, effective.Mode, sync)
+			if applyErr := a.applyModeMetrics(scheme, snapshot, effective.Mode, sync); applyErr != nil {
+				return applyErr
+			}
+			fp := networkFingerprint(resolveSchemeAdapters(effective, snapshot), snapshot, effective.Mode, "")
+			a.networkRecovery.complete(time.Now(), fp, "已手动应用"+scheme.Name)
+			return nil
 		})
 		// A failed first sync must still leave recovery active. The watcher
 		// retries when the missing line, tunnel or DNS comes back.
@@ -2818,11 +2986,16 @@ func (a *App) waitAndApplyScheme() {
 					if fallbackReason != "" {
 						logging.AppendRuntimeLog(a.engine.Store.Root, "自动回退："+fallbackReason)
 					}
-					return a.applyModeMetrics(effective, fresh, effective.Mode, func() error {
+					if applyErr := a.applyModeMetrics(effective, fresh, effective.Mode, func() error {
 						var syncErr error
 						result, syncErr = a.syncConfigurationLocked(effective, fresh, false, scheme.Mode, false)
 						return syncErr
-					})
+					}); applyErr != nil {
+						return applyErr
+					}
+					fp := networkFingerprint(effective, fresh, effective.Mode, fallbackReason)
+					a.networkRecovery.complete(time.Now(), fp, "启动自动应用完成")
+					return nil
 				})
 				if err == nil {
 					modeNote := scheme.Name
@@ -2834,7 +3007,13 @@ func (a *App) waitAndApplyScheme() {
 					a.runtimeStateMu.Unlock()
 					logging.AppendRuntimeLog(a.engine.Store.Root, fmt.Sprintf("自动应用完成：%s，路由=%d", modeNote, result.ManagedRoutes))
 					note := "启动自动应用完成：" + modeNote
-					if result.Generated {
+					if result.GatewayRunning {
+						if result.GatewayUpstream != "" {
+							note += "；透明网关已接管（上游 " + result.GatewayUpstream + "）"
+						} else {
+							note += "；透明网关已接管"
+						}
+					} else if result.Generated {
 						if result.FlClashApplied {
 							note += "；FlClash 运行配置已按当前订阅同步"
 						} else {
@@ -3048,7 +3227,6 @@ func (a *App) startRouteWatch() {
 		const minEventInterval = 10 * time.Second
 		lastHealthError := ""
 		lastUIFingerprint := ""
-		nextSubscriptionAttempt := time.Time{}
 		nextWifiAttempt := time.Time{}
 		nextProxyAttempt := time.Time{}
 		lastInspection := time.Time{}
@@ -3082,7 +3260,11 @@ func (a *App) startRouteWatch() {
 				}
 			}
 			now := time.Now()
-			woke := a.networkRecovery.heartbeat(now, interval)
+			heartbeatCadence := interval
+			if gatewayProbeInterval < heartbeatCadence {
+				heartbeatCadence = gatewayProbeInterval
+			}
+			woke := a.networkRecovery.heartbeat(now, heartbeatCadence)
 			if woke {
 				// 睡眠恢复后清空休眠前网关探测状态并立即重试连接。
 				a.lineGateways.reset()
@@ -3094,10 +3276,16 @@ func (a *App) startRouteWatch() {
 			// Run slow ARP and upstream probes outside networkRunner so user
 			// actions and route updates are never stalled behind probe timeouts.
 			gatewayChanged := false
-			if preSnapshot, snapErr := a.engine.Net.Snapshot(); snapErr == nil && preSnapshot.Elevated {
-				if preScheme, schemeErr := a.schemeStore.Load(); schemeErr == nil && preScheme != nil && preScheme.Enabled {
-					preSettings, _ := a.appSettingsStore.Load()
-					gatewayChanged = a.lineGateways.observe(now, preSnapshot, resolveSchemeAdapters(*preScheme, preSnapshot), preSettings)
+			var preSnapshot network.Snapshot
+			var preSnapshotAt time.Time
+			if snap, snapErr := a.engine.Net.Snapshot(); snapErr == nil {
+				preSnapshot = snap
+				preSnapshotAt = time.Now()
+				if preSnapshot.Elevated {
+					if preScheme, schemeErr := a.schemeStore.Load(); schemeErr == nil && preScheme != nil && preScheme.Enabled {
+						preSettings, _ := a.appSettingsStore.Load()
+						gatewayChanged = a.lineGateways.observe(now, preSnapshot, resolveSchemeAdapters(*preScheme, preSnapshot), preSettings)
+					}
 				}
 			}
 			if gatewayChanged {
@@ -3120,9 +3308,15 @@ func (a *App) startRouteWatch() {
 						logging.AppendRuntimeLog(a.engine.Store.Root, "网络巡检读取发布状态失败："+stateErr.Error())
 						return nil
 					}
-					snapshot, err := a.engine.Net.Snapshot()
-					if err != nil {
-						return nil
+					var snapshot network.Snapshot
+					var err error
+					if !preSnapshotAt.IsZero() && time.Since(preSnapshotAt) < 2*time.Second {
+						snapshot = preSnapshot
+					} else {
+						snapshot, err = a.engine.Net.Snapshot()
+						if err != nil {
+							return nil
+						}
 					}
 					settings, settingsErr := a.appSettingsStore.Load()
 					var envProbe ProxyEnvironmentProbe
@@ -3135,13 +3329,13 @@ func (a *App) startRouteWatch() {
 					// environment live without mutating Windows routes or raising errors.
 					if !snapshot.Elevated || (schemeErr == nil && (scheme == nil || !scheme.Enabled)) {
 						env := EvaluateNetworkEnvironment(a.engine.Store.Root, snapshot, settings, envProbe)
-						uiKey := fmt.Sprintf("passive|%s|%s:%t|%s:%t|%s|vpn=%d|n=%d",
-							env.Topology, env.PrimaryAdapter.ID, env.PrimaryActive, env.SecondaryAdapter.ID, env.SecondaryActive, env.ProxyState, env.VPNCount, len(snapshot.Adapters))
+						uiKey := fmt.Sprintf("passive|%s|%s:%t|%s:%t|%s|sync=%t:%t:%s|vpn=%d|n=%d",
+							env.Topology, env.PrimaryAdapter.ID, env.PrimaryActive, env.SecondaryAdapter.ID, env.SecondaryActive, env.ProxyState, envProbe.RuntimeChecked, envProbe.RuntimeSynced, envProbe.RuntimeMismatch, env.VPNCount, len(snapshot.Adapters))
 						if uiKey != lastUIFingerprint {
 							lastUIFingerprint = uiKey
 							if a.win != nil {
 								a.postUI(func() {
-									a.snapshot = snapshot
+									a.setSnapshot(snapshot)
 									a.envProbe = envProbe
 									a.proxyTunnelCacheKey = ""
 									a.lastRefresh = time.Now().Format("15:04:05")
@@ -3171,7 +3365,7 @@ func (a *App) startRouteWatch() {
 					a.retryPendingTargetGuardRefresh(snapshot)
 					env := EvaluateNetworkEnvironment(a.engine.Store.Root, snapshot, settings, envProbe)
 					tunnelOnline := settingsErr == nil && env.UseProxyCore
-					if tunnelOnline {
+					if tunnelOnline && !settings.GatewayEnabled {
 						a.observeProxySelections(now)
 					}
 					if schemeErr != nil {
@@ -3206,7 +3400,7 @@ func (a *App) startRouteWatch() {
 								lastUIFingerprint = offlineUIKey
 								if a.win != nil {
 									a.postUI(func() {
-										a.snapshot = snapshot
+										a.setSnapshot(snapshot)
 										a.envProbe = envProbe
 										a.proxyTunnelCacheKey = ""
 										a.lastRefresh = time.Now().Format("15:04:05")
@@ -3220,7 +3414,7 @@ func (a *App) startRouteWatch() {
 						// Startup is not the only time FlClash can hang. When a live
 						// split scheme has fallen back to wired while a line is available,
 						// retry its owned proxy process at a bounded cadence.
-						if env.ProxyState != EnvProxyNotInstalled && proxyRestartDue(resolvedScheme, snapshot, settings, desiredMode, now, nextProxyAttempt) {
+						if !settings.GatewayEnabled && env.ProxyState != EnvProxyNotInstalled && proxyRestartDue(resolvedScheme, snapshot, settings, desiredMode, now, nextProxyAttempt) {
 							nextProxyAttempt = now.Add(5 * time.Minute)
 							pendingProxyRestart = true
 						}
@@ -3271,17 +3465,19 @@ func (a *App) startRouteWatch() {
 							flClashCircuitBreaker.reset()
 							resetManagedDoHConnections()
 						}
-						dnsStale := tunnelOnline && (desiredMode == "split" || desiredMode == "wifi") && a.ruleDomainDNSStale()
-						if modeChanged || routeMissing || needRuntime || forceApply || dnsStale {
+						dnsStale := !settings.GatewayEnabled && tunnelOnline && (desiredMode == "split" || desiredMode == "wifi") && a.ruleDomainDNSStale()
+						gatewayMissing := settings.GatewayEnabled && snapshot.Elevated &&
+							(!activeGatewayStats(a.engine.Store.Root).Running || !gatewayRoutesHealthy(a.engine.Store.Root, snapshot))
+						if modeChanged || routeMissing || needRuntime || forceApply || dnsStale || gatewayMissing {
 							logging.AppendRuntimeLog(a.engine.Store.Root, fmt.Sprintf(
-								"网络巡检重新同步：出口=%s（上一轮 %s，原因=%s），路由缺失=%t，运行时变化=%t，DNS=%t，强制=%t",
-								desiredMode, previousMode, fallbackReason, routeMissing, needRuntime, dnsStale, forceApply))
+								"网络巡检重新同步：出口=%s（上一轮 %s，原因=%s），路由缺失=%t，运行时变化=%t，DNS=%t，网关恢复=%t，强制=%t",
+								desiredMode, previousMode, fallbackReason, routeMissing, needRuntime, dnsStale, gatewayMissing, forceApply))
 							a.networkRecovery.begin(now, recoveryEventReason(recoveryEvent{
 								previousMode: previousMode, desiredMode: desiredMode, fallbackReason: fallbackReason,
 								routeMissing: routeMissing, woke: woke, forceApply: forceApply,
 							}))
 						}
-						if modeChanged || routeMissing || forceApply || needRuntime || dnsStale {
+						if modeChanged || routeMissing || forceApply || needRuntime || dnsStale || gatewayMissing {
 							var result ConfigurationSyncResult
 							var syncErr error
 							// Resolve effective mode once from a single fresh snapshot and
@@ -3369,14 +3565,6 @@ func (a *App) startRouteWatch() {
 							if err != nil {
 								a.networkRecovery.fail(time.Now(), "恢复专用路由失败："+err.Error())
 							}
-							// 核验运行配置可检测 FlClash 重启或外部配置变化；
-							// 控制器与哈希一致时 applyFlClashRuntime 会跳过重载。
-							if err == nil && tunnelOnline && (desiredMode == "split" || desiredMode == "wifi") {
-								err = a.verifyAndReloadFlClashRuntime(snapshot, settings, desiredMode)
-								if err != nil {
-									a.networkRecovery.fail(time.Now(), "恢复代理运行配置失败："+err.Error())
-								}
-							}
 							if err == nil && needRuntime && repaired == 0 {
 								a.resetAutoApplyRetry()
 								message := "网络已恢复，" + modeNameForSettings(desiredMode, settings) + "继续运行"
@@ -3386,37 +3574,8 @@ func (a *App) startRouteWatch() {
 								a.networkRecovery.complete(time.Now(), fingerprint, message)
 								a.setAutoStatus(message, false)
 							}
-							if err == nil && tunnelOnline &&
-								settings.AutoUpdateSubscription && !subscriptionPinnedForScheme(a.engine.Store.Root, *scheme) &&
-								subscriptionUpdateDue(*scheme, settings) && time.Now().After(nextSubscriptionAttempt) {
-								nextSubscriptionAttempt = time.Now().Add(5 * time.Minute)
-								// A failing download must not force a full reapply: that
-								// rewrites the runtime and routes on every retry while the
-								// applied configuration is still the best one available.
-								if fresh, probeErr := a.probeSubscriptionLocked(*scheme); !fresh {
-									message := "订阅更新未成功，保留可用配置，5 分钟后重试"
-									if probeErr != nil {
-										message += "：" + probeErr.Error()
-									}
-									a.setAutoStatus(message, false)
-								} else {
-									var update ConfigurationSyncResult
-									update, err = a.synchronizeSavedSchemeLocked(true, true)
-									modified = true
-									if err == nil && !update.DidFetchProfile {
-										err = fmt.Errorf("订阅更新未成功，保留可用配置，5 分钟后重试：%s", strings.Join(update.Warnings, "；"))
-									}
-									if err == nil {
-										message := "订阅已按计划自动更新并应用"
-										if len(update.Warnings) > 0 {
-											message += "：" + strings.Join(update.Warnings, "；")
-										}
-										a.setAutoStatus(message, false)
-									}
-								}
-							}
 						}
-						uiKey := fmt.Sprintf("%s|%s|%s|tun=%t|n=%d", fingerprint, env.Topology, env.ProxyState, tunnelOnline, len(snapshot.Adapters))
+						uiKey := fmt.Sprintf("%s|%s|%s|tun=%t|sync=%t:%t:%s|n=%d", fingerprint, env.Topology, env.ProxyState, tunnelOnline, envProbe.RuntimeChecked, envProbe.RuntimeSynced, envProbe.RuntimeMismatch, len(snapshot.Adapters))
 						if modified || uiKey != lastUIFingerprint {
 							lastUIFingerprint = uiKey
 							uiSnap := snapshot
@@ -3429,7 +3588,7 @@ func (a *App) startRouteWatch() {
 							adaptNICs := resolvedScheme.AutoAdaptNICs || len(resolvedScheme.DefaultEgress) > 0
 							if a.win != nil {
 								a.postUI(func() {
-									a.snapshot = uiSnap
+									a.setSnapshot(uiSnap)
 									a.envProbe = envProbe
 									a.proxyTunnelCacheKey = ""
 									a.lastRefresh = time.Now().Format("15:04:05")
@@ -3511,7 +3670,7 @@ func (a *App) startTopologyWatch() {
 					continue
 				}
 				a.win.Update(func() {
-					if a.page == pageDiagnostics && !a.proxyCoreDisabled && a.proxyTunnelUp() && !a.topologyRefreshing && !a.busy {
+					if a.page == pageDiagnostics && !a.proxyCoreDisabled && !a.gatewayEnabled && a.proxyTunnelUp() && !a.topologyRefreshing && !a.busy {
 						a.refreshTopology()
 					}
 				})
@@ -3549,7 +3708,7 @@ func managedRoutesMissing(dataRoot string, snapshot network.Snapshot) bool {
 }
 
 func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot, settings AppSettings, mode string) error {
-	if settings.ProxyCoreDisabled {
+	if settings.ProxyCoreDisabled || settings.GatewayEnabled {
 		return nil
 	}
 	// Only touch the runtime while the managed tunnel is actually online; an
@@ -4283,7 +4442,7 @@ func (a *App) queryRoute() {
 			}
 			if err == nil {
 				a.postUI(func() {
-					a.snapshot = snapshot
+					a.setSnapshot(snapshot)
 					a.queryResults = decisions
 					a.querySummary = fmt.Sprintf("已解析 %d 个 IPv4 地址", len(decisions))
 				})
