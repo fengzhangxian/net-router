@@ -172,9 +172,8 @@ func ReconcileNetworkRoutes(dataRoot string, snapshot network.Snapshot, wifi, wi
 	if err != nil {
 		return err
 	}
-	runtimeName := existingFlClashRuntimeName(dataRoot, flClashRuntimeName("split"))
 	resolved, _ := ResolveRouteRulesWithOptions(snapshot, rules, nil, RouteResolutionOptions{
-		FakeIPRanges: flClashRuntimeFakeIPRangeValues(dataRoot, runtimeName, settings.FakeIPRanges),
+		FakeIPRanges: settings.FakeIPRanges,
 	})
 	_, err = ReconcileManagedRoutes(dataRoot, snapshot, "split", wifi, wired, proxyEndpoints, resolved, true)
 	return err

@@ -209,7 +209,6 @@ func (t *applyTransaction) Rollback(cause error) error {
 		}
 	}
 	invalidateIPv6GuardCache(filepath.Join(t.root, ipv6EgressGuardFileName))
-	invalidateAppliedFlClashRuntimeCache()
 	for index := len(t.postRestore) - 1; index >= 0; index-- {
 		if err := t.postRestore[index](); err != nil {
 			rollbackErrors = append(rollbackErrors, err)
@@ -321,11 +320,9 @@ func recoverInterruptedApply(root string) (bool, error) {
 	}
 	if len(errs) > 0 {
 		invalidateIPv6GuardCache(filepath.Join(root, ipv6EgressGuardFileName))
-		invalidateAppliedFlClashRuntimeCache()
 		return false, errors.Join(errs...)
 	}
 	invalidateIPv6GuardCache(filepath.Join(root, ipv6EgressGuardFileName))
-	invalidateAppliedFlClashRuntimeCache()
 	state.Result = "recovered"
 	state.FinishedAt = time.Now().Format(time.RFC3339)
 	return true, saveVersionedState(filepath.Join(root, applyJournalFileName), state)

@@ -222,13 +222,6 @@ func loadPersistedRuleEditSnapshot(root string) (RuleEditSnapshot, error) {
 		DomainRules:  policy.DomainRules,
 		ProgramRules: policy.Programs,
 	}
-	scheme, err := (SchemeStore{Root: root}).Load()
-	if err != nil {
-		return RuleEditSnapshot{}, err
-	}
-	if scheme != nil {
-		snapshot.Subscriptions = schemeSubscriptionSources(*scheme, false)
-	}
 	return snapshot, nil
 }
 
@@ -262,15 +255,10 @@ func (a *App) ensureRuleEditorLocked() error {
 	return a.loadRuleEditorFromDiskLocked(persisted, a.snapshot, a.subscriptions)
 }
 
-func (a *App) loadRuleEditorFromDiskLocked(persisted RuleEditSnapshot, networkSnapshot network.Snapshot, fallbackSubs []SubscriptionSource) error {
+func (a *App) loadRuleEditorFromDiskLocked(persisted RuleEditSnapshot, networkSnapshot network.Snapshot, _ []SubscriptionSource) error {
 	draft, exists, err := (RuleDraftStore{Root: a.ruleEditRoot()}).Load()
 	if err != nil {
 		return err
-	}
-	if !exists && len(persisted.Subscriptions) == 0 && len(fallbackSubs) > 0 {
-		// Legacy/test paths may populate the in-memory list before the first
-		// refresh. Seed the base from it rather than silently dropping edits.
-		persisted.Subscriptions = normalizeSubscriptionSources(fallbackSubs)
 	}
 	session := ruleEditSession{Loaded: true, Base: persisted.clone(), Working: persisted.clone()}
 	if exists {

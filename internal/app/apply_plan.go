@@ -1,18 +1,13 @@
 package app
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net-router/internal/network"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 type PlannedRouteAction struct {
@@ -41,7 +36,6 @@ type PlannedProfile struct {
 	Runtime   string
 	SHA256    string
 	Changed   bool
-	Summary   ProfileSummary
 	Nodes     int
 	Warning   string
 }
@@ -90,7 +84,6 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 	if err != nil {
 		return plan, err
 	}
-	ctx.Options.DirectOnly = effectiveModeDirect(scheme.Mode, plan.EffectiveMode)
 	plan.Warnings = append(plan.Warnings, ctx.Warnings...)
 	plan.DNS = PlannedDNS{Enabled: ctx.Settings.DNS != nil && ctx.Settings.DNS.Enabled}
 	if dns := ctx.Settings.DNS; dns != nil {
@@ -122,24 +115,7 @@ func BuildApplyPlan(dataRoot string, scheme DesktopScheme, snapshot network.Snap
 		plan.Warnings = append(plan.Warnings, err.Error())
 		plan.CanApply = false
 	}
-	// Read subscription source once and reuse cached proxy endpoint resolution
-	// across plannedProxyEndpoints and plannedProfile.
-	var (
-		sourceRaw []byte
-		sourceOK  bool
-		endpoints []string
-	)
-	if !ctx.Settings.ProxyCoreDisabled && !ctx.Settings.GatewayEnabled && profileConfigured(scheme) {
-		_, sourceRaw, sourceOK = readSubscriptionSourceForPlan(dataRoot, scheme)
-		if sourceOK && (plan.EffectiveMode == "split" || plan.EffectiveMode == "wifi") {
-			endpoints = plannedProxyEndpointsWithRaw(dataRoot, scheme, snapshot, ctx, sourceRaw)
-		}
-	}
-	plan.Profile = plannedProfileWithRaw(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode, endpoints, sourceRaw, sourceOK)
-	if plan.Profile.Warning != "" {
-		plan.Warnings = append(plan.Warnings, plan.Profile.Warning)
-	}
-	plan.Routes, err = plannedRoutes(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode, plan.Profile, endpoints)
+	plan.Routes, err = plannedRoutes(dataRoot, scheme, snapshot, ctx, plan.EffectiveMode)
 	if err != nil {
 		plan.Warnings = append(plan.Warnings, err.Error())
 	}
@@ -205,83 +181,7 @@ func plannedMetric(scheme DesktopScheme, snapshot network.Snapshot, mode string)
 	return priority.Desired, !priority.AlreadyApplied, nil
 }
 
-func plannedProfile(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, endpoints []string) PlannedProfile {
-	if ctx.Settings.ProxyCoreDisabled || !profileConfigured(scheme) {
-		return plannedProfileWithRaw(dataRoot, scheme, snapshot, ctx, mode, endpoints, nil, false)
-	}
-	_, raw, ok := readSubscriptionSourceForPlan(dataRoot, scheme)
-	return plannedProfileWithRaw(dataRoot, scheme, snapshot, ctx, mode, endpoints, raw, ok)
-}
-
-func plannedProfileWithRaw(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, endpoints []string, raw []byte, sourceOK bool) PlannedProfile {
-	profile := PlannedProfile{}
-	if ctx.Settings.ProxyCoreDisabled || ctx.Settings.GatewayEnabled {
-		return profile
-	}
-	if !profileConfigured(scheme) {
-		profile.Warning = "尚未配置订阅或本地代理 YAML"
-		return profile
-	}
-	if !sourceOK {
-		profile.Warning = "订阅缓存不可用，预览不会主动下载；应用时会重新获取"
-		return profile
-	}
-	options, err := profileOptionsForMode(ctx.Settings, scheme, snapshot, ctx.Options, mode)
-	if err != nil {
-		profile.Warning = err.Error()
-		return profile
-	}
-	exclusions, warnings := resolveDirectExclusions(snapshot, ctx.Settings.AdditionalDirectExclusions, nil)
-	options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(exclusions, "\n"))
-	profile.Warning = strings.Join(warnings, "；")
-	if mode == "split" || mode == "wifi" {
-		options = addWifiNetworks(options, snapshot)
-		options.Exclusions = mergeExclusionLines(options.Exclusions, strings.Join(endpoints, "\n"))
-	}
-	transformed, summary, err := TransformProfile(raw, options)
-	if err != nil {
-		profile.Warning = err.Error()
-		return profile
-	}
-	profile.Runtime = flClashRuntimeName(mode)
-	sum := sha256.Sum256(transformed)
-	profile.Available = true
-	profile.SHA256 = hex.EncodeToString(sum[:])
-	profile.Summary = summary
-	profile.Nodes = summary.Nodes
-	// Preview: read the record without repairing it.
-	applied := peekFlClashAppliedRuntimes(filepath.Join(dataRoot, flClashAppliedRuntimeFileName))
-	profile.Changed = applied.CurrentRuntime != profile.Runtime || applied.Runtimes[profile.Runtime].SHA256 != profile.SHA256
-	return profile
-}
-
-func subscriptionSourceForPlan(dataRoot string, scheme DesktopScheme) (string, bool) {
-	path, _, ok := readSubscriptionSourceForPlan(dataRoot, scheme)
-	return path, ok
-}
-
-func readSubscriptionSourceForPlan(dataRoot string, scheme DesktopScheme) (string, []byte, bool) {
-	enabled := schemeSubscriptionSources(scheme, true)
-	if len(enabled) == 0 {
-		return "", nil, false
-	}
-	if len(enabled) == 1 && enabled[0].URL == "" {
-		local := strings.TrimSpace(enabled[0].ProfileSource)
-		raw, err := os.ReadFile(local)
-		if err == nil && parsableProfileYAML(normalizeProfileYAML(raw)) {
-			return local, raw, true
-		}
-		return "", nil, false
-	}
-	cachePath := filepath.Join(dataRoot, subscriptionCacheFileName)
-	raw, err := os.ReadFile(cachePath)
-	if err == nil && parsableProfileYAML(raw) && subscriptionCacheMatchesIdentity(dataRoot, subscriptionIdentityForScheme(scheme)) {
-		return cachePath, raw, true
-	}
-	return "", nil, false
-}
-
-func plannedRoutes(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string, profile PlannedProfile, endpoints []string) ([]PlannedRouteAction, error) {
+func plannedRoutes(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string) ([]PlannedRouteAction, error) {
 	previous := peekProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName))
 	if mode != "split" && mode != "wifi" {
 		desired, _, err := desiredManagedRoutes(snapshot, mode, "", scheme.WiredName, nil, ctx.Resolved)
@@ -290,104 +190,15 @@ func plannedRoutes(dataRoot string, scheme DesktopScheme, snapshot network.Snaps
 		}
 		return routeActions(previous.Routes, desired), nil
 	}
-	if proxyCoreActive(ctx.Settings, scheme) && !profile.Available {
-		return routeActions(previous.Routes, previous.Routes), nil
-	}
-	if effectiveModeDirect(scheme.Mode, mode) || ctx.Settings.ProxyCoreDisabled {
-		endpoints = nil
-	}
 	proxyEgressName := scheme.WifiName
 	if mode == "split" {
 		_, proxyEgressName, _ = splitProxyAdapter(scheme, snapshot)
 	}
-	desired, _, err := desiredManagedRoutes(snapshot, mode, proxyEgressName, scheme.WiredName, endpoints, ctx.Resolved)
+	desired, _, err := desiredManagedRoutes(snapshot, mode, proxyEgressName, scheme.WiredName, nil, ctx.Resolved)
 	if err != nil {
 		return nil, err
 	}
-	// Same rule as the real sync: only split mode with an active proxy core keeps
-	// earlier proxy routes when no endpoint could be resolved.
-	preserveProxyRoutes := len(endpoints) == 0 && mode == "split" && proxyCoreActive(ctx.Settings, scheme)
-	if preserveProxyRoutes {
-		desired = append(desired, preservedProxyRoutes(previous.Routes)...)
-	}
 	return routeActions(previous.Routes, desired), nil
-}
-
-func plannedProxyEndpoints(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, mode string) []string {
-	if ctx.Settings.ProxyCoreDisabled {
-		return nil
-	}
-	_, raw, ok := readSubscriptionSourceForPlan(dataRoot, scheme)
-	if !ok {
-		return nil
-	}
-	return plannedProxyEndpointsWithRaw(dataRoot, scheme, snapshot, ctx, raw)
-}
-
-func plannedProxyEndpointsWithRaw(dataRoot string, scheme DesktopScheme, snapshot network.Snapshot, ctx configurationContext, raw []byte) []string {
-	if ctx.Settings.ProxyCoreDisabled || len(raw) == 0 {
-		return nil
-	}
-	servers, err := proxyServersFromYAML(raw)
-	if err != nil {
-		return nil
-	}
-	servers = mergeServerLists(servers, cachedProviderServers(raw, dataRoot, strings.TrimSpace(ctx.Settings.ProxyDataDirectory)))
-	if len(servers) == 0 {
-		return nil
-	}
-	dns := wifiDNS(scheme.WifiName, snapshot)
-	if dns == "" {
-		dns = ctx.Settings.DNSCompanyFallback(scheme)
-	}
-	networkScope := wifiNetworkCacheScope(scheme.WifiName, snapshot)
-	return resolveProxyEndpointsCached(servers, dns, networkScope)
-}
-
-// cachedProviderServers reads only existing provider files. Preview must not fetch
-// provider URLs or modify the cache, unlike the apply path.
-func cachedProviderServers(raw []byte, dataRoot, providerDir string) []string {
-	var doc yaml.Node
-	if yaml.Unmarshal(raw, &doc) != nil || len(doc.Content) == 0 {
-		return nil
-	}
-	providers := field(doc.Content[0], "proxy-providers")
-	if providers == nil || providers.Kind != yaml.MappingNode {
-		return nil
-	}
-	var servers []string
-	for i := 1; i < len(providers.Content); i += 2 {
-		provider := providers.Content[i]
-		if provider.Kind != yaml.MappingNode {
-			continue
-		}
-		paths := providerPathCandidates(strings.TrimSpace(fieldValue(provider, "path")), dataRoot, providerDir)
-		if link := strings.TrimSpace(fieldValue(provider, "url")); link != "" {
-			paths = append(paths, providerCachePath(dataRoot, link))
-		}
-		for _, path := range paths {
-			if cached, err := readProviderFile(path); err == nil {
-				if found := proxyServersFromDocument(cached); len(found) > 0 {
-					servers = mergeServerLists(servers, found)
-					break
-				}
-			}
-		}
-	}
-	return servers
-}
-
-func preservedProxyRoutes(routes []ManagedNetworkRoute) []ManagedNetworkRoute {
-	out := []ManagedNetworkRoute{}
-	for _, route := range routes {
-		if route.Scope == "proxy" || route.Scope == "" {
-			if route.Scope == "" {
-				route.Scope = "proxy"
-			}
-			out = append(out, route)
-		}
-	}
-	return out
 }
 
 func routeActions(previous, desired []ManagedNetworkRoute) []PlannedRouteAction {

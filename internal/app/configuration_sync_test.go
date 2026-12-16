@@ -2,9 +2,6 @@ package app
 
 import (
 	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -178,25 +175,3 @@ func TestApplyDefaultRuleDNSFallsBackToCompanyDNS(t *testing.T) {
 	}
 }
 
-func TestSyncRulesManagedDNSFailureKeepsCacheAndMixedFailureBlocks(t *testing.T) {
-	expected, _ := managedDNSVerificationFixture(t)
-	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/version" {
-			fmt.Fprint(w, `{"version":"test"}`)
-			return
-		}
-		w.WriteHeader(500)
-		fmt.Fprint(w, "server failure: SERVFAIL")
-	}))
-	defer core.Close()
-	rules := []RouteRule{{ID: "a", Kind: "domain", Match: "a.example.com", Enabled: true, TargetID: "vpn", LastAddress: []string{"10.80.11.73/32"}}}
-	warnings, fake, err := syncRulesFromFlClash(core.Client(), flClashController{baseURL: core.URL}, fixture(), rules, nil, expected)
-	if err != nil || len(warnings) == 0 || len(fake) != 0 || len(rules[0].LastAddress) != 1 || rules[0].LastAddress[0] != "10.80.11.73/32" {
-		t.Fatalf("warnings=%v fake=%v err=%v rules=%+v", warnings, fake, err, rules)
-	}
-	rules = append(rules, RouteRule{ID: "other", Kind: "domain", Match: "other.example.com", Enabled: true, TargetID: "vpn"})
-	_, _, err = syncRulesFromFlClash(core.Client(), flClashController{baseURL: core.URL}, fixture(), rules, nil, expected)
-	if !errors.Is(err, errFlClashDNSVerification) {
-		t.Fatalf("mixed failure=%v", err)
-	}
-}

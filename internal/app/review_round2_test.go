@@ -5,49 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"net-router/internal/storage"
 )
-
-func TestInspectSubscriptionsKeepsRollbackSlotAndPin(t *testing.T) {
-	root := t.TempDir()
-	source := filepath.Join(root, "source.yaml")
-	writeProfileFixture(t, source, "proxies:\n  - {name: a, type: direct}\n")
-	scheme := DesktopScheme{Subscriptions: []SubscriptionSource{{Name: "本地", ProfileSource: source, Enabled: true, Priority: 1}}}
-	if _, err := prepareSubscriptions(root, scheme, true); err != nil {
-		t.Fatal(err)
-	}
-	writeProfileFixture(t, source, "proxies:\n  - {name: b, type: direct}\n")
-	if _, err := prepareSubscriptions(root, scheme, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rollbackMergedSubscription(root, subscriptionIdentityForScheme(scheme)); err != nil {
-		t.Fatal(err)
-	}
-	cacheBefore, _ := os.ReadFile(filepath.Join(root, subscriptionCacheFileName))
-	previousBefore, _ := os.ReadFile(filepath.Join(root, subscriptionPreviousFileName))
-	writeProfileFixture(t, source, "proxies:\n  - {name: c, type: direct}\n")
-	for i := 0; i < 2; i++ {
-		result, err := inspectSubscriptions(root, scheme)
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, _ := os.ReadFile(result.Path)
-		if !strings.Contains(string(raw), "name: c") {
-			t.Fatalf("inspect did not read latest source:\n%s", raw)
-		}
-	}
-	cacheAfter, _ := os.ReadFile(filepath.Join(root, subscriptionCacheFileName))
-	previousAfter, _ := os.ReadFile(filepath.Join(root, subscriptionPreviousFileName))
-	if string(cacheBefore) != string(cacheAfter) || string(previousBefore) != string(previousAfter) {
-		t.Fatal("subscription check changed the applied cache or rollback slot")
-	}
-	if !subscriptionPinnedForScheme(root, scheme) {
-		t.Fatal("subscription check cleared the rollback pin")
-	}
-}
 
 func TestReadOnlyGuardStateReadsDoNotQuarantine(t *testing.T) {
 	root := t.TempDir()
@@ -149,15 +110,5 @@ func TestRecoverInterruptedApplyRestoresGuardRecordRemovedMidSync(t *testing.T) 
 	raw, _ := os.ReadFile(path)
 	if string(raw) != string(record) {
 		t.Fatal("forwarding original value lost after crash")
-	}
-}
-func TestAddedSubscriptionKeepsExistingPrimary(t *testing.T) {
-	sources := normalizeSubscriptionSources([]SubscriptionSource{
-		{Name: "zzz 主订阅", URL: "https://b.example/sub", Enabled: true, Priority: 2},
-	})
-	next := append(sources, SubscriptionSource{Name: "aaa 新订阅", URL: "https://c.example/sub", Enabled: true, Priority: 3})
-	normalized := normalizeSubscriptionSources(next)
-	if normalized[0].URL != "https://b.example/sub" {
-		t.Fatalf("new source displaced the primary: %+v", normalized)
 	}
 }

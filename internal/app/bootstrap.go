@@ -28,7 +28,7 @@ func Run() {
 	wifiName := flag.String("wifi", "", "备用线路网卡名称")
 	profileSource := flag.String("profile", "", "展开节点后的代理 YAML 文件")
 	companyDNS := flag.String("company-dns", "", "回退 DNS")
-	exclusions := flag.String("exclusions", defaultExclusions, "每行一个排除网段")
+	exclusions := flag.String("exclusions", "", "每行一个排除网段")
 	installStartup := flag.Bool("install-startup", false, "安装最高权限开机任务")
 	removeStartup := flag.Bool("remove-startup", false, "删除最高权限开机任务")
 	elevated := flag.Bool("elevated", false, "由 UAC 启动的窗口")

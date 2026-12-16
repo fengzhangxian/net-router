@@ -16,6 +16,43 @@ import (
 	"net-router/internal/network"
 )
 
+const defaultRuleDoH = "https://dns.alidns.com/dns-query"
+
+var publicDoH = map[string]string{
+	"223.5.5.5":    "https://dns.alidns.com/dns-query",
+	"223.6.6.6":    "https://dns.alidns.com/dns-query",
+	"119.29.29.29": "https://doh.pub/dns-query",
+	"1.1.1.1":      "https://cloudflare-dns.com/dns-query",
+	"8.8.8.8":      "https://dns.google/dns-query",
+	"9.9.9.9":      "https://dns.quad9.net/dns-query",
+}
+
+func ruleDNSResolvers(server, companyDNS string) []string {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		server = strings.TrimSpace(companyDNS)
+		if server == "" {
+			return []string{defaultRuleDoH + "#DIRECT"}
+		}
+	}
+	if strings.Contains(server, "://") {
+		return []string{server + "#DIRECT"}
+	}
+	if doh, ok := publicDoH[server]; ok {
+		return []string{doh + "#DIRECT", server + "#DIRECT"}
+	}
+	return []string{server + "#DIRECT"}
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
 // Policy updates retain the publication ledger: answers already held by clients
 // remain protected through listener reconfiguration and transaction rollback.
 type managedDNSRuntime struct {

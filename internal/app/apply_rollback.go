@@ -4,12 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net-router/internal/network"
-	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 )
 
 type applyRollbackContext struct {
@@ -27,28 +23,19 @@ type applyRollbackContext struct {
 	forwardingValues     map[string]bool
 	appliedForward       forwardingGuardState
 	appliedForwardExists bool
-	previousRuntime      string
 	previousIPv6         ipv6EgressGuardState
 	ipv6Existed          bool
 	appliedIPv6          ipv6EgressGuardState
-	// flClashTouched is set once the sync starts loading a runtime. Earlier
-	// failures leave FlClash untouched, so rollback must not reload it.
-	flClashTouched bool
 }
 
 func newApplyRollbackContext(root string, scheme DesktopScheme, settings AppSettings, previousMode, effectiveMode string, snapshot network.Snapshot) applyRollbackContext {
-	previousRuntime := ""
-	if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
-		previousRuntime = activeFlClashRuntime(root)
-	}
 	ctx := applyRollbackContext{
-		root:            root,
-		scheme:          scheme,
-		settings:        settings,
-		previousMode:    previousMode,
-		effectiveMode:   effectiveMode,
-		previousProxy:   peekProxyRouteState(filepath.Join(root, proxyRoutesFileName)),
-		previousRuntime: previousRuntime,
+		root:          root,
+		scheme:        scheme,
+		settings:      settings,
+		previousMode:  previousMode,
+		effectiveMode: effectiveMode,
+		previousProxy: peekProxyRouteState(filepath.Join(root, proxyRoutesFileName)),
 	}
 	if previousMode == "" {
 		ctx.previousMode = scheme.Mode
@@ -80,108 +67,6 @@ func (c *applyRollbackContext) captureAppliedState() {
 	c.appliedIPv6, _, _ = peekIPv6EgressGuardState(filepath.Join(c.root, ipv6EgressGuardFileName))
 }
 
-var persistedRuntimeNameCache = struct {
-	mu      sync.Mutex
-	path    string
-	size    int64
-	modNano int64
-	name    string
-	valid   bool
-}{}
-
-// persistedFlClashRuntimeName returns the runtime recorded as active without
-// touching the controller. It is used when a caller already knows which
-// runtime it is judging and only needs a fallback when that file is absent.
-func persistedFlClashRuntimeName(root string) string {
-	path := filepath.Join(root, flClashAppliedRuntimeFileName)
-	info, statErr := os.Stat(path)
-	if statErr != nil {
-		return ""
-	}
-	size, modNano := info.Size(), info.ModTime().UnixNano()
-	persistedRuntimeNameCache.mu.Lock()
-	if persistedRuntimeNameCache.valid &&
-		persistedRuntimeNameCache.path == path &&
-		persistedRuntimeNameCache.size == size &&
-		persistedRuntimeNameCache.modNano == modNano {
-		name := persistedRuntimeNameCache.name
-		persistedRuntimeNameCache.mu.Unlock()
-		return name
-	}
-	persistedRuntimeNameCache.mu.Unlock()
-
-	state, err := loadFlClashAppliedRuntimes(path)
-	if err != nil {
-		// Do not poison the cache on transient file read/sharing errors.
-		return ""
-	}
-	name := ""
-	if len(state.Runtimes) > 0 && isFlClashRuntimeName(state.CurrentRuntime) && state.Runtimes[state.CurrentRuntime].SHA256 != "" {
-		name = state.CurrentRuntime
-	}
-	persistedRuntimeNameCache.mu.Lock()
-	persistedRuntimeNameCache.path = path
-	persistedRuntimeNameCache.size = size
-	persistedRuntimeNameCache.modNano = modNano
-	persistedRuntimeNameCache.name = name
-	persistedRuntimeNameCache.valid = true
-	persistedRuntimeNameCache.mu.Unlock()
-	return name
-}
-
-func existingFlClashRuntimeName(root, preferred string) string {
-	if preferred != "" {
-		if _, err := os.Stat(filepath.Join(root, preferred)); err == nil {
-			return preferred
-		}
-	}
-	return persistedFlClashRuntimeName(root)
-}
-
-// Inspect the controller before changing it: the persisted scheme may already
-// describe the requested mode, not the runtime that FlClash is running.
-func activeFlClashRuntime(root string) string {
-	state, err := loadFlClashAppliedRuntimes(filepath.Join(root, flClashAppliedRuntimeFileName))
-	if err != nil || len(state.Runtimes) == 0 {
-		return ""
-	}
-	if name := persistedFlClashRuntimeName(root); name != "" {
-		return name
-	}
-	// Older state files do not identify the active runtime. Inspect the
-	// controller rather than guessing from timestamps or the desired scheme.
-	controller, err := configuredFlClashController(root)
-	if err != nil {
-		return ""
-	}
-	return matchingFlClashRuntime(root, controller, newFlClashHTTPClient(2*time.Second))
-}
-
-func matchingFlClashRuntime(root string, controller flClashController, client *http.Client) string {
-	state, err := loadFlClashAppliedRuntimes(filepath.Join(root, flClashAppliedRuntimeFileName))
-	if err != nil || len(state.Runtimes) == 0 {
-		return ""
-	}
-	for _, name := range flClashRuntimeNames() {
-		if state.Runtimes[name].SHA256 == "" {
-			continue
-		}
-		raw, readErr := os.ReadFile(filepath.Join(root, name))
-		if readErr != nil {
-			continue
-		}
-		expected, parseErr := parseFlClashExpectedRuntime(raw)
-		if parseErr != nil {
-			continue
-		}
-		matched, matchErr := controllerRuntimeMatches(client, controller, expected)
-		if matchErr == nil && matched {
-			return name
-		}
-	}
-	return ""
-}
-
 func (c applyRollbackContext) restore() error {
 	// Files have already been restored. Retain both generations until network
 	// recovery succeeds, including when obtaining a fresh snapshot fails.
@@ -202,9 +87,6 @@ func (c applyRollbackContext) restore() error {
 		errs = append(errs, err)
 	}
 	if err = c.restoreIPv6(snapshot); err != nil {
-		errs = append(errs, err)
-	}
-	if err = c.restoreFlClashRuntime(); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
@@ -313,29 +195,6 @@ func (c applyRollbackContext) restoreAppliedIPv6Routes(ops ipv6EgressGuardOps) e
 			}
 			return fmt.Errorf("回滚 IPv6 默认路由失败：%w", err)
 		}
-	}
-	return nil
-}
-
-func (c applyRollbackContext) restoreFlClashRuntime() error {
-	// Reloading drops every live connection; skip it when this sync never
-	// loaded a runtime.
-	if c.previousRuntime == "" || !c.flClashTouched {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(c.root, c.previousRuntime))
-	if err != nil {
-		return err
-	}
-	controller, err := configuredFlClashController(c.root)
-	if err != nil {
-		return err
-	}
-	// Recovery must not be blocked by the breaker opened by the failed apply,
-	// or skipped because the restored hash matches the on-disk state.
-	if err = applyFlClashRuntimeRollback(newFlClashHTTPClient(20*time.Second), controller, raw,
-		filepath.Join(c.root, flClashAppliedRuntimeFileName), c.previousRuntime); err != nil {
-		return fmt.Errorf("回滚 FlClash 运行配置失败：%w", err)
 	}
 	return nil
 }

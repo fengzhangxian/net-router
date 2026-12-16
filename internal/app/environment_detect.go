@@ -2,14 +2,10 @@ package app
 
 import (
 	"fmt"
-	"io"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"net-router/internal/network"
@@ -389,131 +385,17 @@ func EvaluateNetworkEnvironmentWithTunnel(snapshot network.Snapshot, settings Ap
 	return env
 }
 
-const (
-	proxyExeProbeTTL        = 30 * time.Second
-	proxyControllerProbeTTL = 5 * time.Second
-)
+func invalidateProxyEnvProbeCache() {}
 
-var proxyEnvProbeCache = struct {
-	mu      sync.Mutex
-	exeKey  string
-	exePath string
-	exeAt   time.Time
-	ctrlKey string
-	ctrlOK  bool
-	inspect liveProxyInspection
-	ctrlAt  time.Time
-}{}
-
-func invalidateProxyEnvProbeCache() {
-	proxyEnvProbeCache.mu.Lock()
-	proxyEnvProbeCache.ctrlAt = time.Time{}
-	proxyEnvProbeCache.mu.Unlock()
-}
-
-// ProbeProxyEnvironment performs fast, cached background detection of whether a
-// local proxy core executable is installed and whether a compatible local
-// controller endpoint is listening. Must be called off the UI thread.
-func ProbeProxyEnvironment(dataRoot string, settings AppSettings) ProxyEnvironmentProbe {
-	now := time.Now()
-	exeKey := strings.TrimSpace(settings.ProxyClientID) + "|" +
-		strings.TrimSpace(settings.ProxyExecutablePath) + "|" +
-		strings.TrimSpace(settings.FlClashExePath) + "|" +
-		strings.TrimSpace(settings.ProxyExecutableName)
-
-	var exePath string
-	needExe := false
-	proxyEnvProbeCache.mu.Lock()
-	if proxyEnvProbeCache.exeKey == exeKey && now.Sub(proxyEnvProbeCache.exeAt) < proxyExeProbeTTL {
-		exePath = proxyEnvProbeCache.exePath
-	} else {
-		needExe = true
-	}
-	proxyEnvProbeCache.mu.Unlock()
-	if needExe {
-		exePath = detectFlClashExecutable(settings)
-		proxyEnvProbeCache.mu.Lock()
-		proxyEnvProbeCache.exeKey = exeKey
-		proxyEnvProbeCache.exePath = exePath
-		proxyEnvProbeCache.exeAt = time.Now()
-		proxyEnvProbeCache.mu.Unlock()
-	}
-
-	// When proxy core linkage is disabled or transparent gateway mode is active,
-	// skip vendor-specific Clash 9090 /version HTTP probes completely.
-	if settings.ProxyCoreDisabled || settings.GatewayEnabled {
-		return ProxyEnvironmentProbe{
-			ExecutablePath: exePath,
-			ControllerOK:   false,
-			ProbedAt:       now,
-		}
-	}
-
-	ctrlKey := strings.TrimSpace(dataRoot) + "|" + strings.TrimSpace(settings.ControllerURL) + "|" + strings.TrimSpace(settings.ProxyDataDirectory)
-	var ctrlOK bool
-	needCtrl := false
-	proxyEnvProbeCache.mu.Lock()
-	if proxyEnvProbeCache.ctrlKey == ctrlKey && now.Sub(proxyEnvProbeCache.ctrlAt) < proxyControllerProbeTTL {
-		ctrlOK = proxyEnvProbeCache.ctrlOK
-	} else {
-		needCtrl = true
-	}
-	proxyEnvProbeCache.mu.Unlock()
-	if needCtrl {
-		ctrlOK = probeLocalProxyControllerFast(dataRoot)
-		proxyEnvProbeCache.mu.Lock()
-		proxyEnvProbeCache.ctrlKey = ctrlKey
-		proxyEnvProbeCache.ctrlOK = ctrlOK
-		proxyEnvProbeCache.ctrlAt = time.Now()
-		proxyEnvProbeCache.mu.Unlock()
-	}
-
+// ProbeProxyEnvironment returns a clean, vendor-agnostic probe snapshot.
+// Net Router discovers proxies purely via TUN interfaces and SOCKS5/HTTP
+// protocols — it never scans disk/registry for third-party proxy clients or
+// queries vendor-specific REST controller ports.
+func ProbeProxyEnvironment(_ string, _ AppSettings) ProxyEnvironmentProbe {
 	return ProxyEnvironmentProbe{
-		ExecutablePath: exePath,
-		ControllerOK:   ctrlOK,
-		ProbedAt:       now,
+		ControllerOK: false,
+		ProbedAt:     time.Now(),
 	}
-}
-
-// probeLocalProxyControllerFast checks whether a local Clash/Mihomo-compatible
-// controller is listening and responds to the Clash REST API within ~500ms,
-// avoiding multi-second stalls and false positives from unrelated local ports.
-func probeLocalProxyControllerFast(dataRoot string) bool {
-	controller, err := configuredFlClashController(dataRoot)
-	if err != nil {
-		// Fallback to the standard local Clash/Mihomo controller address so
-		// standalone Mihomo / Clash Verge installations without FlClash
-		// preferences are also discovered automatically.
-		controller = flClashController{baseURL: defaultFlClashController}
-	}
-	parsed, err := url.Parse(strings.TrimSpace(controller.baseURL))
-	if err != nil || parsed.Hostname() == "" {
-		return false
-	}
-
-	// Verify it actually speaks the Clash/Mihomo controller API (/version) so an
-	// unrelated process on port 9090 is not misclassified as a proxy core.
-	req, reqErr := http.NewRequest(http.MethodGet, strings.TrimRight(controller.baseURL, "/")+"/version", nil)
-	if reqErr != nil {
-		return false
-	}
-	if controller.secret != "" {
-		req.Header.Set("Authorization", "Bearer "+controller.secret)
-	}
-	client := newFlClashHTTPClient(350 * time.Millisecond)
-	resp, httpErr := client.Do(req)
-	if httpErr != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized {
-		return true
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	return strings.Contains(strings.ToLower(string(body)), `"version"`)
 }
 
 // adaptSchemeToTopology refreshes an auto-adaptive scheme's NIC bindings to

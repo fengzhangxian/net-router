@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -208,9 +206,8 @@ func TestSimulateRoutingPureRoutingMode(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Even with a leftover runtime YAML on disk, pure-routing mode must never
-	// claim traffic enters a proxy group.
-	_ = os.WriteFile(filepath.Join(root, flClashRuntimeName("split")), []byte("rules:\n  - MATCH,PROXY\n"), 0600)
+	// Pure-routing mode must never claim traffic enters a proxy group.
+	_ = os.WriteFile(filepath.Join(root, "legacy-runtime.yaml"), []byte("rules:\n  - MATCH,PROXY\n"), 0600)
 
 	snap := network.Snapshot{
 		Adapters: []network.Adapter{
@@ -348,105 +345,6 @@ func TestSettingsDraftPreservesBaselineProxyFieldsWhenDisabled(t *testing.T) {
 	}
 }
 
-func TestApplyFlClashRuntimeDirectOnlyAcceptsTunDisabled(t *testing.T) {
-	raw := []byte(`interface-name: 以太网
-find-process-mode: always
-proxies:
-  - {name: node1, type: direct}
-rules:
-  - MATCH,DIRECT
-tun:
-  enable: true
-  route-exclude-address:
-    - 0.0.0.0/0
-    - 192.168.30.0/24
-`)
-	patchCalls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/configs":
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPatch && r.URL.Path == "/configs":
-			patchCalls++
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodDelete && r.URL.Path == "/connections":
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodGet && r.URL.Path == "/rules":
-			_, _ = w.Write([]byte(`{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/configs":
-			_, _ = w.Write([]byte(`{"interface-name":"以太网","find-process-mode":"always","tun":{"enable":false,"route-exclude-address":["0.0.0.0/0","192.168.30.0/24"]}}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
-			_, _ = w.Write([]byte(`{"proxies":{"node1":{}}}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	start := time.Now()
-	err := applyFlClashRuntimeWith(server.Client(), flClashController{baseURL: server.URL}, raw)
-	if err != nil {
-		t.Fatalf("direct-only profile should accept tun.enable=false without failing: %v", err)
-	}
-	if patchCalls != 0 {
-		t.Fatalf("direct-only profile should not issue redundant TUN PATCH calls, got %d", patchCalls)
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("direct-only apply took too long: %v", elapsed)
-	}
-}
-
-func TestApplyFlClashRuntimeSplitReportsExactTunDisabledReason(t *testing.T) {
-	prevTimeout, prevPoll := flClashRuntimeVerifyTimeout, flClashRuntimeVerifyPoll
-	flClashRuntimeVerifyTimeout = 40 * time.Millisecond
-	flClashRuntimeVerifyPoll = 10 * time.Millisecond
-	t.Cleanup(func() {
-		flClashRuntimeVerifyTimeout = prevTimeout
-		flClashRuntimeVerifyPoll = prevPoll
-	})
-	raw := []byte(`interface-name: 以太网
-find-process-mode: always
-proxies:
-  - {name: node1, type: direct}
-rules:
-  - MATCH,DIRECT
-tun:
-  enable: true
-  route-exclude-address:
-    - 192.168.30.0/24
-`)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPut && r.URL.Path == "/configs":
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPatch && r.URL.Path == "/configs":
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodGet && r.URL.Path == "/rules":
-			_, _ = w.Write([]byte(`{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/configs":
-			_, _ = w.Write([]byte(`{"interface-name":"以太网","find-process-mode":"always","tun":{"enable":false,"route-exclude-address":["192.168.30.0/24"]}}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/proxies":
-			_, _ = w.Write([]byte(`{"proxies":{"node1":{}}}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	err := applyFlClashRuntimeWith(server.Client(), flClashController{baseURL: server.URL}, raw)
-	if err == nil {
-		t.Fatal("expected split mode with tun.enable=false to report mismatch")
-	}
-	if strings.Contains(err.Error(), "FlClash") {
-		t.Fatalf("error message leaked hardcoded vendor name: %v", err)
-	}
-	if !strings.Contains(err.Error(), "TUN 未实际生效") || !strings.Contains(err.Error(), "关闭联动") {
-		t.Fatalf("unexpected error message: %v", err)
-	}
-}
-
 func TestAutoDetectAdaptsBetweenSystemRoutingAndProxyTunnel(t *testing.T) {
 	// 1. Auto-skipped proxy sync must never fail configurationApplyError.
 	if err := configurationApplyError(ConfigurationSyncResult{ProxyCoreAutoSkipped: true}, nil, true); err != nil {
@@ -552,97 +450,6 @@ func TestDNSLineSelectorSingleNICDoesNotMutateSettings(t *testing.T) {
 	}
 	if a.dnsSettings.NodeViaWired {
 		t.Fatal("rendering dnsPage in single-NIC mode must not mutate NodeViaWired")
-	}
-}
-
-func TestSubscriptionEditingTracksByIDAcrossReorder(t *testing.T) {
-	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: t.TempDir()}})
-	a.snapshot = fixture()
-	a.wired, a.wifi = "Ethernet", "WLAN"
-	a.subscriptions = normalizeSubscriptionSources([]SubscriptionSource{
-		{Name: "订阅A", URL: "https://a.example/sub", Enabled: true, Priority: 1},
-		{Name: "订阅B", URL: "https://b.example/sub", Enabled: true, Priority: 2},
-	})
-	subAID, subBID := a.subscriptions[0].ID, a.subscriptions[1].ID
-	a.editSubscriptionSource(0)
-	if a.subscriptionEditingID != subAID {
-		t.Fatalf("expected editing ID %q, got %q", subAID, a.subscriptionEditingID)
-	}
-	a.moveSubscriptionSource(0, 1)
-	if a.subscriptions[1].ID != subAID {
-		t.Fatalf("expected sub-a moved to index 1, got %+v", a.subscriptions)
-	}
-	a.subscriptionFormURL = "https://a-updated.example/sub"
-	a.addSubscriptionSource()
-	if a.subscriptions[0].ID != subBID || a.subscriptions[0].URL != "https://b.example/sub" {
-		t.Fatalf("reorder caused edit to overwrite wrong subscription: %+v", a.subscriptions)
-	}
-	if a.subscriptions[1].URL != "https://a-updated.example/sub" {
-		t.Fatalf("expected sub-a updated at index 1, got %+v", a.subscriptions)
-	}
-	// Verify DiscardRuleDraft clears active edit cleanly.
-	a.editSubscriptionSource(1)
-	if err := a.DiscardRuleDraft(); err != nil {
-		t.Fatal(err)
-	}
-	if a.subscriptionEditingID != "" || a.subscriptionFormOpen {
-		t.Fatalf("DiscardRuleDraft did not cancel subscription edit: id=%q open=%t", a.subscriptionEditingID, a.subscriptionFormOpen)
-	}
-}
-
-func TestFlClashRuntimeFakeIPCacheInvalidatesOnUpdate(t *testing.T) {
-	root := t.TempDir()
-	runtimeName := flClashRuntimeName("split")
-	path := filepath.Join(root, runtimeName)
-	if err := os.WriteFile(path, []byte("dns:\n  fake-ip-range: 198.18.0.1/16\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	first := flClashRuntimeFakeIPRangeValues(root, runtimeName, nil)
-	if len(first) != 1 || first[0] != "198.18.0.1/16" {
-		t.Fatalf("unexpected initial fake-ip range: %v", first)
-	}
-	// Update content + advance modTime to guarantee invalidation.
-	if err := os.WriteFile(path, []byte("dns:\n  fake-ip-range: 198.19.0.1/16\n# changed\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	future := time.Now().Add(2 * time.Second)
-	_ = os.Chtimes(path, future, future)
-	second := flClashRuntimeFakeIPRangeValues(root, runtimeName, nil)
-	if len(second) != 1 || second[0] != "198.19.0.1/16" {
-		t.Fatalf("fake-ip cache did not invalidate on file update: %v", second)
-	}
-}
-
-func TestCommitMergedSubscriptionHandlesMissingSourceHash(t *testing.T) {
-	root := t.TempDir()
-	oldYAML := []byte("proxies:\n  - {name: Old, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: x}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [Old]}\nrules:\n  - MATCH,PROXY\n")
-	newYAML := []byte("proxies:\n  - {name: New, type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: x}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [New]}\nrules:\n  - MATCH,PROXY\n")
-	// Pre-populate cache WITHOUT subscription-source.sha256.
-	if err := os.WriteFile(filepath.Join(root, subscriptionCacheFileName), oldYAML, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := commitMergedSubscription(root, newYAML, "id-1", true); err != nil {
-		t.Fatalf("commitMergedSubscription failed when source hash file was missing: %v", err)
-	}
-}
-
-func TestTransformProfileDeduplicatesDirectDomainRules(t *testing.T) {
-	raw := []byte("proxies:\n  - {name: Node1, type: ss, server: 203.0.113.5, port: 443, cipher: aes-128-gcm, password: x}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [Node1]}\nrules:\n  - MATCH,PROXY\n")
-	out, _, err := TransformProfile(raw, ProfileOptions{
-		Mode:          "split",
-		Wired:         "Ethernet",
-		Wifi:          "WLAN",
-		CompanyDNS:    "10.0.0.53",
-		DirectDomains: []string{"example.org"},
-		DomainRules: []DomainRule{
-			{ID: "d1", Target: "example.org", Kind: "domain", Mode: "direct", Enabled: true},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if count := strings.Count(string(out), "DOMAIN-SUFFIX,example.org,DIRECT"); count != 1 {
-		t.Fatalf("expected exactly 1 DOMAIN-SUFFIX,example.org,DIRECT rule, got %d", count)
 	}
 }
 

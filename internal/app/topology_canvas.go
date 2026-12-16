@@ -631,7 +631,11 @@ func (a *App) topoDefaultSourceCard(c *ui.Context, graph FlowGraph) {
 			targetText = a.activeProxyNodeTitle()
 		}
 	} else if graph.ProxyEnabled && !graph.ProxyOnline && graph.EffectiveMode != "wired" {
-		noteText = "待开启代理 TUN"
+		if graph.GatewayRunning {
+			noteText = "未检测到代理"
+		} else {
+			noteText = "待开启代理 TUN"
+		}
 	}
 	bw, bc := a.topoNodeBorder(topoNodeDefault, graph, false, accent)
 	defaultTip := "点击查看路由策略与主线路状态"
@@ -977,6 +981,8 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 							} else {
 								gwDetail = "上游 " + graph.GatewayStats.UpstreamProxy + " · " + gwDetail
 							}
+						} else {
+							gwDetail = "当前直连出站（请启动代理或配置上游地址）"
 						}
 						if graph.MultiProxyTUNCount > 1 && strings.TrimSpace(a.appSettings.ProxyTunnelInterface) == "" {
 							gwDetail += " · 检测到多个代理 TUN"

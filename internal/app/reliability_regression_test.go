@@ -80,41 +80,6 @@ func TestCorruptRouteRulesQuarantinedAndRebuilt(t *testing.T) {
 	}
 }
 
-func TestCorruptAppliedRuntimesQuarantined(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, flClashAppliedRuntimeFileName)
-	if err := os.WriteFile(path, []byte("{not json"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	state, err := loadFlClashAppliedRuntimes(path)
-	if err != nil {
-		t.Fatalf("corrupt state must not block sync: %v", err)
-	}
-	if len(state.Runtimes) != 0 {
-		t.Fatalf("expected empty state, got %+v", state.Runtimes)
-	}
-	if !hasQuarantinedFile(t, dir) {
-		t.Fatal("damaged file should be kept as .corrupt-*")
-	}
-}
-
-func TestNormalizeProfileYAMLDecodesANSICodePage(t *testing.T) {
-	raw := []byte("proxies:\n  - {name: ")
-	raw = append(raw, 0xBD, 0xDA, 0xB5, 0xE3) // "节点" in GBK
-	raw = append(raw, []byte("}\n")...)
-	expected, ok := decodeCodePage(raw, codePageANSI)
-	if !ok || !strings.Contains(expected, "节点") {
-		t.Skip("当前系统 ANSI 代码页不是 GBK")
-	}
-	got := normalizeProfileYAML(raw)
-	if !parsableProfileYAML(got) {
-		t.Fatalf("ANSI profile rejected: %q", got)
-	}
-	if !strings.Contains(string(got), "节点") {
-		t.Fatalf("decoded profile lost content: %q", got)
-	}
-}
-
 func TestCorruptAppSettingsRepairedOnSave(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, appSettingsFileName), []byte("{not json"), 0600); err != nil {
@@ -147,29 +112,6 @@ func TestCorruptAppSettingsRepairedOnSave(t *testing.T) {
 	}
 	if !hasQuarantinedFile(t, root) {
 		t.Fatal("damaged file should be kept as .corrupt-*")
-	}
-}
-
-func TestFlClashLaunchRecordRoundTrip(t *testing.T) {
-	root := t.TempDir()
-	saveFlClashLaunchRecord(root, `C:\Apps\FlClash.exe`, 4242)
-	record, ok := loadFlClashLaunchRecord(root)
-	if !ok || record.PID != 4242 || record.Path == "" {
-		t.Fatalf("record not stored: %+v %t", record, ok)
-	}
-	// A pid that is not running (or was reused by another process) must never be
-	// treated as an instance this program may restart.
-	if _, owned := ownedFlClashPID(root, []uint32{4242}); owned {
-		t.Fatal("a non-running pid must not be treated as owned")
-	}
-	if got := joinProcessIDs([]uint32{7, 9}); got != "7、9" {
-		t.Fatalf("pid list = %q", got)
-	}
-	if err := os.WriteFile(filepath.Join(root, flClashLaunchRecordName), []byte("{not json"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := loadFlClashLaunchRecord(root); ok {
-		t.Fatal("a damaged launch record must be ignored")
 	}
 }
 

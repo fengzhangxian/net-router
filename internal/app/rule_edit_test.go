@@ -73,15 +73,11 @@ func TestRuleDraftEditsDoNotTouchLiveConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("add program draft: %v", err)
 	}
-	subscriptionID, err := a.AddSubscriptionDraft(SubscriptionSource{Name: "测试订阅", URL: "https://example.com/sub", Enabled: true})
-	if err != nil {
-		t.Fatalf("add subscription draft: %v", err)
+	if accessID == "" || domainID == "" || programID == "" {
+		t.Fatalf("draft IDs must be assigned: %q %q %q", accessID, domainID, programID)
 	}
-	if accessID == "" || domainID == "" || programID == "" || subscriptionID == "" {
-		t.Fatalf("draft IDs must be assigned: %q %q %q %q", accessID, domainID, programID, subscriptionID)
-	}
-	if got := a.RulePendingChanges(); got != 4 {
-		t.Fatalf("pending = %d, want 4", got)
+	if got := a.RulePendingChanges(); got != 3 {
+		t.Fatalf("pending = %d, want 3", got)
 	}
 	routeAfter, _ := os.ReadFile((RouteRuleStore{Root: root}).Path())
 	policyAfter, _ := os.ReadFile((RoutingPolicyStore{Root: root}).Path())
@@ -95,8 +91,8 @@ func TestRuleDraftEditsDoNotTouchLiveConfiguration(t *testing.T) {
 		t.Fatalf("draft file missing: %v", err)
 	}
 	preview := a.PreviewRuleChanges()
-	if preview.Pending != 4 || preview.Adds != 4 || !preview.CanApply {
-		t.Fatalf("preview = %+v, want 4 adds and applicable", preview)
+	if preview.Pending != 3 || preview.Adds != 3 || !preview.CanApply {
+		t.Fatalf("preview = %+v, want 3 adds and applicable", preview)
 	}
 }
 
@@ -130,7 +126,6 @@ func TestRuleDraftBatchOperationsUseStableIDs(t *testing.T) {
 	routeIDs := []string{a.ruleEdit.RouteRules[0].ID, a.ruleEdit.RouteRules[1].ID}
 	domainIDs := []string{a.ruleEdit.DomainRules[0].ID, a.ruleEdit.DomainRules[1].ID}
 	programIDs := []string{a.ruleEdit.ProgramRules[0].ID, a.ruleEdit.ProgramRules[1].ID}
-	subscriptionIDs := []string{a.ruleEdit.Subscriptions[0].ID, a.ruleEdit.Subscriptions[1].ID}
 
 	if n, err := a.BatchSetRulesEnabled(RuleKindAccess, routeIDs, false); err != nil || n != 2 {
 		t.Fatalf("disable access: n=%d err=%v", n, err)
@@ -140,9 +135,6 @@ func TestRuleDraftBatchOperationsUseStableIDs(t *testing.T) {
 	}
 	if n, err := a.BatchSetRulesEnabled(RuleKindProgram, programIDs, false); err != nil || n != 2 {
 		t.Fatalf("disable program: n=%d err=%v", n, err)
-	}
-	if n, err := a.BatchSetSubscriptionEnabled(subscriptionIDs, false); err != nil || n != 2 {
-		t.Fatalf("disable subscriptions: n=%d err=%v", n, err)
 	}
 	for _, rule := range a.ruleEdit.RouteRules {
 		if rule.Enabled {
@@ -157,11 +149,6 @@ func TestRuleDraftBatchOperationsUseStableIDs(t *testing.T) {
 	for _, rule := range a.ruleEdit.ProgramRules {
 		if rule.Enabled {
 			t.Fatalf("program rule still enabled: %+v", rule)
-		}
-	}
-	for _, source := range a.ruleEdit.Subscriptions {
-		if source.Enabled {
-			t.Fatalf("subscription still enabled: %+v", source)
 		}
 	}
 
@@ -588,77 +575,6 @@ func TestRuleApplyReleasesHistoryRestorePause(t *testing.T) {
 	}
 }
 
-func TestSubscriptionDraftIDsAndBatch(t *testing.T) {
-	a := newRuleEditTestApp(t)
-	if err := a.LoadRuleDraft(); err != nil {
-		t.Fatalf("load draft: %v", err)
-	}
-	id, err := a.AddSubscriptionDraft(SubscriptionSource{Name: "主订阅", URL: "https://example.com/a", Enabled: true})
-	if err != nil || id == "" {
-		t.Fatalf("add subscription: id=%q err=%v", id, err)
-	}
-	if len(id) != 12 {
-		t.Fatalf("subscription ID = %q, want 12 hex chars", id)
-	}
-	renamed, err := a.AddSubscriptionDraft(SubscriptionSource{Name: "备用", URL: "https://example.com/b", Enabled: true})
-	if err != nil || renamed == "" {
-		t.Fatalf("add second subscription: id=%q err=%v", renamed, err)
-	}
-	newID, err := a.UpdateSubscriptionDraft(id, SubscriptionSource{Name: "主订阅改名", URL: "https://example.com/a", Enabled: true})
-	if err != nil {
-		t.Fatalf("rename subscription: %v", err)
-	}
-	if newID != id {
-		t.Fatalf("rename changed ID: %q -> %q", id, newID)
-	}
-	changedID, err := a.UpdateSubscriptionDraft(id, SubscriptionSource{Name: "主订阅改名", URL: "https://example.com/c", Enabled: true})
-	if err != nil {
-		t.Fatalf("change subscription URL: %v", err)
-	}
-	if changedID == id {
-		t.Fatal("changing the subscription URL should change its identity/ID")
-	}
-	if n, err := a.BatchSetSubscriptionEnabled([]string{changedID, renamed}, false); err != nil || n != 2 {
-		t.Fatalf("disable subscriptions: n=%d err=%v", n, err)
-	}
-	for _, source := range a.ruleEdit.Subscriptions {
-		if source.Enabled {
-			t.Fatalf("subscription still enabled: %+v", source)
-		}
-	}
-	if err := a.MoveSubscriptionDraft(changedID, 1); err != nil {
-		t.Fatalf("move subscription: %v", err)
-	}
-	if n, err := a.BatchDeleteRules(RuleKindSubscription, []string{renamed}); err != nil || n != 1 {
-		t.Fatalf("delete subscription: n=%d err=%v", n, err)
-	}
-	if len(a.ruleEdit.Subscriptions) != 1 {
-		t.Fatalf("unexpected subscriptions after delete: %+v", a.ruleEdit.Subscriptions)
-	}
-}
-
-func TestCommitRuleEditSnapshotCanDeleteAllSubscriptions(t *testing.T) {
-	a := newRuleEditTestApp(t)
-	root := a.ruleEditRoot()
-	seedRuleEditConfig(t, root, nil, NetworkPolicy{}, []SubscriptionSource{{Name: "A", URL: "https://example.com/a", Enabled: true}})
-	if err := a.LoadRuleDraft(); err != nil {
-		t.Fatalf("load draft: %v", err)
-	}
-	if _, err := a.BatchDeleteRules(RuleKindSubscription, []string{a.ruleEdit.Subscriptions[0].ID}); err != nil {
-		t.Fatalf("delete subscription: %v", err)
-	}
-	if err := commitRuleEditSnapshot(root, a.ruleEditSession.Working.clone()); err != nil {
-		t.Fatalf("commit: %v", err)
-	}
-	scheme, err := (SchemeStore{Root: root}).Load()
-	if err != nil {
-		t.Fatalf("load scheme: %v", err)
-	}
-	if scheme == nil || len(scheme.Subscriptions) != 0 || scheme.SubscriptionURL != "" || scheme.ProfileSource != "" {
-		t.Fatalf("deleted subscriptions were resurrected: %+v", scheme)
-	}
-}
-
 func TestRuleFormErrorIsSetForEditorValidationFailures(t *testing.T) {
 	a := newRuleEditTestApp(t)
 	if err := a.LoadRuleDraft(); err != nil {
@@ -672,18 +588,6 @@ func TestRuleFormErrorIsSetForEditorValidationFailures(t *testing.T) {
 	a.addDomainRule()
 	if a.ruleFormError == "" {
 		t.Fatal("domain validation failure did not set ruleFormError")
-	}
-	a.subscriptionFormURL = ""
-	a.subscriptionFormSource = ""
-	a.addSubscriptionSource()
-	if a.ruleFormError == "" {
-		t.Fatal("subscription validation failure did not set ruleFormError")
-	}
-	a.ruleFormError = ""
-	a.subscriptionFormURL = "https://example.com/ok"
-	a.addSubscriptionSource()
-	if a.ruleFormError != "" {
-		t.Fatalf("successful edit left ruleFormError: %q", a.ruleFormError)
 	}
 }
 

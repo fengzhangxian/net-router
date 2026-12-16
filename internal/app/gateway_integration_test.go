@@ -160,6 +160,7 @@ func TestBuildGatewayPolicySnapshotAndRoutingDecisions(t *testing.T) {
 	settings.ProxyCoreDisabled = false
 	settings.GatewayEnabled = true
 	settings.GatewayUpstreamProxy = "127.0.0.1:7890"
+	settings.ProxyExecutableName = "myproxy.exe"
 
 	rules := []RouteRule{
 		{ID: "r1", Enabled: true, Kind: "domain", Match: "db.internal.example.com", TargetID: vpn.ID, TargetName: vpn.Name, DNS: "192.168.30.1"},
@@ -194,12 +195,16 @@ func TestBuildGatewayPolicySnapshotAndRoutingDecisions(t *testing.T) {
 		t.Fatalf("db decision = %+v, want Direct via %s", decDB, vpn.ID)
 	}
 
-	// 2. Proxy core process anti-loop -> direct via ProxyUplinkNIC (WLAN), never loops back to 127.0.0.1:7890!
+	// 2. User-configured proxy core process anti-loop -> direct via ProxyUplinkNIC (WLAN), never loops back to 127.0.0.1:7890!
 	decCore := gateway.Decide(gwPolicy, gateway.FlowRequest{
-		Proto: "tcp", ProcessName: "FlClashCore.exe", DstIP: netip.MustParseAddr("1.1.1.1"), DstPort: 443,
+		Proto: "tcp", ProcessName: "myproxy.exe", DstIP: netip.MustParseAddr("1.1.1.1"), DstPort: 443,
 	})
 	if decCore.Action != gateway.ActionDirect || decCore.Adapter.ID != wifi.ID {
 		t.Fatalf("proxy core decision = %+v, want Direct via %s", decCore, wifi.ID)
+	}
+	// No built-in third-party proxy executable names should be hardcoded in ExemptProxyProcesses.
+	if gwPolicy.ExemptProxyProcesses["flclashcore.exe"] || gwPolicy.ExemptProxyProcesses["mihomo.exe"] || gwPolicy.ExemptProxyProcesses["sing-box.exe"] {
+		t.Fatalf("unexpected hardcoded proxy process names in ExemptProxyProcesses: %+v", gwPolicy.ExemptProxyProcesses)
 	}
 
 	// 3. Unmatched public domain -> upstream proxy 127.0.0.1:7890.
@@ -407,5 +412,60 @@ func TestMultiProxyTUNStrictSelectionAndProgramRouting(t *testing.T) {
 	snapOffline.Adapters[1].Up = false
 	if got := resolveGatewayProxyTUN(t.TempDir(), snapOffline, settings); got.Valid() {
 		t.Fatalf("strict pinned ProxyA offline must not fall back to ProxyB, got %+v", got)
+	}
+}
+
+func TestGatewayTopologyNoBuiltInProxyWhenNoneRunning(t *testing.T) {
+	dataRoot := t.TempDir()
+	settings := defaultAppSettings()
+	settings.ProxyCoreDisabled = false
+	settings.GatewayEnabled = true
+	settings.ProxyClientID = "flclash"
+	settings.FlClashExePath = `C:\Program Files\FlClash\FlClash.exe`
+
+	probe := ProbeProxyEnvironment(dataRoot, settings)
+	if probe.ExecutablePath != "" || probe.ControllerOK {
+		t.Fatalf("ProbeProxyEnvironment in GatewayEnabled mode must not scan built-in proxy clients: %+v", probe)
+	}
+
+	prevHook := activeGatewayStatsTestHook
+	activeGatewayStatsTestHook = func(string) (gateway.Stats, bool) {
+		return gateway.Stats{Running: true, UpstreamProxy: ""}, true
+	}
+	defer func() { activeGatewayStatsTestHook = prevHook }()
+
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: dataRoot}})
+	a.snapshot = fixture()
+	a.wired, a.wifi = "Ethernet", "WLAN"
+	a.proxyCoreDisabled = false
+	a.gatewayEnabled = true
+	a.appSettings = settings
+	a.flClashExePath = settings.FlClashExePath
+	a.envProbe = probe
+	a.topo.cachedGraphValid = false
+
+	g := a.BuildFlowGraph()
+	if g.ProxyNodeTitle != "代理内核" || strings.Contains(strings.ToLower(g.ProxyNodeTitle), "flclash") {
+		t.Fatalf("ProxyNodeTitle = %q, want neutral 代理内核 without vendor name", g.ProxyNodeTitle)
+	}
+	if g.ProxyOnline {
+		t.Fatalf("ProxyOnline = true when GatewayStats.UpstreamProxy is empty, want false")
+	}
+	if g.ProxyStatusLabel != "未检测到上游代理" {
+		t.Fatalf("ProxyStatusLabel = %q, want 未检测到上游代理", g.ProxyStatusLabel)
+	}
+	defaultToDirect := false
+	for _, e := range g.Edges {
+		if e.FromID == topoNodeDefault {
+			if e.ToID == topoNodeProxy {
+				t.Fatalf("default traffic edge falsely points to %s when no upstream proxy is running", topoNodeProxy)
+			}
+			if e.ToID == topoNodeDirect {
+				defaultToDirect = true
+			}
+		}
+	}
+	if !defaultToDirect {
+		t.Fatalf("expected default traffic edge to point to %s when no upstream proxy is running, edges=%+v", topoNodeDirect, g.Edges)
 	}
 }

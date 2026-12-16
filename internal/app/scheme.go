@@ -98,9 +98,6 @@ func (s SchemeStore) Load() (*DesktopScheme, error) {
 	if scheme.Version < 3 {
 		scheme.FailoverToWired = true
 	}
-	if scheme.Version < 4 && len(scheme.Subscriptions) == 0 {
-		scheme.Subscriptions = legacySubscriptionSources(scheme)
-	}
 	scheme.DefaultEgress = normalizeEgressPreferences(scheme.DefaultEgress)
 	return &scheme, nil
 }
@@ -116,19 +113,11 @@ func (s SchemeStore) Save(scheme DesktopScheme) error {
 	if scheme.Mode == "" {
 		scheme.Mode = "split"
 	}
-	scheme.Subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
 	scheme.DefaultEgress = normalizeEgressPreferences(scheme.DefaultEgress)
-	if len(scheme.Subscriptions) == 0 {
-		scheme.Subscriptions = legacySubscriptionSources(scheme)
-	}
-	primary := primarySubscriptionSource(scheme.Subscriptions)
-	if len(scheme.Subscriptions) > 0 {
-		scheme.SubscriptionURL, scheme.ProfileSource = "", ""
-	}
-	if primary != nil {
-		scheme.SubscriptionURL = primary.URL
-		scheme.ProfileSource = primary.ProfileSource
-	}
+	scheme.Subscriptions = nil
+	scheme.SubscriptionURL = ""
+	scheme.ProfileSource = ""
+	scheme.ProfileMode = "local"
 	scheme.UpdatedAt = time.Now().Format(time.RFC3339)
 	raw, err := json.MarshalIndent(scheme, "", "  ")
 	if err != nil {

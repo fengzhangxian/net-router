@@ -5,12 +5,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -29,6 +27,12 @@ type osRouteMatch struct {
 	TotalMetric uint64
 }
 
+type liveProxyRule struct {
+	Type    string
+	Payload string
+	Proxy   string
+}
+
 type liveProxyInspection struct {
 	Reachable         bool
 	RuntimeChecked    bool
@@ -37,7 +41,7 @@ type liveProxyInspection struct {
 	MismatchReason    string
 	LiveInterfaceName string
 	LiveTunEnabled    bool
-	LiveRules         []flClashControllerRule
+	LiveRules         []liveProxyRule
 	ExpectedRuleCount int
 }
 
@@ -60,7 +64,6 @@ func defaultLiveTraceProbes() liveTraceProbes {
 	return liveTraceProbes{
 		lookupOSIPs:     lookupOSIPv4OrIP,
 		lookupManagedIP: queryUDPManagedDNSA,
-		inspectProxy:    inspectLiveProxyRuntime,
 	}
 }
 
@@ -659,9 +662,7 @@ func lookupBestOSRoute(snapshot network.Snapshot, addr netip.Addr) (osRouteMatch
 	return best, found
 }
 
-// evaluateLiveProxyRules evaluates a target against the live rules returned by
-// a Clash/Mihomo controller's GET /rules endpoint.
-func evaluateLiveProxyRules(rules []flClashControllerRule, kind, target string, resolvedIP netip.Addr, isFakeIP bool) liveProxyRuleMatch {
+func evaluateLiveProxyRules(rules []liveProxyRule, kind, target string, resolvedIP netip.Addr, isFakeIP bool) liveProxyRuleMatch {
 	domain := strings.ToLower(strings.Trim(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(target), "*."), "."), "."))
 	procBase := strings.ToLower(filepath.Base(strings.TrimSpace(target)))
 	procClean := strings.ToLower(filepath.Clean(strings.TrimSpace(target)))
@@ -719,116 +720,7 @@ func evaluateLiveProxyRules(rules []flClashControllerRule, kind, target string, 
 	return liveProxyRuleMatch{HasOpaqueRuleSets: hasRuleSets}
 }
 
-// inspectLiveProxyRuntime fetches live /configs and /rules from the local proxy
-// controller and compares them against Net Router's generated runtime profile.
-func inspectLiveProxyRuntime(dataRoot string, settings AppSettings, expectedMode string) liveProxyInspection {
-	controller, err := configuredFlClashController(dataRoot)
-	if err != nil {
-		return liveProxyInspection{}
-	}
-	client := newFlClashHTTPClient(1200 * time.Millisecond)
-
-	var (
-		actualConfig flClashControllerConfig
-		actualRules  flClashControllerRules
-		cfgErr       error
-		rulesErr     error
-		wg           sync.WaitGroup
-	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		cfgErr = getFlClashControllerJSON(client, controller, "/configs", &actualConfig)
-	}()
-	go func() {
-		defer wg.Done()
-		rulesErr = getFlClashControllerJSON(client, controller, "/rules", &actualRules)
-	}()
-	wg.Wait()
-
-	if cfgErr != nil && rulesErr != nil {
-		return liveProxyInspection{}
-	}
-
-	out := liveProxyInspection{
-		Reachable:         true,
-		LiveInterfaceName: strings.TrimSpace(actualConfig.InterfaceName),
-		LiveTunEnabled:    actualConfig.Tun.Enable,
-		LiveRules:         actualRules.Rules,
-	}
-
-	runtimePath := expectedRuntimeProfilePath(dataRoot, expectedMode)
-	out.RuntimePath = runtimePath
-	if runtimePath == "" {
-		return out
-	}
-	raw, readErr := os.ReadFile(runtimePath)
-	if readErr != nil {
-		return out
-	}
-	expected, parseErr := parseFlClashExpectedRuntime(raw)
-	if parseErr != nil {
-		return out
-	}
-
-	out.RuntimeChecked = true
-	out.ExpectedRuleCount = len(expected.Rules)
-
-	if rulesErr != nil {
-		out.RuntimeSynced = false
-		out.MismatchReason = "无法读取代理内核实时规则：" + compactTraceError(rulesErr.Error())
-		return out
-	}
-
-	rulesOK := rulesMatch(expected.Rules, actualRules.Rules)
-	ifaceOK := expected.InterfaceName == "" || cfgErr != nil || strings.EqualFold(strings.TrimSpace(expected.InterfaceName), strings.TrimSpace(actualConfig.InterfaceName))
-	tunOK := true
-	if cfgErr == nil && expected.Tun.Enable != nil && *expected.Tun.Enable != actualConfig.Tun.Enable {
-		if !(flClashDirectOnlyExpected(expected) && !actualConfig.Tun.Enable) {
-			tunOK = false
-		}
-	}
-
-	if rulesOK && ifaceOK && tunOK {
-		out.RuntimeSynced = true
-		return out
-	}
-
-	out.RuntimeSynced = false
-	lastErr := flClashCircuitBreaker.lastErrorText()
-	isHostOwned405 := strings.Contains(lastErr, "405") || strings.Contains(strings.ToLower(lastErr), "host owns the profile")
-
-	switch {
-	case !rulesOK && isHostOwned405:
-		out.MismatchReason = fmt.Sprintf("代理内核拒绝热加载（HTTP 405），当前运行其他配置（%d 条规则，预期 %d 条）", len(actualRules.Rules), len(expected.Rules))
-	case !rulesOK:
-		out.MismatchReason = fmt.Sprintf("代理内核运行的是其他配置（当前 %d 条规则，预期 %d 条，未加载 Net Router 规则）", len(actualRules.Rules), len(expected.Rules))
-	case !tunOK:
-		out.MismatchReason = "代理内核规则已加载，但 TUN 虚拟网卡未生效"
-	default:
-		out.MismatchReason = fmt.Sprintf("代理内核当前出站网卡为 %s，与预期 %s 不一致", fallbackText(actualConfig.InterfaceName, "自动"), expected.InterfaceName)
-	}
-	return out
-}
-
-func expectedRuntimeProfilePath(dataRoot, expectedMode string) string {
-	if strings.TrimSpace(dataRoot) == "" {
-		return ""
-	}
-	candidates := []string{}
-	if strings.TrimSpace(expectedMode) != "" {
-		candidates = append(candidates, flClashRuntimeName(expectedMode))
-	}
-	if active := activeFlClashRuntime(dataRoot); active != "" {
-		candidates = append(candidates, active)
-	}
-	candidates = append(candidates, flClashRuntimeName("split"))
-	for _, name := range uniqueStrings(candidates) {
-		p := filepath.Join(dataRoot, name)
-		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
-			return p
-		}
-	}
+func expectedRuntimeProfilePath(_, _ string) string {
 	return ""
 }
 

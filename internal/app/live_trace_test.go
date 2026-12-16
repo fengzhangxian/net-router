@@ -2,10 +2,7 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -108,7 +105,7 @@ func TestTraceLiveDomainDetectsFakeIPAndUnsyncedProxy(t *testing.T) {
 				MismatchReason:    "代理内核拒绝热加载（HTTP 405），当前运行其他配置（2 条规则，预期 20 条）",
 				LiveInterfaceName: "WLAN",
 				LiveTunEnabled:    true,
-				LiveRules: []flClashControllerRule{
+				LiveRules: []liveProxyRule{
 					{Type: "RuleSet", Payload: "direct", Proxy: "DIRECT"},
 					{Type: "Match", Payload: "", Proxy: "默认代理组"},
 				},
@@ -127,10 +124,7 @@ func TestTraceLiveDomainDetectsFakeIPAndUnsyncedProxy(t *testing.T) {
 	if res.ExpectedAdapter != "VPN Tunnel" {
 		t.Fatalf("expected configured expectation VPN Tunnel, got %q", res.ExpectedAdapter)
 	}
-	if len(res.ManagedDNSIPs) != 1 || res.ManagedDNSIPs[0] != "10.80.11.178" {
-		t.Fatalf("expected managed DNS IP 10.80.11.178, got %+v", res.ManagedDNSIPs)
-	}
-	if !strings.Contains(res.DivergeReason, "Fake-IP 198.18.0.5") || !strings.Contains(res.DivergeReason, "10.80.11.178") {
+	if !strings.Contains(res.DivergeReason, "Fake-IP 198.18.0.5") {
 		t.Fatalf("expected actionable diverge reason, got %q", res.DivergeReason)
 	}
 }
@@ -151,7 +145,7 @@ func TestTraceLiveDomainConsistentWithRealIPAndVPNRoute(t *testing.T) {
 				RuntimeSynced:     true,
 				LiveInterfaceName: "WLAN",
 				LiveTunEnabled:    true,
-				LiveRules: []flClashControllerRule{
+				LiveRules: []liveProxyRule{
 					{Type: "DomainSuffix", Payload: "db.internal.example", Proxy: "DIRECT"},
 					{Type: "Match", Payload: "", Proxy: "默认代理组"},
 				},
@@ -195,77 +189,13 @@ func TestTraceLiveIPReflectsActualOSRouteOverProxyDefault(t *testing.T) {
 				RuntimeChecked:    true,
 				RuntimeSynced:     false,
 				LiveInterfaceName: "WLAN",
-				LiveRules:         []flClashControllerRule{{Type: "Match", Proxy: "默认代理组"}},
+				LiveRules:         []liveProxyRule{{Type: "Match", Proxy: "默认代理组"}},
 			}
 		},
 	}
 	res := traceLiveRoutingWithProbes(root, scheme, snap, "10.80.11.178", "ip", probes)
 	if res.Diverged || res.Adapter != "VPN Tunnel" || res.OSRoutePrefix != "10.80.11.178/32" {
 		t.Fatalf("expected /32 VPN OS route to win over 0.0.0.0/0 proxy TUN, got %+v", res)
-	}
-}
-
-func TestInspectLiveProxyRuntimeDetectsMismatchAndSynced(t *testing.T) {
-	root := t.TempDir()
-	synced := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/configs":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"interface-name": "WLAN",
-				"tun":            map[string]any{"enable": true},
-			})
-		case "/rules":
-			if synced {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"rules": []map[string]any{
-						{"type": "DomainSuffix", "payload": "db.internal.example", "proxy": "DIRECT"},
-						{"type": "Match", "payload": "", "proxy": "默认代理组"},
-					},
-				})
-			} else {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"rules": []map[string]any{
-						{"type": "Match", "payload": "", "proxy": "默认代理组"},
-					},
-				})
-			}
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	runtimeYAML := `interface-name: WLAN
-tun:
-  enable: true
-rules:
-  - DOMAIN-SUFFIX,db.internal.example,DIRECT
-  - MATCH,默认代理组
-`
-	if err := os.WriteFile(filepath.Join(root, "flclash-split-runtime.yaml"), []byte(runtimeYAML), 0600); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := (AppSettingsStore{Root: root}).Update(func(s *AppSettings) error {
-		s.ControllerURL = server.URL
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	unsyncedRes := inspectLiveProxyRuntime(root, settings, "split")
-	if !unsyncedRes.Reachable || !unsyncedRes.RuntimeChecked || unsyncedRes.RuntimeSynced {
-		t.Fatalf("expected unsynced inspection, got %+v", unsyncedRes)
-	}
-	if unsyncedRes.MismatchReason == "" {
-		t.Fatalf("expected non-empty mismatch reason, got %+v", unsyncedRes)
-	}
-
-	synced = true
-	syncedRes := inspectLiveProxyRuntime(root, settings, "split")
-	if !syncedRes.Reachable || !syncedRes.RuntimeChecked || !syncedRes.RuntimeSynced {
-		t.Fatalf("expected synced inspection, got %+v", syncedRes)
 	}
 }
 

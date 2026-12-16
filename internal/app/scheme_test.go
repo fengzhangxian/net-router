@@ -76,7 +76,7 @@ func TestAppRestoresSavedProfileState(t *testing.T) {
 		CompanyDNS:        "192.168.30.1",
 		ProfileExclusions: "192.168.30.0/24\n10.7.0.0/24",
 	})
-	if a.source != `D:\profiles\proxy.yaml` || !a.profileReady || a.companyDNS != "192.168.30.1" || !strings.Contains(a.exclusions, "10.7.0.0/24") {
+	if a.source != "" || a.companyDNS != "192.168.30.1" || !strings.Contains(a.exclusions, "10.7.0.0/24") {
 		t.Fatalf("saved profile state not restored: source=%q dns=%q exclusions=%q", a.source, a.companyDNS, a.exclusions)
 	}
 }

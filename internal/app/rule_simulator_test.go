@@ -44,7 +44,7 @@ func TestSimulateProcessNameDoesNotMatchPathRule(t *testing.T) {
 	result := SimulateRouting(root, scheme, fixture(), "demo.exe", "程序")
 	// No configured default group: report the generic subscription fallback
 	// instead of inventing a group name the subscription may not contain.
-	if result.Matched != "MATCH" || result.ProxyGroup != "" || result.Line != "代理（订阅默认）" {
+	if result.Matched != "DEFAULT-PROXY" || result.ProxyGroup != "" || result.Line != "代理" {
 		t.Fatalf("path rule matched by name: %+v", result)
 	}
 	if result.Adapter != "WLAN" {
@@ -63,7 +63,7 @@ func TestSimulateDomainAndIPRules(t *testing.T) {
 		t.Fatalf("ip result = %+v", ip)
 	}
 	defaultResult := SimulateRouting(root, scheme, fixture(), "example.org", "域名")
-	if defaultResult.Matched != "MATCH" {
+	if defaultResult.Matched != "DEFAULT-PROXY" {
 		t.Fatalf("default result = %+v", defaultResult)
 	}
 }

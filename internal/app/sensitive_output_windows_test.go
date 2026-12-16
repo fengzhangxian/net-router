@@ -5,13 +5,9 @@ package app
 import (
 	"archive/zip"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,55 +25,6 @@ func assertSensitiveOutput(t *testing.T, output string) {
 		if strings.Contains(output, value) {
 			t.Errorf("sensitive output contains fixed test credential %q", value)
 		}
-	}
-}
-
-func TestSensitiveControllerNon2xx(t *testing.T) {
-	bodies := map[string]string{
-		"secret":        sensitiveTestSecret,
-		"authorization": "Authorization: Bearer " + sensitiveTestSecret + "\r\nProxy-Authorization: " + sensitiveTestToken,
-		"url":           "upstream https://TEST-USER:TEST-PASSWORD@example.invalid/sub?token=" + sensitiveTestToken,
-		"multiline":     "first\r\n" + sensitiveTestSecret + "\nlast",
-		"oversized":     sensitiveTestSecret + " https://example.invalid/?token=" + sensitiveTestToken + "\n" + strings.Repeat("x", 8192),
-	}
-	for name, body := range bodies {
-		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer "+sensitiveTestSecret {
-					t.Error("controller request did not carry test secret")
-				}
-				w.WriteHeader(http.StatusInternalServerError)
-				_, _ = io.WriteString(w, body)
-			}))
-			defer server.Close()
-			controller := flClashController{baseURL: server.URL, secret: sensitiveTestSecret}
-			for operation, call := range map[string]func() error{
-				"get": func() error {
-					return getFlClashControllerJSON(server.Client(), controller, "/configs", &map[string]any{})
-				},
-				"patch": func() error {
-					return patchFlClashTunConfig(server.Client(), controller, []byte("tun:\n  enable: true\n"))
-				},
-				"put": func() error {
-					return applyFlClashRuntimeWithState(server.Client(), controller, []byte("rules: []\n"), "", "", true)
-				},
-			} {
-				t.Run(operation, func(t *testing.T) {
-					err := call()
-					if err == nil {
-						t.Fatal("expected non-2xx failure")
-					}
-					assertSensitiveOutput(t, err.Error())
-					if strings.ContainsAny(err.Error(), "\r\n") {
-						t.Error("error contains line break")
-					}
-					// Allow the fixed localized error prefix in addition to the bounded detail.
-					if len(err.Error()) > flClashControllerDetailLimit+160 {
-						t.Error("error exceeds bounded detail plus prefix")
-					}
-				})
-			}
-		})
 	}
 }
 
@@ -148,23 +95,6 @@ func TestSensitiveApplyJournal(t *testing.T) {
 	if strings.ContainsAny(detail, "\r\n") || len(detail) > logging.RedactionOutputLimit {
 		t.Errorf("journal detail is not normalized: %q", detail)
 	}
-}
-
-func TestSensitiveAppliedRuntimeState(t *testing.T) {
-	// The production caller hashes the complete runtime before passing it to
-	// this writer. Cover that exact boundary, rather than inventing a secret
-	// runtimeKey that production never supplies.
-	raw := []byte("secret: " + sensitiveTestSecret + "\nurl: https://example.invalid/?token=" + sensitiveTestToken)
-	sum := sha256.Sum256(raw)
-	path := filepath.Join(t.TempDir(), flClashAppliedRuntimeFileName)
-	if err := saveFlClashAppliedRuntime(path, "flclash-split-runtime.yaml", hex.EncodeToString(sum[:])); err != nil {
-		t.Fatal(err)
-	}
-	stored, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertSensitiveOutput(t, string(stored))
 }
 
 func TestSensitiveConfigurationHistoryBundle(t *testing.T) {
@@ -258,9 +188,6 @@ func TestSensitiveConfigurationBundleExport(t *testing.T) {
 		assertSensitiveOutput(t, string(content))
 	}
 	schemeEntry := entries[schemeFileName]
-	if !strings.Contains(schemeEntry, "sub.example.invalid") || !strings.Contains(schemeEntry, "/api/sub") {
-		t.Errorf("export lost the subscription identity: %s", schemeEntry)
-	}
 	if strings.Contains(schemeEntry, "token=") || strings.Contains(schemeEntry, "TEST-USER") {
 		t.Errorf("export keeps subscription credentials: %s", schemeEntry)
 	}
@@ -287,12 +214,6 @@ func TestSensitiveConfigurationBundleExport(t *testing.T) {
 	restoredScheme, err := (SchemeStore{Root: target}).Load()
 	if err != nil || restoredScheme == nil {
 		t.Fatalf("restored scheme: %v %v", restoredScheme, err)
-	}
-	if want := "https://sub.example.invalid/api/sub"; restoredScheme.SubscriptionURL != want {
-		t.Errorf("restored subscription URL = %q, want %q", restoredScheme.SubscriptionURL, want)
-	}
-	if len(restoredScheme.Subscriptions) != 1 || restoredScheme.Subscriptions[0].URL != "https://sub.example.invalid/api/sub" {
-		t.Errorf("restored subscription sources = %+v", restoredScheme.Subscriptions)
 	}
 }
 

@@ -288,13 +288,7 @@ func (a *App) BatchSetRulesEnabled(kind RuleKind, ids []string, enabled bool) (i
 				}
 			}
 		case RuleKindSubscription:
-			working.Subscriptions = normalizeSubscriptionSources(working.Subscriptions)
-			for i := range working.Subscriptions {
-				if wanted[working.Subscriptions[i].ID] && working.Subscriptions[i].Enabled != enabled {
-					working.Subscriptions[i].Enabled = enabled
-					count++
-				}
-			}
+			return 0, errors.New("订阅功能已移除")
 		default:
 			return 0, fmt.Errorf("不支持的规则类型：%s", kind)
 		}
@@ -350,19 +344,7 @@ func (a *App) BatchDeleteRules(kind RuleKind, ids []string) (int, error) {
 			}
 			working.ProgramRules = next
 		case RuleKindSubscription:
-			next := make([]SubscriptionSource, 0, len(working.Subscriptions))
-			for _, source := range working.Subscriptions {
-				if wanted[source.ID] {
-					count++
-					continue
-				}
-				next = append(next, source)
-			}
-			next = normalizeSubscriptionSources(next)
-			for i := range next {
-				next[i].Priority = i + 1
-			}
-			working.Subscriptions = next
+			return 0, errors.New("订阅功能已移除")
 		default:
 			return 0, fmt.Errorf("不支持的规则类型：%s", kind)
 		}
@@ -467,132 +449,6 @@ func (a *App) BatchSetAccessTarget(ids []string, targetName string) (int, error)
 	return count, err
 }
 
-func (a *App) BatchSetSubscriptionEnabled(ids []string, enabled bool) (int, error) {
-	return a.BatchSetRulesEnabled(RuleKindSubscription, ids, enabled)
-}
-
-func (a *App) AddSubscriptionDraft(source SubscriptionSource) (string, error) {
-	url := strings.TrimSpace(source.URL)
-	local := strings.TrimSpace(source.ProfileSource)
-	if url == "" && local == "" {
-		return "", errors.New("请填写订阅地址或本地 YAML 路径")
-	}
-	if url != "" && local != "" {
-		return "", errors.New("订阅地址和本地 YAML 只能填写一项")
-	}
-	var id string
-	_, err := a.mutateRuleEditor(func(working *RuleEditSnapshot) (int, error) {
-		current := normalizeSubscriptionSources(working.Subscriptions)
-		maxPriority := 0
-		for _, existing := range current {
-			if existing.Priority > maxPriority {
-				maxPriority = existing.Priority
-			}
-		}
-		candidate := source
-		if candidate.Priority == 0 {
-			candidate.Priority = maxPriority + 1
-		}
-		next := append(append([]SubscriptionSource(nil), current...), candidate)
-		normalized := normalizeSubscriptionSources(next)
-		if len(normalized) == len(current) {
-			return 0, errors.New("该订阅源已存在")
-		}
-		identity := subscriptionSourceIdentity(candidate)
-		for _, entry := range normalized {
-			if subscriptionSourceIdentity(entry) == identity {
-				id = entry.ID
-				break
-			}
-		}
-		working.Subscriptions = normalized
-		return 1, nil
-	})
-	if err != nil {
-		return "", err
-	}
-	return id, nil
-}
-
-func (a *App) UpdateSubscriptionDraft(id string, source SubscriptionSource) (string, error) {
-	url := strings.TrimSpace(source.URL)
-	local := strings.TrimSpace(source.ProfileSource)
-	if url == "" && local == "" {
-		return "", errors.New("请填写订阅地址或本地 YAML 路径")
-	}
-	if url != "" && local != "" {
-		return "", errors.New("订阅地址和本地 YAML 只能填写一项")
-	}
-	var newID string
-	_, err := a.mutateRuleEditor(func(working *RuleEditSnapshot) (int, error) {
-		current := normalizeSubscriptionSources(working.Subscriptions)
-		index := -1
-		for i, existing := range current {
-			if existing.ID == id {
-				index = i
-				break
-			}
-		}
-		if index < 0 {
-			return 0, errors.New("未找到所选订阅源")
-		}
-		candidate := source
-		candidate.ID = ""
-		if candidate.Priority == 0 {
-			candidate.Priority = current[index].Priority
-		}
-		next := append([]SubscriptionSource(nil), current...)
-		next[index] = candidate
-		normalized := normalizeSubscriptionSources(next)
-		if len(normalized) != len(current) {
-			return 0, errors.New("修改后的订阅源与其他订阅源重复")
-		}
-		identity := subscriptionSourceIdentity(candidate)
-		for _, entry := range normalized {
-			if subscriptionSourceIdentity(entry) == identity {
-				newID = entry.ID
-				break
-			}
-		}
-		working.Subscriptions = normalized
-		return 1, nil
-	})
-	if err != nil {
-		return "", err
-	}
-	return newID, nil
-}
-
-func (a *App) MoveSubscriptionDraft(id string, delta int) error {
-	if delta == 0 {
-		return nil
-	}
-	_, err := a.mutateRuleEditor(func(working *RuleEditSnapshot) (int, error) {
-		sources := normalizeSubscriptionSources(working.Subscriptions)
-		index := -1
-		for i, source := range sources {
-			if source.ID == id {
-				index = i
-				break
-			}
-		}
-		if index < 0 {
-			return 0, errors.New("未找到所选订阅源")
-		}
-		target := index + delta
-		if target < 0 || target >= len(sources) {
-			return 0, errors.New("订阅源已到达列表边界")
-		}
-		sources[index], sources[target] = sources[target], sources[index]
-		for i := range sources {
-			sources[i].Priority = i + 1
-		}
-		working.Subscriptions = sources
-		return 1, nil
-	})
-	return err
-}
-
 func (a *App) UndoRuleEdit() error {
 	if err := a.ensureRuleEditor(); err != nil {
 		return err
@@ -616,9 +472,6 @@ func (a *App) UndoRuleEdit() error {
 		return err
 	}
 	a.publishRuleEditorLocked()
-	if a.subscriptionEditingID != "" && a.subscriptionIndexByID(a.subscriptionEditingID) < 0 {
-		a.cancelSubscriptionEdit()
-	}
 	return nil
 }
 
@@ -642,7 +495,6 @@ func (a *App) DiscardRuleDraft() error {
 		return fmt.Errorf("删除规则草稿失败：%w", err)
 	}
 	a.publishRuleEditorLocked()
-	a.cancelSubscriptionEdit()
 	a.status = "规则草稿已放弃，当前配置未修改"
 	return nil
 }

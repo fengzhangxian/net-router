@@ -4,7 +4,6 @@ import (
 	"net-router/internal/network"
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 )
 
@@ -23,25 +22,6 @@ func TestApplyPlanConflictsExemptOnlyManagedTunnel(t *testing.T) {
 	got = DetectNetworkConflictsWithSettings("", snapshot, DesktopScheme{}, AppSettings{ProxyTunnelInterface: "other"})
 	if len(got) != 1 || got[0].Adapter != "private tunnel" {
 		t.Fatalf("configured conflicts=%+v", got)
-	}
-}
-
-func TestCachedProviderServersReadsExistingCacheWithoutFetching(t *testing.T) {
-	root := t.TempDir()
-	link := "http://127.0.0.1:1/provider.yaml"
-	path := providerCachePath(root, link)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("proxies:\n  - name: cached\n    server: 203.0.113.8\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	raw := []byte("proxy-providers:\n  remote:\n    type: http\n    url: " + link + "\n")
-	if got := cachedProviderServers(raw, root, ""); !reflect.DeepEqual(got, []string{"203.0.113.8"}) {
-		t.Fatalf("cached provider servers = %v", got)
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("preview changed cache: %v", err)
 	}
 }
 
@@ -91,18 +71,6 @@ func TestBuildApplyPlanWifiTemporaryModePreviewsWifiOnly(t *testing.T) {
 	}
 	if plan.MetricChanged || plan.DesiredMetric != 0 {
 		t.Fatalf("wifi-only plan changed the wired metric: %d %t", plan.DesiredMetric, plan.MetricChanged)
-	}
-	if !plan.Profile.Available || plan.Profile.Runtime != "flclash-wifi-runtime.yaml" {
-		t.Fatalf("profile = %+v warning = %q", plan.Profile, plan.Profile.Warning)
-	}
-	moved := false
-	for _, route := range plan.Routes {
-		if route.Action == "add" && route.Scope == "proxy" && route.Prefix == "203.0.113.8/32" && route.NextHop == "192.168.43.1" {
-			moved = true
-		}
-	}
-	if !moved {
-		t.Fatalf("proxy route was not moved to the wireless gateway: %+v", plan.Routes)
 	}
 	ipv6Guarded := false
 	for _, guard := range plan.Guards {
@@ -161,8 +129,5 @@ func TestBuildApplyPlanWifiDirectKeepsPersistedPolicy(t *testing.T) {
 		if guard.Name == "IPv6 出口保护" && guard.Enabled {
 			t.Fatalf("direct wifi plan must not block IPv6: %+v", guard)
 		}
-	}
-	if !plan.Profile.Available || plan.Profile.Runtime != "flclash-wifi-runtime.yaml" {
-		t.Fatalf("direct wifi profile = %+v warning = %q", plan.Profile, plan.Profile.Warning)
 	}
 }

@@ -353,3 +353,13 @@ func recoveryEventReason(event recoveryEvent) string {
 		return "网络变化，重新校验网络配置"
 	}
 }
+
+func (a *App) recordConfigurationEvent(label string, err error) {
+	phase, reason := networkPhaseDone, label+"完成"
+	if err != nil {
+		phase, reason = networkPhaseWaiting, label+"失败，请查看应用详情"
+	}
+	a.networkRecovery.mu.Lock()
+	a.networkRecovery.appendLocked(time.Now(), phase, reason)
+	a.networkRecovery.mu.Unlock()
+}

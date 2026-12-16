@@ -3,8 +3,6 @@ package app
 import (
 	"errors"
 	"net-router/internal/network"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -192,49 +190,3 @@ func TestMetricRecoveryReportsFailureAndDoesNotRunAfterSuccess(t *testing.T) {
 	}
 }
 
-func TestActiveFlClashRuntimeUsesLastAppliedRecord(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, flClashAppliedRuntimeFileName)
-	for _, name := range []string{"flclash-wired-runtime.yaml", "flclash-split-runtime.yaml"} {
-		if err := saveFlClashAppliedRuntime(path, name, "hash"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := activeFlClashRuntime(root); got != "flclash-split-runtime.yaml" {
-		t.Fatalf("active runtime = %q", got)
-	}
-}
-
-func TestMatchingFlClashRuntimeUsesControllerRatherThanSavedScheme(t *testing.T) {
-	root := t.TempDir()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/rules":
-			_, _ = w.Write([]byte(`{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}`))
-		case "/configs":
-			_, _ = w.Write([]byte(`{"tun":{"enable":false,"route-exclude-address":[]}}`))
-		case "/proxies":
-			_, _ = w.Write([]byte(`{"proxies":{}}`))
-		}
-	}))
-	defer server.Close()
-	for name, rules := range map[string]string{
-		"flclash-split-runtime.yaml": "MATCH,DIRECT", "flclash-wired-runtime.yaml": "MATCH,REJECT",
-	} {
-		if err := os.WriteFile(filepath.Join(root, name), []byte("rules: [\""+rules+"\"]\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	statePath := filepath.Join(root, flClashAppliedRuntimeFileName)
-	if err := saveFlClashAppliedRuntime(statePath, "flclash-split-runtime.yaml", "split-hash"); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveFlClashAppliedRuntime(statePath, "flclash-wired-runtime.yaml", "wired-hash"); err != nil {
-		t.Fatal(err)
-	}
-	got := matchingFlClashRuntime(root, flClashController{baseURL: server.URL}, server.Client())
-	if got != "flclash-split-runtime.yaml" {
-		t.Fatalf("active runtime = %q", got)
-	}
-}

@@ -2,29 +2,10 @@ package app
 
 import (
 	"os"
-	"path/filepath"
 	"testing"
 )
 
-func TestAppSettingsMigrationEnablesFlClashAutoStart(t *testing.T) {
-	root := t.TempDir()
-	legacy := `{"Version":1,"WiredDisplayName":"公司线路","WifiDisplayName":"无线线路"}`
-	if err := os.WriteFile(filepath.Join(root, appSettingsFileName), []byte(legacy), 0600); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := (AppSettingsStore{Root: root}).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !settings.AutoStartFlClash {
-		t.Fatal("legacy settings did not enable the FlClash auto start")
-	}
-	if settings.Version != appSettingsVersion {
-		t.Fatalf("settings version = %d", settings.Version)
-	}
-}
-
-func TestAppSettingsKeepsFlClashPathAndWifiSSID(t *testing.T) {
+func TestAppSettingsStripsLegacyFlClashFieldsAndKeepsWifiSSID(t *testing.T) {
 	store := AppSettingsStore{Root: t.TempDir()}
 	if err := store.Save(AppSettings{
 		FlClashExePath:      `D:\software\FlClash\FlClash.exe`,
@@ -38,8 +19,8 @@ func TestAppSettingsKeepsFlClashPathAndWifiSSID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.FlClashExePath != `D:\software\FlClash\FlClash.exe` ||
-		got.WifiAutoConnectSSID != "office-wifi" || !got.AutoStartFlClash || !got.AutoConnectWifi {
+	if got.FlClashExePath != "" || got.AutoStartFlClash ||
+		got.WifiAutoConnectSSID != "office-wifi" || !got.AutoConnectWifi {
 		t.Fatalf("startup settings round trip failed: %+v", got)
 	}
 }
@@ -55,35 +36,6 @@ func TestAppSettingsDisablesWifiSwitchWithoutNetworkName(t *testing.T) {
 	}
 	if got.AutoConnectWifi {
 		t.Fatal("the wireless switch stayed on without a network name")
-	}
-}
-
-func TestDetectFlClashExecutablePrefersConfiguredPath(t *testing.T) {
-	dir := t.TempDir()
-	executable := filepath.Join(dir, "FlClash.exe")
-	if err := os.WriteFile(executable, []byte("stub"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if got := detectFlClashExecutable(AppSettings{FlClashExePath: executable}); got != executable {
-		t.Fatalf("configured path was ignored: %q", got)
-	}
-	missing := filepath.Join(dir, "missing.exe")
-	if got := detectFlClashExecutable(AppSettings{FlClashExePath: missing}); got == missing {
-		t.Fatal("a missing configured path was returned")
-	}
-}
-
-func TestEnsureFlClashRunningDoesNothingWhenDisabled(t *testing.T) {
-	root := t.TempDir()
-	if err := (AppSettingsStore{Root: root}).Save(AppSettings{AutoStartFlClash: false}); err != nil {
-		t.Fatal(err)
-	}
-	path, err := ensureFlClashRunning(root, flClashLaunchTimeout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if path != "" {
-		t.Fatalf("FlClash was started while the option is off: %q", path)
 	}
 }
 

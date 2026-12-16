@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -100,9 +101,10 @@ type LocalProxyListener struct {
 	PID         uint32
 }
 
-// DiscoverLocalProxyListeners inspects active local TCP listeners owned by
-// knownProxyExeNames (lowercase basenames) and probes each port with a fast
-// 80ms SOCKS5/HTTP proxy check so REST API ports (e.g. 9090) are filtered out.
+// DiscoverLocalProxyListeners inspects active local TCP listeners (optionally
+// filtered by knownProxyExeNames when non-empty) and probes each non-system
+// listening port purely by wire protocol (SOCKS5 / HTTP CONNECT handshake) so
+// any local proxy software is discovered generically without vendor lists.
 func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProxyListener {
 	snap := refreshTCPTableSnapshot(time.Now().UnixNano())
 	listenPorts := make(map[uint16]uint32, 32)
@@ -120,21 +122,22 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 	if len(listenPorts) == 0 {
 		return nil
 	}
+	selfPID := uint32(os.Getpid())
 	type cand struct {
 		port uint16
 		proc ProcessInfo
 	}
 	var cands []cand
 	for port, pid := range listenPorts {
-		if port < 1024 || pid == 0 {
+		if port < 1024 || port > 49151 || pid <= 4 || pid == selfPID {
 			continue
 		}
 		proc := resolveProcessInfo(pid)
 		lower := strings.ToLower(strings.TrimSpace(proc.Name))
-		if lower == "" {
+		if lower != "" && isWindowsSystemListenerExe(lower) {
 			continue
 		}
-		if len(knownProxyExeNames) > 0 && !knownProxyExeNames[lower] {
+		if len(knownProxyExeNames) > 0 && (lower == "" || !knownProxyExeNames[lower]) {
 			continue
 		}
 		cands = append(cands, cand{port: port, proc: proc})
@@ -171,6 +174,12 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 			out = append(out, r)
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if (out[i].Protocol == "socks5") != (out[j].Protocol == "socks5") {
+			return out[i].Protocol == "socks5"
+		}
+		return out[i].Port < out[j].Port
+	})
 	return out
 }
 
@@ -222,39 +231,56 @@ func scanTCP6ListenPorts() map[uint16]uint32 {
 	return out
 }
 
+func isWindowsSystemListenerExe(lowerName string) bool {
+	switch lowerName {
+	case "system", "svchost.exe", "lsass.exe", "services.exe", "wininit.exe", "spoolsv.exe", "winlogon.exe", "msdtc.exe":
+		return true
+	default:
+		return false
+	}
+}
+
 func probeLocalProxyProtocol(addr string) string {
-	conn, err := net.DialTimeout("tcp4", addr, 80*time.Millisecond)
+	const probeTimeout = 60 * time.Millisecond
+	conn, err := net.DialTimeout("tcp4", addr, probeTimeout)
 	if err != nil {
 		return ""
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(80 * time.Millisecond))
-	// Fast SOCKS5 greeting: VER=5, NMETHODS=1, NOAUTH=0.
+	_ = conn.SetDeadline(time.Now().Add(probeTimeout))
+	// Strict RFC 1928 SOCKS5 greeting: VER=5, NMETHODS=1, NOAUTH=0.
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
 		return ""
 	}
 	var resp [16]byte
 	n, err := conn.Read(resp[:])
-	if err == nil && n >= 2 && resp[0] == 0x05 {
+	if err == nil && n == 2 && resp[0] == 0x05 && (resp[1] == 0x00 || resp[1] == 0x02) {
 		return "socks5"
 	}
-	// If the server closed or replied HTTP 400 to raw SOCKS5 bytes, test HTTP proxy OPTIONS/CONNECT.
-	conn2, err2 := net.DialTimeout("tcp4", addr, 80*time.Millisecond)
+	// Test HTTP CONNECT proxy behavior: reject ordinary web/REST servers (400/401/403/404/405/501)
+	// and accept only real HTTP proxy status responses (200/407/502/503).
+	conn2, err2 := net.DialTimeout("tcp4", addr, probeTimeout)
 	if err2 != nil {
 		return ""
 	}
 	defer conn2.Close()
-	_ = conn2.SetDeadline(time.Now().Add(80 * time.Millisecond))
+	_ = conn2.SetDeadline(time.Now().Add(probeTimeout))
 	if _, err := conn2.Write([]byte("CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n")); err != nil {
 		return ""
 	}
 	var httpResp [64]byte
 	hn, herr := conn2.Read(httpResp[:])
 	if herr == nil && hn >= 12 && strings.HasPrefix(string(httpResp[:hn]), "HTTP/1.") {
-		// Reject REST API servers returning 404/405 for CONNECT; real HTTP proxies return 200/403/502/503/407.
-		line := string(httpResp[:hn])
-		if !strings.Contains(line, " 404 ") && !strings.Contains(line, " 405 ") && !strings.Contains(line, " 401 ") {
-			return "http"
+		firstLine := string(httpResp[:hn])
+		if idx := strings.IndexAny(firstLine, "\r\n"); idx >= 0 {
+			firstLine = firstLine[:idx]
+		}
+		fields := strings.Fields(firstLine)
+		if len(fields) >= 2 {
+			switch fields[1] {
+			case "200", "407", "502", "503":
+				return "http"
+			}
 		}
 	}
 	return ""

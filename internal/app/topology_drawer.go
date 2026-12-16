@@ -564,10 +564,13 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 	}
 
 	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-		activeName := resolveActiveProxyDisplayName(a.appSettings, a.envProbe.ExecutablePath)
-		hint := "未检测到本地代理客户端"
-		if activeName != "" {
-			hint = "当前识别：" + activeName
+		hint := "未检测到在线上游代理"
+		if up := strings.TrimSpace(graph.GatewayStats.UpstreamProxy); up != "" {
+			if strings.HasPrefix(up, "TUN:") {
+				hint = "当前上游：" + strings.TrimPrefix(up, "TUN:") + " TUN"
+			} else {
+				hint = "当前上游：" + up
+			}
 		}
 		ui.Text(c, hint).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
 		ui.Button(c, "透明网关设置").Height(26).Padding(0, 10).Radius(7).Shrink(0).OnClick(func() {

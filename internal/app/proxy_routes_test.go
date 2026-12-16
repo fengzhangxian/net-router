@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"gopkg.in/yaml.v3"
 	"net-router/internal/network"
 	"net/netip"
 	"os"
@@ -122,23 +121,6 @@ func TestDiscoverDirectExclusionsMergeAndDNSFailure(t *testing.T) {
 	want := []string{"2001:db8::7/128", "203.0.113.0/24", "203.0.113.7/32"}
 	if !reflect.DeepEqual(got, want) || len(warnings) != 1 || !strings.Contains(warnings[0], "broken.example") {
 		t.Fatalf("got=%v warnings=%v", got, warnings)
-	}
-}
-
-func TestTransformProfileCarriesSnapshotIPv6Exclusions(t *testing.T) {
-	options := profileOptions()
-	options.Exclusions = "192.0.2.1/32\nfe80::1/128"
-	out, _, err := TransformProfile([]byte(sampleProfile), options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var document map[string]any
-	if err = yaml.Unmarshal(out, &document); err != nil {
-		t.Fatal(err)
-	}
-	exclusions := strings.Join(stringSlice(document["tun"].(map[string]any)["route-exclude-address"]), "\n")
-	if !strings.Contains(exclusions, "192.0.2.1/32") || !strings.Contains(exclusions, "fe80::1/128") {
-		t.Fatalf("exclusions=%s", exclusions)
 	}
 }
 

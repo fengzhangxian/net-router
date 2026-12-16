@@ -987,152 +987,6 @@ func (a *App) dualNetwork(c *ui.Context) {
 
 const singleNICWifiOption = "无（单网卡）"
 
-func (a *App) subscriptionFormPanel(c *ui.Context) {
-	ui.Column(c).FillWidth().Padding(12).Gap(10).Radius(10).
-		Background(raised.Alpha(0.75)).Children(func() {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			remoteBtn := ui.Button(c, "远程订阅").Height(28).Radius(8).OnClick(func() {
-				a.subscriptionFormIsLocal = false
-			})
-			localBtn := ui.Button(c, "本地 YAML").Height(28).Radius(8).OnClick(func() {
-				a.subscriptionFormIsLocal = true
-			})
-			if !a.subscriptionFormIsLocal {
-				remoteBtn.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
-			} else {
-				localBtn.Background(teal.Alpha(0.16)).Border(1, teal.Alpha(0.45)).TextColor(teal)
-			}
-		})
-		var nameInput, targetInput ui.Element
-		ui.Row(c).FillWidth().Wrap().Gap(10).AlignItems(ui.End).Children(func() {
-			nameInput = formInput(c, &a.subscriptionFormName, "名称", "可选", 150)
-			if a.subscriptionFormIsLocal {
-				targetInput = formInput(c, &a.subscriptionFormSource, "本地 YAML 路径", "D:\\proxy.yaml", 0)
-			} else {
-				targetInput = formInput(c, &a.subscriptionFormURL, "订阅地址", "https://…", 0)
-			}
-		})
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			submitLabel := "添加到列表"
-			if a.subscriptionEditingID != "" {
-				submitLabel = "保存修改"
-			}
-			ui.Button(c, submitLabel).Disabled(a.busy).OnClick(a.addSubscriptionSource)
-			if len(a.subscriptions) > 0 || a.subscriptionEditingID != "" {
-				ui.Button(c, "取消").OnClick(a.cancelSubscriptionEdit)
-			}
-		})
-		if !a.busy && (nameInput.Submitted() || targetInput.Submitted()) {
-			a.addSubscriptionSource()
-		}
-	})
-}
-
-func (a *App) subscriptionCard(c *ui.Context) {
-	env := a.detectedEnvironment()
-	pendingRules := a.RulePendingChanges()
-	if !a.envProbe.ProbedAt.IsZero() && env.ProxyState == EnvProxyNotInstalled &&
-		len(a.subscriptions) == 0 && !a.subscriptionCardExpanded && !a.subscriptionFormOpen &&
-		a.ruleFormError == "" && a.ruleFormNotice == "" && pendingRules == 0 {
-		cardPanel(c, 16, 10).Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Width(3).Height(14).Radius(2).Background(muted)
-				ui.Text(c, "订阅源").Bold().FontSize(fontHeading).SingleLine().Grow(1)
-				envBadge(c, "未检测到代理内核", muted)
-				ui.Button(c, "展开").Height(28).Radius(8).OnClick(func() {
-					a.subscriptionCardExpanded = true
-				})
-			})
-		})
-		return
-	}
-	if a.subscriptionEditingID != "" && a.subscriptionIndexByID(a.subscriptionEditingID) < 0 {
-		a.cancelSubscriptionEdit()
-	}
-	addingNew := (a.subscriptionFormOpen && a.subscriptionEditingID == "") || len(a.subscriptions) == 0
-	cardPanel(c, 16, 12).Children(func() {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Width(3).Height(14).Radius(2).Background(teal)
-			ui.Text(c, "订阅源").Bold().FontSize(fontHeading).SingleLine().Grow(1)
-			if len(a.subscriptions) > 0 {
-				toggleLabel := "添加订阅"
-				if addingNew || a.subscriptionEditingID != "" {
-					toggleLabel = "取消编辑"
-					if addingNew {
-						toggleLabel = "收起"
-					}
-				}
-				ui.Button(c, toggleLabel).Height(30).Radius(8).Disabled(a.busy).OnClick(func() {
-					if addingNew || a.subscriptionEditingID != "" {
-						a.cancelSubscriptionEdit()
-						return
-					}
-					a.subscriptionEditingID = ""
-					a.subscriptionFormIsLocal = false
-					a.subscriptionFormName, a.subscriptionFormURL, a.subscriptionFormSource = "", "", ""
-					a.subscriptionFormOpen = true
-				})
-			}
-		})
-		if len(a.subscriptions) == 0 {
-			ui.Text(c, "暂无订阅源").FontSize(fontSmall).TextColor(muted)
-		}
-		for index := range a.subscriptions {
-			index := index
-			source := a.subscriptions[index]
-			if a.subscriptionEditingID != "" && a.subscriptionEditingID == source.ID {
-				a.subscriptionFormPanel(c)
-				continue
-			}
-			kind, kindColor, detail := "本地", blue, source.ProfileSource
-			if source.URL != "" {
-				kind, kindColor, detail = "远程", teal, redactedSubscriptionURL(source.URL)
-			}
-			ui.Column(c).FillWidth().Padding(10, 12).Gap(4).Radius(10).
-				Background(raised.Alpha(0.55)).Children(func() {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					enabled := source.Enabled
-					if ui.Checkbox(c, &enabled, source.Name).Disabled(a.busy).Tooltip(kind + " · " + detail).Changed() {
-						a.ruleActionResult(a.BatchSetSubscriptionEnabled([]string{source.ID}, enabled))
-					}
-					ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(kindColor.Alpha(0.12)).Children(func() {
-						ui.Text(c, kind).FontSize(fontCaption).TextColor(kindColor).SingleLine()
-					})
-					ui.Box(c).Grow(1)
-					iconButton(c, iconEdit, "编辑订阅").Disabled(a.busy).OnClick(func() { a.editSubscriptionSource(index) })
-					if len(a.subscriptions) > 1 {
-						iconButton(c, iconUp, "上移").Disabled(a.busy || index == 0).OnClick(func() { a.moveSubscriptionSource(index, -1) })
-						iconButton(c, iconDown, "下移").Disabled(a.busy || index == len(a.subscriptions)-1).OnClick(func() { a.moveSubscriptionSource(index, 1) })
-					}
-					iconButton(c, iconClose, "删除订阅").TextColor(danger).Disabled(a.busy).OnClick(func() { a.removeSubscriptionSource(index) })
-				})
-				ui.Row(c).FillWidth().Padding(0, 0, 0, 24).Children(func() {
-					ui.Text(c, detail).FontSize(fontSmall).TextColor(muted.Mix(ink, 0.18)).SingleLine().Tooltip(detail).Selectable()
-				})
-			})
-		}
-		if addingNew {
-			a.subscriptionFormPanel(c)
-		}
-		if pendingRules > 0 || a.rulePreviewOpen || a.ruleFormError != "" || a.ruleFormNotice != "" {
-			a.ruleDraftBar(c)
-		}
-		if a.subscriptionInfo != "" {
-			ui.Text(c, a.subscriptionInfo).TextColor(teal).FontSize(fontSmall).SingleLine().Tooltip(a.subscriptionInfo)
-		}
-		if a.subscriptionDiff != "" {
-			ui.Text(c, a.subscriptionDiff).FontSize(fontCaption).TextColor(muted).SingleLine().Tooltip(a.subscriptionDiff)
-		}
-		ui.Box(c).FillWidth().Height(1).Background(line)
-		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-			primaryButton(c, "生成并应用").Tooltip(strings.Join(flClashRuntimeNames(), " · ")).Disabled(a.busy).OnClick(a.generateProfileNow)
-			ui.Button(c, "检查配置").Disabled(a.busy).OnClick(a.validateProfile)
-			ui.Button(c, "回滚上一版").Disabled(a.busy).OnClick(a.rollbackSubscription)
-			ui.Button(c, "导出 YAML").Disabled(a.busy).OnClick(a.exportProfile)
-		})
-	})
-}
-
 func (a *App) nicSelectors(c *ui.Context) {
 	if a.wiredChoice == "" {
 		a.wiredChoice = a.displayWiredName()
@@ -1703,7 +1557,11 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 		upstreamOpts = append(upstreamOpts, autoTUNLabel)
 		matchedUpstreamLabel := ""
 		for _, ln := range a.detectedProxyListeners {
-			lbl := fmt.Sprintf("%s (%s)", ln.Addr, ln.ProcessName)
+			tag := strings.TrimSpace(ln.ProcessName)
+			if tag == "" {
+				tag = strings.ToUpper(ln.Protocol)
+			}
+			lbl := fmt.Sprintf("%s (%s)", ln.Addr, tag)
 			upstreamOpts = append(upstreamOpts, lbl)
 			upstreamOptAddr[lbl] = ln.Addr
 			if strings.EqualFold(curUpstream, ln.Addr) ||
@@ -1834,7 +1692,7 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 				}
 			}
 			if a.customProxyExeInput || (curExe != "" && matchedExe == "") {
-				settingsInput(c, &a.proxyExecutableName, "自定义进程名", "如 sing-box.exe", 0, "")
+				settingsInput(c, &a.proxyExecutableName, "自定义进程名", "如 proxy.exe", 0, "")
 			}
 		})
 	})

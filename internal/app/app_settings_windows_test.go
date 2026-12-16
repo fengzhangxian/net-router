@@ -3,7 +3,6 @@ package app
 import (
 	"os"
 	"testing"
-	"time"
 )
 
 func TestAppSettingsRoundTripAndLabels(t *testing.T) {
@@ -73,21 +72,6 @@ func TestAppSettingsOverlayOpacityMigratesAndPersists(t *testing.T) {
 	reloaded, err := store.Load()
 	if err != nil || reloaded.UIOverlayOpacity != 0 || reloaded.UITheme != "nebula" {
 		t.Fatalf("appearance was not preserved: %+v err=%v", reloaded, err)
-	}
-}
-
-func TestSubscriptionUpdateDue(t *testing.T) {
-	settings := AppSettings{SubscriptionIntervalMinutes: 30}
-	scheme := DesktopScheme{
-		SubscriptionURL: "https://subscription.invalid/config",
-		LastProfileSync: time.Now().Add(-31 * time.Minute).Format(time.RFC3339),
-	}
-	if !subscriptionUpdateDue(scheme, settings) {
-		t.Fatal("expired subscription was not due")
-	}
-	scheme.LastProfileSync = time.Now().Add(-5 * time.Minute).Format(time.RFC3339)
-	if subscriptionUpdateDue(scheme, settings) {
-		t.Fatal("fresh subscription was due")
 	}
 }
 

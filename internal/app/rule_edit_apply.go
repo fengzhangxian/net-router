@@ -317,14 +317,8 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 		// 应用成功后草稿已清空，预览面板没有内容可展示。必须一并收起，
 		// 否则"预览变更"按钮会因没有待应用变更而禁用，面板无法关闭。
 		a.rulePreviewOpen = false
-		a.cancelSubscriptionEdit()
-		if primary := primarySubscriptionSource(a.subscriptions); primary != nil {
-			a.subscriptionURL = primary.URL
-			a.source = primary.ProfileSource
-		} else {
-			a.subscriptionURL = ""
-			a.source = ""
-		}
+		a.subscriptionURL = ""
+		a.source = ""
 		if loadedSchemeErr == nil && loadedScheme != nil {
 			a.scheme = loadedScheme
 		}
@@ -347,12 +341,6 @@ func (a *App) runRuleDraftApply(snapshot, base RuleEditSnapshot, forceFetch bool
 		}
 		if applied && result.GatewayRunning {
 			a.profileInfo = "规则已同步至透明网关并实时生效。"
-		} else if applied && result.Generated {
-			if result.FlClashApplied {
-				a.profileInfo = "路由与 FlClash 运行配置已同步。"
-			} else {
-				a.profileInfo = "路由已同步；FlClash 运行配置已生成但尚未加载。"
-			}
 		}
 	}
 	a.postUI(finish)
@@ -424,15 +412,6 @@ func writeRuleEditSnapshot(root string, snapshot RuleEditSnapshot, verifyProgram
 			}
 		}
 	}
-	schemeStore := SchemeStore{Root: root}
-	scheme, err := schemeStore.Load()
-	if err != nil {
-		return err
-	}
-	subscriptions := normalizeSubscriptionSources(snapshot.Subscriptions)
-	if scheme == nil && len(subscriptions) > 0 {
-		return errors.New("尚未应用网络方案，无法保存订阅源")
-	}
 	if err := (RouteRuleStore{Root: root}).Save(snapshot.RouteRules); err != nil {
 		return fmt.Errorf("保存访问规则失败：%w", err)
 	}
@@ -443,16 +422,6 @@ func writeRuleEditSnapshot(root string, snapshot RuleEditSnapshot, verifyProgram
 	}
 	if err := (RoutingPolicyStore{Root: root}).Save(policy); err != nil {
 		return fmt.Errorf("保存域名/程序分流规则失败：%w", err)
-	}
-	if scheme == nil {
-		return nil
-	}
-	scheme.Subscriptions = subscriptions
-	// Clear the legacy single-source fields first; SchemeStore.Save would
-	// otherwise resurrect a deleted legacy subscription when the list is empty.
-	scheme.SubscriptionURL, scheme.ProfileSource = "", ""
-	if err := schemeStore.Save(*scheme); err != nil {
-		return fmt.Errorf("保存订阅源失败：%w", err)
 	}
 	return nil
 }

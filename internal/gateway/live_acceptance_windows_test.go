@@ -77,8 +77,11 @@ func TestLiveMachineGatewayComponents(t *testing.T) {
 
 	upstreamAddr := strings.TrimSpace(os.Getenv("NET_ROUTER_LIVE_TEST_UPSTREAM"))
 	if upstreamAddr == "" {
-		if listeners := DiscoverLocalProxyListeners(nil); len(listeners) > 0 {
-			upstreamAddr = listeners[0].Addr
+		for _, ln := range DiscoverLocalProxyListeners(nil) {
+			if ln.Protocol == "socks5" {
+				upstreamAddr = ln.Addr
+				break
+			}
 		}
 	}
 	testDomain := strings.TrimSpace(os.Getenv("NET_ROUTER_LIVE_TEST_DOMAIN"))

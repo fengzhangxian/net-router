@@ -98,9 +98,6 @@ func buildSchemeFromOrderWithInputs(snapshot network.Snapshot, order []EgressPre
 	if form.proxyCoreDisabled {
 		scheme.Name = "通用网络路由"
 	}
-	if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil && primary.URL != "" {
-		scheme.ProfileMode = "subscription"
-	}
 	scheme = resolveSchemeAdapters(scheme, snapshot)
 	if scheme.CompanyDNS == "" && scheme.WiredID != "" {
 		if ad, err := snapshot.Adapter(scheme.WiredID); err == nil {
@@ -277,10 +274,8 @@ func (a *App) completeOnboardingWizard() {
 			s.ProxyCoreDisabled = !useProxy
 			s.GatewayEnabled = useProxy
 			s.AutoUpdateSubscription = false
+			s.AutoStartFlClash = false
 			s.ManagedDNS.Enabled = false
-			if !useProxy {
-				s.AutoStartFlClash = false
-			}
 			s.AutoFallback = true
 			s.AutoApplyOnStart = wantAutoApply
 			s.SilentStart = wantSilent

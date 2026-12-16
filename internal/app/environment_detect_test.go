@@ -1,8 +1,6 @@
 package app
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -286,65 +284,6 @@ func TestAutoAdaptNICsEdgeCases(t *testing.T) {
 	recoveredEth := resolveSchemeAdapters(disconnectedScheme, usbEthSnap)
 	if recoveredEth.WiredID != "eth-2" || !hasUsableLine(usbEthSnap, disconnectedScheme) {
 		t.Fatalf("failed to adopt newly connected USB Ethernet while onboard LAN disconnected: %+v", recoveredEth)
-	}
-}
-
-func TestProbeLocalProxyControllerFastDistinguishesClashAPI(t *testing.T) {
-	// Non-Clash service returning 200 HTML/plain text must NOT be misclassified.
-	unrelated := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("<html>unrelated app</html>"))
-	}))
-	defer unrelated.Close()
-
-	root1 := t.TempDir()
-	if _, err := (AppSettingsStore{Root: root1}).Update(func(s *AppSettings) error {
-		s.ControllerURL = unrelated.URL
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if probeLocalProxyControllerFast(root1) {
-		t.Fatal("unrelated HTTP service on controller port was falsely identified as proxy core")
-	}
-
-	// Authentic Clash/Mihomo /version response (200 JSON).
-	clashOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/version" {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"meta":true,"version":"v1.18.0"}`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer clashOK.Close()
-
-	root2 := t.TempDir()
-	if _, err := (AppSettingsStore{Root: root2}).Update(func(s *AppSettings) error {
-		s.ControllerURL = clashOK.URL
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !probeLocalProxyControllerFast(root2) {
-		t.Fatal("valid Clash/Mihomo /version controller was not recognized")
-	}
-
-	// Secret-protected controller returning 401 on /version must still be recognized.
-	clashAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer clashAuth.Close()
-
-	root3 := t.TempDir()
-	if _, err := (AppSettingsStore{Root: root3}).Update(func(s *AppSettings) error {
-		s.ControllerURL = clashAuth.URL
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !probeLocalProxyControllerFast(root3) {
-		t.Fatal("secret-protected Clash controller returning 401 was not recognized")
 	}
 }
 

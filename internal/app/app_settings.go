@@ -484,9 +484,11 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	}
 	// Retired features: never auto-fetch subscriptions or run legacy ManagedDNS alongside Gateway.
 	settings.AutoUpdateSubscription = false
+	settings.AutoStartFlClash = false
 	if settings.ProxyCoreDisabled {
 		settings.GatewayEnabled = false
-	} else if settings.GatewayEnabled {
+	} else {
+		settings.GatewayEnabled = true
 		settings.ManagedDNS.Enabled = false
 	}
 	// Register the value before anything can log it: error strings and journal
@@ -494,18 +496,9 @@ func normalizeAppSettings(settings AppSettings) (AppSettings, error) {
 	logging.RememberSecret(settings.ControllerSecret)
 	settings.DefaultProxyGroup = strings.TrimSpace(settings.DefaultProxyGroup)
 	settings.ProfileOverrides = strings.TrimSpace(settings.ProfileOverrides)
-	settings.FlClashExePath = strings.TrimSpace(settings.FlClashExePath)
-	settings.ProxyClientID = strings.ToLower(strings.TrimSpace(settings.ProxyClientID))
-	if settings.ProxyClientID != "" {
-		if _, ok := proxyClientByID(settings.ProxyClientID); !ok {
-			settings.ProxyClientID = ""
-		}
-	}
-	mirrorPrefix, err := normalizeGitHubMirrorPrefix(settings.GitHubMirrorPrefix)
-	if err != nil {
-		return AppSettings{}, err
-	}
-	settings.GitHubMirrorPrefix = mirrorPrefix
+	settings.FlClashExePath = ""
+	settings.ProxyClientID = ""
+	settings.GitHubMirrorPrefix = ""
 	settings.WifiAutoConnectSSID = strings.TrimSpace(settings.WifiAutoConnectSSID)
 	if skinByID(settings.UITheme).ID != settings.UITheme {
 		settings.UITheme = defaultSkinID

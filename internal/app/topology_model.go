@@ -426,6 +426,10 @@ func rawEgressPrefsEqual(a, b []EgressPreference) bool {
 // BuildFlowGraph constructs (or returns the cached) live 3-column network
 // topology from current Windows state, saved rules, gateway health, and any
 // staged drag-and-drop draft. Purely in-memory: zero disk or HTTP I/O on UI thread.
+func (a *App) activeProxyNodeTitle() string {
+	return "代理内核"
+}
+
 func (a *App) BuildFlowGraph() FlowGraph {
 	snapshot := a.snapshot
 	settings := a.appSettings
@@ -612,8 +616,9 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	effectiveScheme.Mode = effectiveMode
 	effectiveScheme = effectiveSplitSchemeForGateways(effectiveScheme, snapshot, wiredDown, wifiDown)
 
+	gwHasUpstream := gwStats.Running && strings.TrimSpace(gwStats.UpstreamProxy) != ""
 	proxyEnabled := (!settings.ProxyCoreDisabled && env.ProxyState != EnvProxyNotInstalled) || gwStats.Running
-	proxyOnline := (proxyEnabled && env.ProxyState == EnvProxyTunnelOnline) || gwStats.Running
+	proxyOnline := (proxyEnabled && !settings.GatewayEnabled && env.ProxyState == EnvProxyTunnelOnline) || gwHasUpstream
 	proxyActiveFlow := proxyEnabled && proxyOnline && effectiveMode != "wired"
 
 	runtimePath := env.ProxyRuntimePath
@@ -624,7 +629,11 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	proxySyncWarning := env.ProxySyncWarning
 	proxyRuntimeSynced := env.ProxyRuntimeSynced
 	if gwStats.Running {
-		proxyStatusLabel = "透明网关接管"
+		if gwHasUpstream {
+			proxyStatusLabel = "透明网关接管"
+		} else {
+			proxyStatusLabel = "未检测到上游代理"
+		}
 		proxySyncWarning = ""
 		if !gwStats.NRPTActive && gwStats.LastError != "" {
 			proxySyncWarning = gwStats.LastError
@@ -633,6 +642,9 @@ func (a *App) BuildFlowGraph() FlowGraph {
 	} else if settings.GatewayEnabled && gwStats.LastError != "" {
 		proxyStatusLabel = "透明网关异常"
 		proxySyncWarning = "透明网关启动失败：" + gwStats.LastError
+	} else if settings.GatewayEnabled {
+		proxyStatusLabel = "待启动"
+		proxySyncWarning = ""
 	}
 	onlineProxyTUNs := 0
 	for _, cand := range listGatewayProxyTUNCandidates(a.engine.Store.Root, snapshot, settings) {
@@ -815,6 +827,15 @@ func (a *App) BuildFlowGraph() FlowGraph {
 
 	// Collect active non-proxy VPN tunnels (Column 2).
 	proxyTunnelID := env.ProxyTunnel.Adapter.ID
+	if proxyTunnelID == "" && gwStats.Running && strings.HasPrefix(gwStats.UpstreamProxy, "TUN:") {
+		tunName := strings.TrimPrefix(gwStats.UpstreamProxy, "TUN:")
+		for _, ad := range snapshot.Adapters {
+			if ad.Up && !isAnyNetRouterGatewayAdapter(ad) && strings.EqualFold(ad.Name, tunName) {
+				proxyTunnelID = ad.ID
+				break
+			}
+		}
+	}
 	vpnIndexByID := make(map[string]int, 4)
 	vpnAdapterIndices := make([]int, 0, 4)
 	for i, ad := range snapshot.Adapters {

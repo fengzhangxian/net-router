@@ -190,7 +190,7 @@ func TestFreshInstallPureRoutingDefaultsAndLegacyMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if migrated.ProxyCoreDisabled || !migrated.AutoStartFlClash || !migrated.SetupCompleted {
+	if migrated.ProxyCoreDisabled || !migrated.GatewayEnabled || migrated.AutoStartFlClash || !migrated.SetupCompleted {
 		t.Fatalf("legacy v10 migration broke prior settings: %+v", migrated)
 	}
 }
@@ -546,8 +546,7 @@ func TestPhysicalPriorityOperationsPreserveVPNsAndNewlyPluggedNICs(t *testing.T)
 }
 
 func TestCodeReviewRegressions(t *testing.T) {
-	// 1. ProbeProxyEnvironment still discovers installed proxy exe when ProxyCoreDisabled=true
-	// so onboarding & Settings optional opt-in hints work in production.
+	// 1. ProbeProxyEnvironment is vendor-agnostic and never scans disk or vendor REST ports.
 	dir := t.TempDir()
 	fakeExe := filepath.Join(dir, "ProxyCore.exe")
 	if err := os.WriteFile(fakeExe, []byte("stub"), 0o755); err != nil {
@@ -557,8 +556,8 @@ func TestCodeReviewRegressions(t *testing.T) {
 		ProxyCoreDisabled:   true,
 		ProxyExecutablePath: fakeExe,
 	})
-	if probe.ExecutablePath != fakeExe || probe.ControllerOK {
-		t.Fatalf("pure-routing proxy exe detection failed: %+v", probe)
+	if probe.ExecutablePath != "" || probe.ControllerOK {
+		t.Fatalf("vendor-agnostic probe unexpectedly scanned disk/controller: %+v", probe)
 	}
 
 	// 2. Migrated PC: saved DefaultEgress GUIDs absent from snapshot -> adopts live online NIC.

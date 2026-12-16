@@ -3,7 +3,6 @@ package app
 import (
 	"net-router/internal/network"
 	"net/netip"
-	"strings"
 	"testing"
 )
 
@@ -70,24 +69,3 @@ func TestDefaultEgressRoleUsesInterfaceType(t *testing.T) {
 	}
 }
 
-func TestProfileTunnelExclusionsUseInjectedManagedPredicate(t *testing.T) {
-	snapshot := network.Snapshot{
-		Adapters: []network.Adapter{
-			{ID: "other", Name: "Private Link", IfType: 53, Tunnel: true, Up: true, Addresses: []string{"10.222.222.1/24"}},
-			{ID: "managed", Name: "Local Link", IfType: 53, Tunnel: true, Up: true, Addresses: []string{"198.18.0.1/30"}},
-			{ID: "physical", Name: "flclash", IfType: 6, Kind: "Ethernet", Up: true},
-		},
-		Routes: []network.Route{
-			{InterfaceID: "other", Prefix: "10.222.222.0/24", NextHop: "0.0.0.0"},
-			{InterfaceID: "managed", Prefix: "198.18.0.0/24", NextHop: "0.0.0.0"},
-			{InterfaceID: "physical", Prefix: "192.168.1.0/24", NextHop: "0.0.0.0"},
-		},
-	}
-	got := mergeTunnelExclusions("2001:db8:1::/48", snapshot, testManagedTunnel)
-	if got != "10.222.222.0/24\n2001:db8:1::/48" {
-		t.Fatalf("unexpected exclusions: %s", got)
-	}
-	if !strings.Contains(mergeTunnelExclusions("", snapshot, nil), "198.18.0.0/24") {
-		t.Fatal("nil predicate unexpectedly excluded tunnel")
-	}
-}

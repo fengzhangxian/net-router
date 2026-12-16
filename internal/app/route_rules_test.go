@@ -199,28 +199,6 @@ func TestDecideRouteUsesMostSpecificDomainIPPolicy(t *testing.T) {
 	}
 }
 
-func TestTopologyConnectionEgressUsesActualDirectRoute(t *testing.T) {
-	snapshot := fixture()
-	snapshot.Routes = append(snapshot.Routes,
-		network.Route{InterfaceID: "wired", InterfaceName: "Ethernet", Prefix: "203.0.113.0/24", NextHop: "192.168.30.1", Metric: 1},
-	)
-	connection := flClashConnection{Chains: []string{"DIRECT"}}
-	connection.Metadata.Destination = "203.0.113.188"
-	got := topologyConnectionEgress(connection, snapshot, "split", "公司线路", "个人热点")
-	if got != "公司线路" {
-		t.Fatalf("direct egress=%q", got)
-	}
-}
-
-func TestTopologyConnectionEgressLabelsProxyPhysicalPath(t *testing.T) {
-	connection := flClashConnection{Chains: []string{"海外节点", "自动选择"}}
-	connection.Metadata.Destination = "203.0.113.20"
-	got := topologyConnectionEgress(connection, fixture(), "split", "公司线路", "个人热点")
-	if got != "个人热点（代理出口）" {
-		t.Fatalf("proxy egress=%q", got)
-	}
-}
-
 func TestPageTopologyRowsClampsAndSlices(t *testing.T) {
 	rows := make([]TopologyRow, 205)
 	pageRows, page, pages := pageTopologyRows(rows, 2, 100)

@@ -7,10 +7,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-	"net/netip"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +16,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
 	"net-router/internal/gateway"
 	"net-router/internal/logging"
 	"net-router/internal/netmon"
@@ -322,7 +319,6 @@ type App struct {
 	aboutMarkdownOpts       markdown.Options
 	netMonitor              *netmon.Monitor
 	netMonUI                netMonitorUIState
-	proxyCatalog            proxyCatalogUIState
 }
 
 const (
@@ -350,7 +346,7 @@ func newApp(e Engine) *App {
 		routingPolicyStore: RoutingPolicyStore{Root: e.Store.Root},
 		appSettingsStore:   AppSettingsStore{Root: e.Store.Root},
 		autoApply:          true, autoApplyOnStart: true, status: "", routeMetric: "10",
-		exclusions: defaultExclusions, profileInfo: "",
+		exclusions: "", profileInfo: "",
 		ruleAutoNetwork: true, configBackupInfo: latestConfigurationBackupInfo(e.Store.Root),
 		networkRunner:  newSerialRunner(e.Store.Root),
 		stopCh:         make(chan struct{}),
@@ -361,7 +357,6 @@ func newApp(e Engine) *App {
 		uiTheme:        defaultSkinID,
 		uiFont:         defaultFontID,
 		netMonUI:       defaultNetMonitorUIState(),
-		proxyCatalog:   defaultProxyCatalogUIState(),
 	}
 	settings, err := a.appSettingsStore.Load()
 	if err == nil {
@@ -399,26 +394,19 @@ func (a *App) refresh() {
 		networkPolicy, policyErr := a.routingPolicyStore.Load()
 		appSettings, settingsErr := a.appSettingsStore.Load()
 		var envProbe ProxyEnvironmentProbe
-		var discoveredProfile string
 		if settingsErr == nil {
 			envProbe = ProbeProxyEnvironment(a.engine.Store.Root, appSettings)
-			if !appSettings.ProxyCoreDisabled && !appSettings.GatewayEnabled && (scheme == nil || len(schemeSubscriptionSources(*scheme, false)) == 0) {
-				discoveredProfile = discoverFlClashActiveProfile(appSettings.ProxyDataDirectory)
-			}
 		}
-		proxyGroups := loadProxyGroups(a.engine.Store.Root)
+		var proxyGroups []string
 		savedWifiProfiles := listSavedWifiProfiles(s)
 		var detectedProxyListeners []gateway.LocalProxyListener
 		if settingsErr == nil {
-			detectedProxyListeners = gateway.DiscoverLocalProxyListeners(knownGatewayProxyExeSet(appSettings))
+			detectedProxyListeners = gateway.DiscoverLocalProxyListeners(nil)
 		}
 		// Build the persisted editor base before touching the UI. A dirty draft
 		// is kept as-is; only BaseStale is updated when disk content changed.
 		persistedRules := RuleEditSnapshot{
 			RouteRules: rules, DomainRules: networkPolicy.DomainRules, ProgramRules: networkPolicy.Programs,
-		}
-		if scheme != nil {
-			persistedRules.Subscriptions = schemeSubscriptionSources(*scheme, false)
 		}
 		effectiveRules, editErr := a.prepareRuleEditorRefreshWithSnapshot(persistedRules, s, initialSubs)
 		a.postUI(func() {
@@ -562,17 +550,6 @@ func (a *App) refresh() {
 				if strings.EqualFold(a.wifi, a.wired) {
 					a.wifi = ""
 				}
-			}
-			if discoveredProfile != "" && len(a.subscriptions) == 0 && strings.TrimSpace(a.source) == "" && strings.TrimSpace(a.subscriptionURL) == "" {
-				a.source = discoveredProfile
-				a.profileReady = true
-				a.subscriptions = normalizeSubscriptionSources([]SubscriptionSource{{
-					ID:            "auto-local-proxy-profile",
-					Name:          "本机代理配置（自动识别）",
-					ProfileSource: discoveredProfile,
-					Enabled:       true,
-					Priority:      1,
-				}})
 			}
 			if a.companyDNS == "" {
 				if wired, nicErr := a.named(a.wired); nicErr == nil {
@@ -891,20 +868,9 @@ func (a *App) deleteSelectedProgramRule() {
 }
 
 func (a *App) loadSchemeProfile(scheme DesktopScheme) {
-	a.subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
-	if len(a.subscriptions) == 0 {
-		a.subscriptions = legacySubscriptionSources(scheme)
-	}
-	if primary := primarySubscriptionSource(a.subscriptions); primary != nil {
-		if primary.URL != "" {
-			a.subscriptionURL = primary.URL
-			a.profileReady = true
-		}
-		if primary.ProfileSource != "" {
-			a.source = primary.ProfileSource
-			a.profileReady = true
-		}
-	}
+	a.subscriptions = nil
+	a.subscriptionURL = ""
+	a.source = ""
 	if scheme.CompanyDNS != "" || !scheme.CompanyDNSManual {
 		a.companyDNS = effectiveCompanyDNS(scheme, a.snapshot, a.currentModeOrDefault(scheme))
 	}
@@ -958,7 +924,6 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.autoStartFlClash = settings.AutoStartFlClash
 	a.autoApplyOnStart = settings.AutoApplyOnStart
 	a.silentStart = settings.SilentStart
-	a.proxyCatalog.MirrorInput = settings.GitHubMirrorPrefix
 	a.applyNetMonitorSettings(settings)
 	a.flClashExePath = settings.FlClashExePath
 	a.autoConnectWifi = settings.AutoConnectWifi
@@ -1645,7 +1610,6 @@ func (a *App) stopBackground() {
 	a.topo.stopTraceTimer()
 	a.stopQuickRouteUndoTimer()
 	a.cancelUpdateDownload()
-	a.cancelAllProxyDownloads()
 	a.stopOnce.Do(func() {
 		if a.stopCh != nil {
 			close(a.stopCh)
@@ -1675,8 +1639,6 @@ func (a *App) stopBackground() {
 			_ = reconcileForwardingGuard(root, false, network.Adapter{}, physicalForwarding)
 		}
 	}
-	clearInspectedSubscription()
-	flClashHTTPTransport.CloseIdleConnections()
 	managedDoHTransport.CloseIdleConnections()
 	updaterHTTPTransport.CloseIdleConnections()
 }
@@ -1953,58 +1915,6 @@ func (a *App) saveAppSettings() {
 	})
 }
 
-func (a *App) refreshProxyGroups() {
-	groups := loadProxyGroups(a.engine.Store.Root)
-	a.proxyGroups = groups
-	if a.defaultProxyGroup == "" && len(groups) > 0 {
-		a.defaultProxyGroup = groups[0]
-	}
-	if a.programProxyGroup == "" {
-		a.programProxyGroup = a.defaultProxyGroup
-	}
-	a.status = fmt.Sprintf("已读取 %d 个代理组", len(groups))
-}
-
-func (a *App) testControllerConnection() {
-	rawURL, rawSecret := a.controllerURL, a.controllerSecret
-	go func() {
-		baseURL, err := validateControllerURL(rawURL)
-		var controller flClashController
-		if err == nil {
-			secret := strings.TrimSpace(rawSecret)
-			if baseURL == "" || secret == "" {
-				discovered, discoverErr := configuredFlClashController(a.engine.Store.Root)
-				if baseURL == "" {
-					if discoverErr != nil {
-						err = discoverErr
-					} else {
-						controller = discovered
-					}
-				} else if secret == "" && discoverErr == nil {
-					secret = discovered.secret
-				}
-			}
-			if baseURL != "" {
-				controller = flClashController{baseURL: baseURL, secret: secret}
-			}
-		}
-		if err == nil {
-			var config flClashControllerConfig
-			client := newFlClashHTTPClient(4 * time.Second)
-			err = getFlClashControllerJSON(client, controller, "/configs", &config)
-		}
-		a.postUI(func() {
-			if err != nil {
-				a.controllerTest = "连接失败：" + err.Error()
-				a.status = a.controllerTest
-				return
-			}
-			a.controllerTest = "连接成功，控制接口可用"
-			a.status = a.controllerTest
-		})
-	}()
-}
-
 func (a *App) detectedEnvironment() NetworkEnvironment {
 	return a.cachedDetectedEnvironment()
 }
@@ -2052,76 +1962,8 @@ func (a *App) cachedProxyTunnel() ProxyTunnelResolution {
 }
 
 func (a *App) refreshTopology() {
-	if a.proxyCoreDisabled {
-		a.topologyRows = nil
-		a.topologyUpdated = ""
-		return
-	}
-	if a.topologyRefreshing {
-		return
-	}
-	a.topologyRefreshing = true
-	wiredLabel := a.displayWiredName()
-	wifiLabel := a.displayWifiName()
-	if !a.hasSecondaryWifi() {
-		wifiLabel = wiredLabel
-	}
-	effectiveMode := a.currentEffectiveMode()
-	go func() {
-		connections, err := loadFlClashConnections(a.engine.Store.Root)
-		a.postUI(func() {
-			a.topologyRefreshing = false
-			if err != nil {
-				a.status = "刷新流量拓扑失败：" + err.Error()
-				return
-			}
-			rows := make([]TopologyRow, 0, len(connections))
-			indexByKey := make(map[string]int, len(connections))
-			for _, connection := range connections {
-				process := connectionProcessLabel(connection)
-				destination := strings.TrimSpace(connection.Metadata.Host)
-				if destination == "" {
-					destination = strings.TrimSpace(connection.Metadata.Destination)
-				}
-				if destination == "" {
-					continue
-				}
-				if connection.Metadata.DestinationPort != "" && connection.Metadata.DestinationPort != "0" {
-					destination += ":" + connection.Metadata.DestinationPort
-				}
-				route := strings.Join(connection.Chains, " → ")
-				if route == "" {
-					route = "规则外 / DIRECT"
-				}
-				rule := connection.Rule
-				if connection.RulePayload != "" {
-					rule += " " + connection.RulePayload
-				}
-				if rule == "" {
-					if strings.EqualFold(connection.Metadata.Type, "Inner") {
-						rule = "核心内部探测"
-					} else {
-						rule = "默认路由"
-					}
-				}
-				egress := a.topologyConnectionEgressLabel(connection, effectiveMode, wiredLabel, wifiLabel)
-				row := TopologyRow{
-					Count: 1, Process: process, Destination: destination,
-					Network: strings.ToUpper(connection.Metadata.Network), Route: route, Rule: rule, Egress: egress,
-				}
-				key := strings.Join([]string{row.Process, row.Destination, row.Network, row.Route, row.Rule, row.Egress}, "\x00")
-				if index, exists := indexByKey[key]; exists {
-					rows[index].Count++
-				} else {
-					indexByKey[key] = len(rows)
-					rows = append(rows, row)
-				}
-			}
-			a.topologyRows = rows
-			a.topologyUpdated = time.Now().Format("15:04:05")
-			a.status = fmt.Sprintf("已刷新 %d 条代理连接", len(rows))
-		})
-	}()
+	a.topologyRows = nil
+	a.topologyUpdated = ""
 }
 
 func (a *App) filteredTopologyRows() []TopologyRow {
@@ -2162,158 +2004,12 @@ func pageTopologyRows(rows []TopologyRow, requestedPage, pageSize int) ([]Topolo
 	return rows[start:end], page, totalPages
 }
 
-func connectionProcessLabel(connection flClashConnection) string {
-	process := strings.TrimSpace(connection.Metadata.Process)
-	if process == "" {
-		process = strings.TrimSpace(connection.Metadata.ProcessPath)
-	}
-	if process != "" {
-		normalized := strings.ReplaceAll(process, `\`, string(filepath.Separator))
-		process = filepath.Base(normalized)
-		if process != "." {
-			return process
-		}
-	}
-	if strings.EqualFold(connection.Metadata.Type, "Inner") {
-		return "FlClash 内部连接"
-	}
-	return "进程信息未上报"
+func runtimeHasProxyGroup(_, _ string) bool {
+	return true
 }
 
-func connectionUsesDirect(connection flClashConnection) bool {
-	if len(connection.Chains) == 0 {
-		return false
-	}
-	for _, chain := range connection.Chains {
-		switch strings.ToUpper(strings.TrimSpace(chain)) {
-		case "DIRECT", "REJECT":
-			return true
-		}
-	}
-	return false
-}
-
-func (a *App) topologyConnectionEgressLabel(connection flClashConnection, effectiveMode, wiredLabel, wifiLabel string) string {
-	if effectiveMode == "wired" {
-		return wiredLabel
-	}
-	if !connectionUsesDirect(connection) {
-		return wifiLabel + "（代理出口）"
-	}
-	address, err := netip.ParseAddr(strings.TrimSpace(connection.Metadata.Destination))
-	if err != nil {
-		return "直连"
-	}
-	_, adapter, found := bestRouteForAddress(a.snapshot, address.Unmap())
-	if !found {
-		return "直连"
-	}
-	if custom := a.adapterDisplayNameByID(adapter.ID, ""); custom != "" {
-		return custom
-	}
-	if a.scheme != nil {
-		resolved := resolveSchemeAdapters(*a.scheme, a.snapshot)
-		switch adapter.ID {
-		case resolved.WiredID:
-			return wiredLabel
-		case resolved.WifiID:
-			return wifiLabel
-		}
-	}
-	return a.displayAdapterName(adapter.Name)
-}
-
-func topologyConnectionEgress(connection flClashConnection, snapshot network.Snapshot, effectiveMode, wiredLabel, wifiLabel string) string {
-	if effectiveMode == "wired" {
-		return wiredLabel
-	}
-	if !connectionUsesDirect(connection) {
-		return wifiLabel + "（代理出口）"
-	}
-	address, err := netip.ParseAddr(strings.TrimSpace(connection.Metadata.Destination))
-	if err != nil {
-		return "直连"
-	}
-	_, adapter, found := bestRouteForAddress(snapshot, address.Unmap())
-	if !found {
-		return "直连"
-	}
-	switch adapter.Kind {
-	case "Ethernet":
-		return wiredLabel
-	case "Wi-Fi":
-		return wifiLabel
-	default:
-		return adapter.Name
-	}
-}
-
-// runtimeMatchTarget returns the target of the MATCH rule in the active runtime
-// configuration. The saved default group only seeds new rules, so it cannot
-// substitute for the subscription's own default.
-func runtimeMatchTarget(dataRoot string) string {
-	for _, name := range activeFlClashRuntimeNames(dataRoot) {
-		raw, err := os.ReadFile(filepath.Join(dataRoot, name))
-		if err != nil {
-			continue
-		}
-		var doc yaml.Node
-		if yaml.Unmarshal(raw, &doc) != nil || len(doc.Content) == 0 {
-			continue
-		}
-		rules := field(doc.Content[0], "rules")
-		if rules == nil || rules.Kind != yaml.SequenceNode {
-			continue
-		}
-		for _, rule := range rules.Content {
-			var value string
-			if rule.Decode(&value) != nil {
-				continue
-			}
-			parts := strings.Split(value, ",")
-			if len(parts) >= 2 && strings.EqualFold(strings.TrimSpace(parts[0]), "MATCH") {
-				return strings.TrimSpace(parts[1])
-			}
-		}
-	}
-	return ""
-}
-
-// runtimeHasProxyGroup reports whether the active runtime still declares the
-// group. When no runtime exists yet the answer is unknown, so the configured
-// name is kept instead of being reported as missing.
-func runtimeHasProxyGroup(dataRoot, name string) bool {
-	if strings.TrimSpace(name) == "" {
-		return true
-	}
-	groups := loadProxyGroups(dataRoot)
-	return len(groups) == 0 || containsString(groups, name)
-}
-
-func loadProxyGroups(dataRoot string) []string {
-	seen := make(map[string]bool)
-	groups := []string{}
-	// Only the runtime the program last loaded describes the active groups; a
-	// leftover file from another mode may still hold names the subscription no
-	// longer has.
-	for _, name := range activeFlClashRuntimeNames(dataRoot) {
-		raw, err := os.ReadFile(filepath.Join(dataRoot, name))
-		if err != nil {
-			continue
-		}
-		var doc yaml.Node
-		if yaml.Unmarshal(raw, &doc) != nil || len(doc.Content) == 0 {
-			continue
-		}
-		for group := range proxyGroupNameSet(doc.Content[0]) {
-			if !seen[group] {
-				seen[group] = true
-				groups = append(groups, group)
-			}
-		}
-	}
-	sort.Strings(groups)
-	return groups
+func loadProxyGroups(_ string) []string {
+	return nil
 }
 
 func (a *App) operation(kind operationKind, label string, fn func() error) {
@@ -2610,9 +2306,6 @@ func (a *App) applyMode(mode string) {
 	}
 	savedSubscriptions := a.schemeSubscriptionsForSave()
 	profileMode := "local"
-	if primary := primarySubscriptionSource(savedSubscriptions); primary != nil && primary.URL != "" {
-		profileMode = "subscription"
-	}
 	schemeName := modeName(persistedMode)
 	if a.proxyCoreDisabled {
 		schemeName = "通用网络路由"
@@ -3011,13 +2704,7 @@ func (a *App) waitAndApplyScheme() {
 						if result.GatewayUpstream != "" {
 							note += "；透明网关已接管（上游 " + result.GatewayUpstream + "）"
 						} else {
-							note += "；透明网关已接管"
-						}
-					} else if result.Generated {
-						if result.FlClashApplied {
-							note += "；FlClash 运行配置已按当前订阅同步"
-						} else {
-							note += "；FlClash 运行配置已生成，但尚未成功加载"
+							note += "；透明网关已启动（未检测到上游代理，暂直连）"
 						}
 					}
 					if len(result.Warnings) > 0 {
@@ -3157,18 +2844,6 @@ func (a *App) prepareStartupNetwork(scheme DesktopScheme, snapshot network.Snaps
 			}
 			// When wired already carries traffic, do not block 45s waiting for
 			// Wi-Fi; routeWatch will promote to split mode once Wi-Fi connects.
-		}
-	}
-	if !settings.ProxyCoreDisabled && settings.AutoStartFlClash {
-		path, err := ensureFlClashRunning(a.engine.Store.Root, flClashLaunchTimeout)
-		if err != nil {
-			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用启动 FlClash 失败："+err.Error())
-		} else if path != "" {
-			logging.AppendRuntimeLog(a.engine.Store.Root, "自动应用已启动 FlClash："+path)
-			WaitForProxyTunnel(a.engine.Store.Root, settings, 20*time.Second)
-			if refreshed, refreshErr := a.engine.Net.Snapshot(); refreshErr == nil {
-				snapshot = refreshed
-			}
 		}
 	}
 	return snapshot
@@ -3365,9 +3040,6 @@ func (a *App) startRouteWatch() {
 					a.retryPendingTargetGuardRefresh(snapshot)
 					env := EvaluateNetworkEnvironment(a.engine.Store.Root, snapshot, settings, envProbe)
 					tunnelOnline := settingsErr == nil && env.UseProxyCore
-					if tunnelOnline && !settings.GatewayEnabled {
-						a.observeProxySelections(now)
-					}
 					if schemeErr != nil {
 						err = schemeErr
 					} else if settingsErr != nil {
@@ -3411,13 +3083,7 @@ func (a *App) startRouteWatch() {
 							return nil
 						}
 						desiredMode, fallbackReason := a.resolveEffectiveMode(resolvedScheme, snapshot, settings)
-						// Startup is not the only time FlClash can hang. When a live
-						// split scheme has fallen back to wired while a line is available,
-						// retry its owned proxy process at a bounded cadence.
-						if !settings.GatewayEnabled && env.ProxyState != EnvProxyNotInstalled && proxyRestartDue(resolvedScheme, snapshot, settings, desiredMode, now, nextProxyAttempt) {
-							nextProxyAttempt = now.Add(5 * time.Minute)
-							pendingProxyRestart = true
-						}
+						_ = nextProxyAttempt
 						guardSettings, skipGuard := forwardingGuardSettings(settings, resolvedScheme, snapshot, desiredMode)
 						if !skipGuard {
 							if guardErr := protectConfiguredEgressForMode(a.engine.Store.Root, guardSettings, resolvedScheme, snapshot, desiredMode); guardErr != nil {
@@ -3638,13 +3304,7 @@ func (a *App) startRouteWatch() {
 					a.networkRecovery.wait(time.Now(), "无线网络已连接，等待线路就绪："+pendingWifiSSID)
 				}
 			}
-			// Run proxy core restart outside networkRunner so a slow or hung
-			// launcher never blocks user switches or route reconciliations.
-			if pendingProxyRestart {
-				if _, startErr := ensureFlClashRunning(a.engine.Store.Root, flClashLaunchTimeout); startErr != nil {
-					logging.AppendRuntimeLog(a.engine.Store.Root, "网络巡检恢复代理程序失败："+startErr.Error())
-				}
-			}
+			_ = pendingProxyRestart
 		}
 	}()
 }
@@ -3679,22 +3339,8 @@ func (a *App) startTopologyWatch() {
 	}()
 }
 
-func subscriptionUpdateDue(scheme DesktopScheme, settings AppSettings) bool {
-	hasRemote := false
-	for _, source := range schemeSubscriptionSources(scheme, false) {
-		hasRemote = hasRemote || (source.Enabled && source.URL != "")
-	}
-	if !hasRemote || settings.SubscriptionIntervalMinutes < 5 {
-		return false
-	}
-	if scheme.LastProfileSync == "" {
-		return true
-	}
-	last, err := time.Parse(time.RFC3339, scheme.LastProfileSync)
-	if err != nil {
-		return true
-	}
-	return time.Since(last) >= time.Duration(settings.SubscriptionIntervalMinutes)*time.Minute
+func subscriptionUpdateDue(_ DesktopScheme, _ AppSettings) bool {
+	return false
 }
 
 func managedRoutesMissing(dataRoot string, snapshot network.Snapshot) bool {
@@ -3707,29 +3353,8 @@ func managedRoutesMissing(dataRoot string, snapshot network.Snapshot) bool {
 	return false
 }
 
-func (a *App) verifyAndReloadFlClashRuntime(snapshot network.Snapshot, settings AppSettings, mode string) error {
-	if settings.ProxyCoreDisabled || settings.GatewayEnabled {
-		return nil
-	}
-	// Only touch the runtime while the managed tunnel is actually online; an
-	// unrecognised or offline tunnel keeps the previous runtime untouched.
-	if !ResolveProxyTunnel(a.engine.Store.Root, snapshot, settings).Online() {
-		return nil
-	}
-	scheme, err := a.schemeStore.Load()
-	if err != nil || scheme == nil || !proxyCoreActive(settings, *scheme) {
-		return err
-	}
-	// Use the mode the inspection resolved so FlClash always runs the
-	// runtime that matches the applied metrics and routes.
-	path := filepath.Join(a.engine.Store.Root, flClashRuntimeName(mode))
-	if _, statErr := os.Stat(path); statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil
-		}
-		return statErr
-	}
-	return applyFlClashRuntime(path)
+func (a *App) verifyAndReloadFlClashRuntime(_ network.Snapshot, _ AppSettings, _ string) error {
+	return nil
 }
 
 func (a *App) synchronizeSavedScheme(forceFetch, forceFlClashReload bool) (ConfigurationSyncResult, error) {
@@ -3742,15 +3367,8 @@ func (a *App) synchronizeSavedScheme(forceFetch, forceFlClashReload bool) (Confi
 	return result, err
 }
 
-// probeSubscriptionLocked downloads and merges the enabled sources without
-// touching the applied cache, rollback slot or runtime, and stages the merged
-// profile for the apply that follows so the sources are fetched only once. The
-// bool reports whether at least one source returned a fresh document: a
-// partially successful probe still yields a usable profile, while a probe that
-// only replayed caches must not trigger a full reapply.
-func (a *App) probeSubscriptionLocked(scheme DesktopScheme) (bool, error) {
-	_, fresh, err := inspectSubscriptionsForApply(a.engine.Store.Root, scheme)
-	return fresh, err
+func (a *App) probeSubscriptionLocked(_ DesktopScheme) (bool, error) {
+	return false, nil
 }
 
 func (a *App) synchronizeSavedSchemeLocked(forceFetch, forceFlClashReload bool) (ConfigurationSyncResult, error) {
@@ -3824,15 +3442,8 @@ func (a *App) currentEffectiveMode() string {
 	return a.effectiveMode
 }
 
-// ruleDomainDNSStale reports whether the live core answers a rule domain with a
-// fake address. The periodic inspector uses it so a core that reverted to its
-// own profile is reloaded even while every route still exists.
 func (a *App) ruleDomainDNSStale() bool {
-	rules, err := (RouteRuleStore{Root: a.engine.Store.Root}).LoadOrRepair()
-	if err != nil {
-		return false
-	}
-	return flClashDomainDNSStale(a.engine.Store.Root, flClashRuntimeName(a.currentEffectiveMode()), rules)
+	return false
 }
 
 // currentModeOrDefault returns the mode traffic is actually using.
@@ -3873,54 +3484,6 @@ func (a *App) detectCompanyDNS() string {
 		}
 	}
 	return detectLineDNS(scheme, a.snapshot, a.currentModeOrDefault(scheme))
-}
-
-func (a *App) generateProfileNow() {
-	if a.proxyCoreDisabled {
-		a.status = "未启用代理内核联动，无需生成代理配置"
-		return
-	}
-	scheme, err := a.currentSchemeFromForm()
-	if err != nil {
-		a.status = err.Error()
-		return
-	}
-	a.operation(operationSubscription, "同步订阅和路由", func() error {
-		if err := a.saveSchemeQueued(scheme); err != nil {
-			return err
-		}
-		snapshot, err := a.engine.Net.Snapshot()
-		if err != nil {
-			return err
-		}
-		settings, err := a.appSettingsStore.Load()
-		if err != nil {
-			return err
-		}
-		preferredMode := scheme.Mode
-		scheme.Mode, _ = a.resolveEffectiveMode(scheme, snapshot, settings)
-		scheme = a.applyGatewayHealthToScheme(scheme, snapshot)
-		result, err := a.runConfigurationSync(scheme, snapshot, true, preferredMode, true)
-		if err != nil {
-			return err
-		}
-		if !result.Generated {
-			return errors.New("路由已更新，但没有生成代理内核运行配置，请检查订阅")
-		}
-		if !result.FlClashApplied {
-			return errors.New("运行配置已生成，但代理内核未成功加载；请确认代理内核正在运行")
-		}
-		a.postUI(func() {
-			a.subscriptionInfo = fmt.Sprintf(
-				"%d 个订阅源 · %d 节点 · %d 个代理组 · %d 条规则",
-				result.Subscription.Sources, result.Summary.Nodes, result.Summary.Groups, result.Summary.Rules,
-			)
-			a.subscriptionDiff = subscriptionDiffSummary(result.Subscription.Diff)
-			a.profileInfo = "订阅已刷新，FlClash 内核已加载并校验通过。"
-			a.lastSync = result.CompletedAt
-		})
-		return nil
-	})
 }
 
 func modeName(mode string) string {
@@ -4076,28 +3639,11 @@ func (a *App) currentSchemeFromForm() (DesktopScheme, error) {
 		}
 	}
 	scheme := *current
-	savedSubscriptions := a.schemeSubscriptionsForSave()
-	if len(savedSubscriptions) > 0 {
-		scheme.Subscriptions = normalizeSubscriptionSources(savedSubscriptions)
-		if !a.ruleEditHasSubscriptionDraft() {
-			a.subscriptionURL, a.source = "", ""
-			scheme.SubscriptionURL, scheme.ProfileSource = "", ""
-			if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil {
-				a.subscriptionURL = primary.URL
-				a.source = primary.ProfileSource
-			}
-		}
-	} else {
-		scheme.Subscriptions = nil
-		scheme.SubscriptionURL = a.subscriptionURL
-		scheme.ProfileSource = a.source
-	}
-	if !a.ruleEditHasSubscriptionDraft() {
-		a.subscriptions = normalizeSubscriptionSources(scheme.Subscriptions)
-		if len(a.subscriptions) == 0 {
-			a.subscriptions = legacySubscriptionSources(scheme)
-		}
-	}
+	scheme.Subscriptions = nil
+	scheme.SubscriptionURL = ""
+	scheme.ProfileSource = ""
+	scheme.ProfileMode = "local"
+	a.subscriptions = nil
 	scheme.WiredID, scheme.WiredName = wired.ID, wired.Name
 	scheme.WifiID, scheme.WifiName = wifi.ID, wifi.Name
 	scheme.AutoAdaptNICs = !a.manualSingleNIC
@@ -4106,14 +3652,6 @@ func (a *App) currentSchemeFromForm() (DesktopScheme, error) {
 	scheme.CompanyDNSManual = a.companyDNSManual
 	scheme.ProfileExclusions = a.exclusions
 	scheme.DefaultEgress = a.egressAppliedOrderForSave(a.snapshot)
-	if primary := primarySubscriptionSource(scheme.Subscriptions); primary != nil {
-		scheme.SubscriptionURL, scheme.ProfileSource = primary.URL, primary.ProfileSource
-	}
-	if strings.TrimSpace(scheme.SubscriptionURL) != "" {
-		scheme.ProfileMode = "subscription"
-	} else if strings.TrimSpace(scheme.ProfileSource) != "" {
-		scheme.ProfileMode = "local"
-	}
 	return scheme, nil
 }
 
@@ -4127,163 +3665,6 @@ func (a *App) setAutoStatus(message string, refresh bool) {
 			a.refresh()
 		}
 	})
-}
-
-func (a *App) validateProfile() {
-	if a.busy {
-		return
-	}
-	scheme, err := a.currentSchemeFromForm()
-	if err != nil {
-		a.status = err.Error()
-		return
-	}
-	a.busy = true
-	a.status = "正在下载并检查订阅…"
-	go func() {
-		if saveErr := a.saveSchemeQueued(scheme); saveErr != nil {
-			a.postUI(func() {
-				a.busy = false
-				a.status = "保存网络方案失败：" + saveErr.Error()
-			})
-			return
-		}
-		prepared, prepareErr := a.prepareSubscriptionsForAction(scheme)
-		var summary ProfileSummary
-		var transformErr error
-		if prepared.Path != "" {
-			raw, readErr := os.ReadFile(prepared.Path)
-			if readErr != nil {
-				transformErr = readErr
-			} else {
-				snapshot, snapshotErr := a.engine.Net.Snapshot()
-				if snapshotErr != nil {
-					transformErr = snapshotErr
-				} else if options, optionsErr := a.profileOptionsForScheme(scheme, snapshot, scheme.Mode); optionsErr != nil {
-					transformErr = optionsErr
-				} else {
-					_, summary, transformErr = TransformProfile(raw, options)
-				}
-			}
-		}
-		a.postUI(func() {
-			a.busy = false
-			switch {
-			case prepareErr != nil && prepared.Path == "":
-				a.profileReady = false
-				a.profileInfo = prepareErr.Error()
-				a.status = "订阅检查失败：" + prepareErr.Error()
-			case transformErr != nil:
-				a.profileReady = false
-				a.profileInfo = transformErr.Error()
-				a.status = "配置检查失败：" + transformErr.Error()
-			default:
-				a.profileReady = true
-				a.subscriptionInfo = fmt.Sprintf("%d 个订阅源 · %d 个节点 · %d 个代理组 · %d 条规则", prepared.Sources, summary.Nodes, summary.Groups, summary.Rules)
-				if prepared.Sources > 1 || prepared.Diff.AddedRules != 0 || len(prepared.Diff.AddedProxies) > 0 {
-					a.subscriptionDiff = subscriptionDiffSummary(prepared.Diff)
-				}
-				a.profileInfo = "订阅有效，可生成并自动应用 FlClash 运行配置。"
-				a.status = "订阅检查通过"
-				if prepareErr != nil {
-					a.status += "（正在使用本地缓存）"
-				}
-			}
-		})
-	}()
-}
-
-func (a *App) exportProfile() {
-	if a.busy {
-		return
-	}
-	scheme, err := a.currentSchemeFromForm()
-	if err != nil {
-		a.status = err.Error()
-		return
-	}
-	a.busy = true
-	go func() {
-		if saveErr := a.saveSchemeQueued(scheme); saveErr != nil {
-			a.postUI(func() {
-				a.busy = false
-				a.status = "导出失败：" + saveErr.Error()
-			})
-			return
-		}
-		prepared, err := a.prepareSubscriptionsForAction(scheme)
-		if err != nil && prepared.Path == "" {
-			a.postUI(func() {
-				a.busy = false
-				a.status = "导出失败：" + err.Error()
-			})
-			return
-		}
-		usedCache := err != nil
-		source := prepared.Path
-		defaultPath := filepath.Join(a.engine.Store.Root, "net-router-"+scheme.Mode+"-"+time.Now().Format("20060102-150405")+".yaml")
-		destination, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: a.win, Title: "导出 FlClash 导入文件", DefaultPath: defaultPath, Filters: []mygo.FileFilter{{Name: "YAML", Extensions: []string{"yaml"}}}})
-		if err == nil && destination != "" {
-			snapshot, snapshotErr := a.engine.Net.Snapshot()
-			if snapshotErr != nil {
-				err = snapshotErr
-			} else if options, optionsErr := a.profileOptionsForScheme(scheme, snapshot, scheme.Mode); optionsErr != nil {
-				err = optionsErr
-			} else {
-				_, err = ExportProfile(source, destination, options)
-			}
-		}
-		a.postUI(func() {
-			a.busy = false
-			if err != nil {
-				a.status = "导出失败：" + err.Error()
-			} else if destination != "" {
-				a.status = "已导出独立备份 " + destination + "；当前运行配置仍由 Net Router 自动同步"
-				if usedCache {
-					a.status += "（本次使用本地缓存）"
-				}
-			}
-		})
-	}()
-}
-
-func (a *App) profileOptionsForScheme(scheme DesktopScheme, snapshot network.Snapshot, mode string) (ProfileOptions, error) {
-	rules, err := a.ruleStore.LoadOrRepair()
-	if err != nil {
-		return ProfileOptions{}, err
-	}
-	policy, err := a.routingPolicyStore.Load()
-	if err != nil {
-		return ProfileOptions{}, err
-	}
-	settings, err := (AppSettingsStore{Root: a.engine.Store.Root}).Load()
-	if err != nil {
-		return ProfileOptions{}, err
-	}
-	scheme.Mode = mode
-	overrides, err := settingsProfileOverrides(settings, scheme, snapshot)
-	if err != nil {
-		return ProfileOptions{}, err
-	}
-	rules = bindBuiltInRules(rules, snapshot, scheme)
-	companyDNS := effectiveCompanyDNS(scheme, snapshot, mode)
-	rules = applyDefaultRuleDNS(rules, companyDNS, snapshot)
-	return ProfileOptions{
-		Mode:       mode,
-		Wifi:       proxyBindInterfaceName(scheme.WifiID, scheme.WifiName),
-		Wired:      proxyBindInterfaceName(scheme.WiredID, scheme.WiredName),
-		CompanyDNS: companyDNS,
-		Exclusions: mergeTunnelExclusions(scheme.ProfileExclusions, snapshot, func(adapter network.Adapter) bool {
-			return IsManagedProxyTunnelAdapter(a.engine.Store.Root, snapshot, settings, adapter)
-		}),
-		RouteRules:            enabledRouteRules(rules),
-		DirectDomains:         policy.DirectDomains,
-		Programs:              policy.Programs,
-		DomainRules:           policy.DomainRules,
-		ProfileOverrides:      overrides,
-		HostOverrides:         pinnedHostOverrides(settings),
-		ProviderDataDirectory: strings.TrimSpace(settings.ProxyDataDirectory),
-	}, nil
 }
 
 func (a *App) addAccessRule() {

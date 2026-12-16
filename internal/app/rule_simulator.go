@@ -71,37 +71,18 @@ func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Sna
 	effectiveMode, _ := resolveEffectiveMode(dataRoot, scheme, snapshot, settings)
 	direct := effectiveModeDirect(scheme.Mode, effectiveMode) || settings.ProxyCoreDisabled
 	if result.Line == "" {
-		if settings.ProxyCoreDisabled {
+		if settings.ProxyCoreDisabled || direct {
 			result.Line, result.ProxyGroup = "直连", ""
 			result.Matched = "系统路由"
-			result.Note = "当前未启用本地代理内核联动（纯路由模式），未命中访问规则的流量按 Windows 路由表直连。"
+			if settings.ProxyCoreDisabled {
+				result.Note = "当前未启用透明网关代理转发（纯路由模式），未命中访问规则的流量按系统路由表直连。"
+			} else {
+				result.Note = "当前为纯主线路模式，未命中访问规则的流量直连主线路。"
+			}
 		} else {
-			// No Net Router rule matched, so the subscription's MATCH rule decides.
-			// Name the configured default group when the runtime still has it;
-			// otherwise say so instead of naming a group the subscription dropped.
-			// The subscription's MATCH rule decides unmatched traffic; the saved
-			// default group only seeds new rules and cannot stand in for it.
-			target := runtimeMatchTarget(dataRoot)
-			switch {
-			case strings.EqualFold(target, "DIRECT"):
-				result.Line = "直连"
-			case target != "" && isBuiltinRuleTarget(target):
-				result.Line = "拒绝（订阅默认）"
-			case target != "":
-				result.Line, result.ProxyGroup = target, target
-			default:
-				if group := strings.TrimSpace(settings.DefaultProxyGroup); group != "" && runtimeHasProxyGroup(dataRoot, group) {
-					result.Line, result.ProxyGroup = group, group
-				} else {
-					result.Line, result.ProxyGroup = "代理（订阅默认）", ""
-				}
-			}
-			result.Matched = "MATCH"
-			result.Note = "未命中 Net Router 自定义规则；订阅规则、当前节点选择和操作系统路由仍可能改变实际出口。"
-			if direct {
-				result.Line, result.ProxyGroup = "直连", ""
-				result.Note = "主线路优先的 MATCH,DIRECT 优先于订阅规则。"
-			}
+			result.Line, result.ProxyGroup = "代理", ""
+			result.Matched = "DEFAULT-PROXY"
+			result.Note = "未命中直连/VPN 规则，由透明网关转发至已配置上游代理或代理 TUN。"
 		}
 	}
 	// Proxy nodes are bound to a physical adapter by the generated runtime, so

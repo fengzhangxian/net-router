@@ -128,10 +128,10 @@ func (a *App) importConfigurationBackup() {
 					a.configBackupInfo += "；恢复前备份：" + safetyBackup
 				}
 				if !proxyCoreDisabled {
-					if !syncResult.FlClashApplied {
-						a.configBackupInfo += "；代理内核未就绪，将在代理隧道可用后自动同步"
+					if syncResult.GatewayRunning {
+						a.configBackupInfo += "；透明网关已同步"
 					} else {
-						a.configBackupInfo += "；代理内核配置已同步"
+						a.configBackupInfo += "；透明网关将在管理员权限下生效"
 					}
 				}
 				a.status = "配置已恢复并重新读取"

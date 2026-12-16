@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
-	"net-router/internal/network"
 )
 
 func TestDNSMigrationPreservesOtherOverrides(t *testing.T) {
@@ -70,95 +69,6 @@ func TestDNSAutoUsesAdaptersAndFallback(t *testing.T) {
 	}
 	if doc["log-level"] != "warning" {
 		t.Fatal("unrelated override lost")
-	}
-}
-
-func TestDNSWifiModeUsesWifiAdapter(t *testing.T) {
-	snap := fixture()
-	snap.Adapters[0].DNS = []string{"192.168.30.1"}
-	snap.Adapters[1].DNS = []string{"192.168.43.1"}
-	scheme := DesktopScheme{Mode: "wifi", WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
-	d := defaultDNSSettings()
-	d.Enabled = true
-	raw, err := settingsProfileOverrides(AppSettings{DNS: &d}, scheme, snap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err = yaml.Unmarshal([]byte(raw), &doc); err != nil {
-		t.Fatal(err)
-	}
-	dns := doc["dns"].(map[string]any)
-	wifiBind := "#" + proxyBindInterfaceName("wifi", "WLAN")
-	for _, key := range []string{"direct-nameserver", "proxy-server-nameserver"} {
-		servers := stringSlice(dns[key])
-		if len(servers) != 1 || servers[0] != "192.168.43.1"+wifiBind {
-			t.Fatalf("wifi mode %s = %v", key, servers)
-		}
-	}
-	if strings.Contains(raw, "192.168.30.1") {
-		t.Fatalf("wifi mode used the wired DNS: %s", raw)
-	}
-}
-
-func TestWifiModeCompanyDNSUsesWifiAdapter(t *testing.T) {
-	snap := fixture()
-	snap.Adapters[0].DNS = []string{"192.168.30.1"}
-	snap.Adapters[1].DNS = []string{"fe80::1", "127.0.0.1", "192.168.43.1"}
-	scheme := DesktopScheme{WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
-	base := ProfileOptions{Wifi: "WLAN", Wired: "Ethernet", CompanyDNS: "192.168.30.1"}
-	options, err := profileOptionsForMode(AppSettings{}, scheme, snap, base, "wifi")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if options.CompanyDNS != "192.168.43.1" {
-		t.Fatalf("wifi mode CompanyDNS = %s", options.CompanyDNS)
-	}
-	out, _, err := TransformProfile([]byte(sampleProfile), options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(out), "192.168.43.1#DIRECT") || strings.Contains(string(out), "192.168.30.1") {
-		t.Fatalf("wifi mode nameserver-policy uses wrong DNS:\n%s", out)
-	}
-	split, err := profileOptionsForMode(AppSettings{}, scheme, snap, base, "split")
-	if err != nil || split.CompanyDNS != "192.168.30.1" {
-		t.Fatalf("split mode CompanyDNS changed: %s %v", split.CompanyDNS, err)
-	}
-}
-
-func TestWifiModeCompanyDNSRequiresWifiDNS(t *testing.T) {
-	scheme := DesktopScheme{WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
-	base := ProfileOptions{Wifi: "WLAN", Wired: "Ethernet", CompanyDNS: "192.168.30.1"}
-	cases := map[string]func(*network.Snapshot){
-		"no DNS":       func(s *network.Snapshot) { s.Adapters[1].DNS = nil },
-		"only invalid": func(s *network.Snapshot) { s.Adapters[1].DNS = []string{"0.0.0.0", "::1"} },
-		"adapter down": func(s *network.Snapshot) { s.Adapters[1].DNS = []string{"192.168.43.1"}; s.Adapters[1].Up = false },
-		"missing":      func(s *network.Snapshot) { s.Adapters = s.Adapters[:1] },
-	}
-	for name, mutate := range cases {
-		t.Run(name, func(t *testing.T) {
-			snap := fixture()
-			snap.Adapters[0].DNS = []string{"192.168.30.1"}
-			mutate(&snap)
-			if _, err := profileOptionsForMode(AppSettings{}, scheme, snap, base, "wifi"); err == nil {
-				t.Fatal("wifi mode silently fell back to the wired DNS")
-			}
-		})
-	}
-}
-
-func TestDirectWifiModeDoesNotRequireLineDNS(t *testing.T) {
-	scheme := DesktopScheme{WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
-	snap := fixture()
-	snap.Adapters[1].DNS = nil
-	settings := AppSettings{DNS: &DNSSettings{Enabled: true, DirectAuto: true, NodeAuto: true}}
-	options, err := profileOptionsForMode(settings, scheme, snap, ProfileOptions{Wifi: "WLAN", CompanyDNS: "192.168.30.1", DirectOnly: true}, "wifi")
-	if err != nil {
-		t.Fatalf("direct wifi mode required unusable DNS: %v", err)
-	}
-	if options.CompanyDNS != "192.168.30.1" {
-		t.Fatalf("direct wifi mode replaced the stored fallback DNS: %s", options.CompanyDNS)
 	}
 }
 
@@ -236,39 +146,6 @@ func TestParseDNSServersRejectsInvalidEndpoints(t *testing.T) {
 		if got, err := parseDNSServers(value); err == nil {
 			t.Fatalf("invalid endpoint accepted: %q -> %v", value, got)
 		}
-	}
-}
-
-func TestDNSOverridesBindEndpointServersToLine(t *testing.T) {
-	snap := fixture()
-	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
-	d := defaultDNSSettings()
-	d.Enabled = true
-	d.DirectAuto = false
-	d.NodeAuto = false
-	d.DirectServers = "https://doh.example/dns-query?ct=application/dns-message\ntls://dot.example:853"
-	d.NodeServers = "tcp://1.1.1.1:53"
-	raw, err := settingsProfileOverrides(AppSettings{DNS: &d}, scheme, snap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc map[string]any
-	if err = yaml.Unmarshal([]byte(raw), &doc); err != nil {
-		t.Fatal(err)
-	}
-	dns := doc["dns"].(map[string]any)
-	direct := stringSlice(dns["direct-nameserver"])
-	wantDirect := []string{
-		"https://doh.example/dns-query?ct=application/dns-message#DIRECT",
-		"tls://dot.example:853#DIRECT",
-	}
-	if strings.Join(direct, "|") != strings.Join(wantDirect, "|") {
-		t.Fatalf("direct-nameserver = %v", direct)
-	}
-	node := stringSlice(dns["proxy-server-nameserver"])
-	wantNode := "tcp://1.1.1.1:53#" + proxyBindInterfaceName("wifi", "WLAN")
-	if len(node) != 1 || node[0] != wantNode {
-		t.Fatalf("proxy-server-nameserver = %v", node)
 	}
 }
 
@@ -352,74 +229,3 @@ func TestDNSMigrationIgnoresEndpointOverrides(t *testing.T) {
 	}
 }
 
-func TestWifiModeStripsWiredPublicRuleExclusionsButKeepsVPNAndPrivate(t *testing.T) {
-	snapshot := network.Snapshot{
-		Adapters: []network.Adapter{
-			{ID: "wired", Name: "Ethernet", Kind: "Ethernet", Up: false},
-			{ID: "wifi", Name: "WLAN", Kind: "Wi-Fi", Up: true, DNS: []string{"192.168.0.1"}},
-			{ID: "vpn", Name: "OpenVPN", Kind: "Virtual", Tunnel: true, Up: true},
-		},
-	}
-	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
-	base := ProfileOptions{
-		Wired:      "Ethernet",
-		Wifi:       "WLAN",
-		CompanyDNS: "192.168.30.1",
-		Exclusions: "198.51.100.0/24\n192.0.2.0/24\n10.80.0.0/16\n192.168.30.0/24\n100.66.1.0/24",
-		RouteRules: []RouteRule{
-			{ID: "wired-pub", Match: "198.51.100.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
-			{ID: "wired-pub-2", Match: "192.0.2.0/24", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
-			{ID: "wired-priv", Match: "192.168.0.0/16", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
-			{ID: "vpn-rule", Match: "10.80.0.0/16", Kind: "ip", TargetID: "vpn", TargetName: "OpenVPN", Enabled: true},
-			{ID: "vpn-pub", Match: "203.0.113.44/32", Kind: "ip", TargetID: "vpn", TargetName: "OpenVPN", Enabled: true},
-		},
-		RulePrefixes: []string{"198.51.100.0/24", "192.0.2.0/24", "10.80.0.0/16", "203.0.113.44/32"},
-	}
-	got, err := profileOptionsForMode(AppSettings{}, scheme, snapshot, base, "wifi")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(got.Exclusions, "198.51.100.0/24") || strings.Contains(got.Exclusions, "192.0.2.0/24") {
-		t.Fatalf("wired public exclusions leaked into wifi mode: %q", got.Exclusions)
-	}
-	for _, keep := range []string{"10.80.0.0/16", "192.168.30.0/24", "100.66.1.0/24"} {
-		if !strings.Contains(got.Exclusions, keep) {
-			t.Fatalf("private/VPN exclusion %s was dropped in wifi mode: %q", keep, got.Exclusions)
-		}
-	}
-	if containsString(got.RulePrefixes, "198.51.100.0/24") || containsString(got.RulePrefixes, "192.0.2.0/24") {
-		t.Fatalf("wired public rule prefixes leaked into wifi mode: %v", got.RulePrefixes)
-	}
-	if !containsString(got.RulePrefixes, "203.0.113.44/32") || !containsString(got.RulePrefixes, "10.80.0.0/16") {
-		t.Fatalf("VPN rule prefixes were dropped in wifi mode: %v", got.RulePrefixes)
-	}
-	if len(got.RouteRules) != 2 || got.RouteRules[0].ID != "vpn-rule" || got.RouteRules[1].ID != "vpn-pub" {
-		t.Fatalf("unexpected wifi route rules: %+v", got.RouteRules)
-	}
-}
-
-func TestProfileOptionsIncludeLineProbeExclusions(t *testing.T) {
-	snapshot := fixture()
-	scheme := DesktopScheme{WiredID: "wired", WifiID: "wifi", Mode: "split"}
-	got, err := profileOptionsForMode(AppSettings{
-		LineProbeTargets: []string{"119.29.29.29:443", "223.5.5.5:443"},
-	}, scheme, snapshot, ProfileOptions{}, "split")
-	if err != nil {
-		t.Fatalf("profileOptionsForMode error: %v", err)
-	}
-	for _, want := range []string{"119.29.29.29/32", "223.5.5.5/32"} {
-		if !strings.Contains(got.Exclusions, want) {
-			t.Fatalf("expected probe target %s in Exclusions, got %q", want, got.Exclusions)
-		}
-	}
-	disabled, err := profileOptionsForMode(AppSettings{
-		LineProbeDisabled: true,
-		LineProbeTargets:  []string{"119.29.29.29:443"},
-	}, scheme, snapshot, ProfileOptions{}, "split")
-	if err != nil {
-		t.Fatalf("profileOptionsForMode disabled error: %v", err)
-	}
-	if strings.Contains(disabled.Exclusions, "119.29.29.29/32") {
-		t.Fatalf("disabled probe target leaked into Exclusions: %q", disabled.Exclusions)
-	}
-}

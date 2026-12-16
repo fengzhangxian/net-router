@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
+	"time"
 
 	"net-router/internal/gateway"
 	"net-router/internal/logging"
@@ -94,7 +96,14 @@ func isGatewayShuttingDown(dataRoot string) bool {
 	return v
 }
 
+var activeGatewayStatsTestHook func(dataRoot string) (gateway.Stats, bool)
+
 func activeGatewayStats(dataRoot string) gateway.Stats {
+	if activeGatewayStatsTestHook != nil {
+		if st, ok := activeGatewayStatsTestHook(dataRoot); ok {
+			return st
+		}
+	}
 	key := gatewayRuntimeKey(dataRoot)
 	gatewayRuntimes.Lock()
 	eng := gatewayRuntimes.items[key]
@@ -454,9 +463,11 @@ func buildGatewayPolicySnapshot(
 		proxyTUNBinding = resolveGatewayProxyTUN(dataRoot, snapshot, settings)
 	}
 
-	// 4. Anti-loop sets: self PID, live upstream proxy PID, open-source proxy executables, generic VPN daemons.
+	// 4. Anti-loop sets: self PID, live upstream proxy PID, generically detected
+	//    local SOCKS5/HTTP proxy listeners, and user-configured proxy executables.
+	//    Zero built-in vendor process lists are hardcoded.
 	upstreamPIDs := make(map[uint32]bool)
-	exemptProxyProcs := knownGatewayProxyExeSet(settings)
+	exemptProxyProcs := userConfiguredProxyExeSet(settings)
 	addProxyExe := func(name string) {
 		base := strings.ToLower(strings.TrimSpace(filepath.Base(name)))
 		if base != "" && base != "." {
@@ -470,15 +481,16 @@ func buildGatewayPolicySnapshot(
 			addProxyExe(proc.Name)
 		}
 	}
-
-	vpnProcs := map[string]bool{
-		"openvpn.exe":          true,
-		"openvpnserv.exe":      true,
-		"openvpnserv2.exe":     true,
-		"wireguard.exe":        true,
-		"tailscaled.exe":       true,
-		"zerotier-one_x64.exe": true,
+	if !testing.Testing() {
+		for _, ln := range discoverCachedLocalProxyListeners() {
+			if ln.PID > 0 {
+				upstreamPIDs[ln.PID] = true
+			}
+			addProxyExe(ln.ProcessName)
+		}
 	}
+
+	vpnProcs := map[string]bool{}
 
 	// 5. Program rules (supporting default proxy, direct NIC, or pinned VPN/secondary Proxy TUN).
 	progRules := make([]gateway.ProgramRule, 0, len(policy.Programs))
@@ -726,10 +738,28 @@ func syncGatewayRuntime(
 	return eng.Stats(), nil
 }
 
-func isKnownCorporateVPNAdapter(ad network.Adapter) bool {
-	haystack := strings.ToLower(ad.Name + " " + ad.Description)
-	for _, token := range []string{"openvpn", "wireguard", "nodebabylink", "tailscale", "zerotier", "anyconnect", "fortinet", "globalprotect", "sangfor", "easyconnect"} {
-		if strings.Contains(haystack, token) {
+// adapterPushesPrivateSubnets reports whether a tunnel adapter installs
+// non-default RFC1918/CGNAT split subnets (characteristic of corporate/mesh VPN
+// tunnels rather than proxy TUNs) purely from routing table topology.
+func adapterPushesPrivateSubnets(snapshot network.Snapshot, adapterID string) bool {
+	if strings.TrimSpace(adapterID) == "" {
+		return false
+	}
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	for _, r := range snapshot.Routes {
+		if !strings.EqualFold(r.InterfaceID, adapterID) {
+			continue
+		}
+		p, err := netip.ParsePrefix(strings.TrimSpace(r.Prefix))
+		if err != nil || !p.Addr().Unmap().Is4() {
+			continue
+		}
+		bits := p.Bits()
+		if bits <= 1 || bits >= 31 {
+			continue
+		}
+		addr := p.Addr().Unmap()
+		if addr.IsPrivate() || cgnat.Contains(addr) {
 			return true
 		}
 	}
@@ -737,8 +767,9 @@ func isKnownCorporateVPNAdapter(ad network.Adapter) bool {
 }
 
 // isCandidateProxyTUN reports whether an external tunnel adapter looks like a
-// third-party proxy client TUN (Fake-IP range OR non-VPN /29../32 point-to-point
-// TUN holding a default route), excluding Net Router's own gateway WinTUN.
+// third-party proxy client TUN (explicitly configured, Fake-IP range, OR
+// /29../32 point-to-point TUN holding a default route without private split
+// subnets), excluding Net Router's own gateway WinTUN.
 func isCandidateProxyTUN(dataRoot string, snapshot network.Snapshot, settings AppSettings, ad network.Adapter) bool {
 	if isAnyNetRouterGatewayAdapter(ad) || !adapterIsTunnel(ad) {
 		return false
@@ -752,7 +783,7 @@ func isCandidateProxyTUN(dataRoot string, snapshot network.Snapshot, settings Ap
 	if adapterUsesFakeIP(ad, ranges) {
 		return true
 	}
-	if isKnownCorporateVPNAdapter(ad) {
+	if adapterPushesPrivateSubnets(snapshot, ad.ID) {
 		return false
 	}
 	return adapterHoldsDefaultIPv4Route(snapshot, ad.ID) && adapterHasPointToPointTUNPrefix(ad)
@@ -786,37 +817,38 @@ func listGatewayProxyTUNCandidates(dataRoot string, snapshot network.Snapshot, s
 	return out
 }
 
-// knownGatewayProxyExeSet builds the lowercase executable set used for generic
-// local proxy listener discovery and anti-loop exemption.
-func knownGatewayProxyExeSet(settings AppSettings) map[string]bool {
-	set := make(map[string]bool, 32)
+var localProxyListenerCache = struct {
+	mu    sync.Mutex
+	items []gateway.LocalProxyListener
+	at    time.Time
+}{}
+
+func discoverCachedLocalProxyListeners() []gateway.LocalProxyListener {
+	localProxyListenerCache.mu.Lock()
+	if !localProxyListenerCache.at.IsZero() && time.Since(localProxyListenerCache.at) < 5*time.Second {
+		out := append([]gateway.LocalProxyListener(nil), localProxyListenerCache.items...)
+		localProxyListenerCache.mu.Unlock()
+		return out
+	}
+	localProxyListenerCache.mu.Unlock()
+
+	found := gateway.DiscoverLocalProxyListeners(nil)
+	localProxyListenerCache.mu.Lock()
+	localProxyListenerCache.items = append([]gateway.LocalProxyListener(nil), found...)
+	localProxyListenerCache.at = time.Now()
+	localProxyListenerCache.mu.Unlock()
+	return found
+}
+
+// userConfiguredProxyExeSet builds the lowercase executable set strictly from
+// user-configured anti-loop settings (zero built-in proxy client lists).
+func userConfiguredProxyExeSet(settings AppSettings) map[string]bool {
+	set := make(map[string]bool, 4)
 	add := func(name string) {
 		base := strings.ToLower(strings.TrimSpace(filepath.Base(name)))
 		if base != "" && base != "." {
 			set[base] = true
 		}
-	}
-	for _, spec := range OpenSourceProxyCatalog {
-		for _, exe := range spec.WindowsExeNames {
-			add(exe)
-		}
-	}
-	for _, coreExe := range []string{
-		"flclashcore.exe",
-		"mihomo.exe",
-		"mihomo-alpha.exe",
-		"clash-meta.exe",
-		"clash.exe",
-		"clash-rs.exe",
-		"verge-mihomo.exe",
-		"clash-verge-service.exe",
-		"sing-box.exe",
-		"xray.exe",
-		"v2ray.exe",
-		"hiddifycli.exe",
-		"nekobox_core.exe",
-	} {
-		add(coreExe)
 	}
 	for _, extra := range strings.FieldsFunc(settings.ProxyExecutableName, func(r rune) bool {
 		return r == ',' || r == ';' || r == '\n'
@@ -824,7 +856,6 @@ func knownGatewayProxyExeSet(settings AppSettings) map[string]bool {
 		add(extra)
 	}
 	add(settings.ProxyExecutablePath)
-	add(settings.FlClashExePath)
 	return set
 }
 
@@ -849,7 +880,7 @@ func resolveGatewayProxyTUN(dataRoot string, snapshot network.Snapshot, settings
 		}
 	}
 	for _, ad := range snapshot.Adapters {
-		if !ad.Up || isAnyNetRouterGatewayAdapter(ad) || !adapterIsTunnel(ad) || isKnownCorporateVPNAdapter(ad) {
+		if !ad.Up || isAnyNetRouterGatewayAdapter(ad) || !adapterIsTunnel(ad) || adapterPushesPrivateSubnets(snapshot, ad.ID) {
 			continue
 		}
 		if !adapterHoldsDefaultIPv4Route(snapshot, ad.ID) || !adapterHasPointToPointTUNPrefix(ad) {

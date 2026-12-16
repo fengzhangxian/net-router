@@ -2,14 +2,12 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -111,27 +109,15 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 			add("扩展备用网卡", "info", fmt.Sprintf("共 %d 块（%d 块已联网，%d 块待机）", extraTotal, extraOnline, extraTotal-extraOnline))
 		}
 	}
-	// Run independent network-I/O probes (adapter DNS lookups + proxy controller
-	// /configs) concurrently while local routing/IPv6 checks run synchronously,
-	// then append items in the exact deterministic order.
 	var (
-		probeWG       sync.WaitGroup
-		dnsReport     DiagnosticReport
-		ctrlConfig    map[string]json.RawMessage
-		controllerErr error
+		probeWG   sync.WaitGroup
+		dnsReport DiagnosticReport
 	)
 	probeWG.Add(1)
 	go func() {
 		defer probeWG.Done()
 		checkDNS(&dnsReport, snapshot, resolvedScheme, settings)
 	}()
-	if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
-		probeWG.Add(1)
-		go func() {
-			defer probeWG.Done()
-			_, ctrlConfig, controllerErr = controllerConfig(dataRoot)
-		}()
-	}
 
 	checkIPv6(&report, dataRoot, snapshot, resolvedScheme, settings)
 	var managedRoutesReport DiagnosticReport
@@ -146,7 +132,7 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	report.Items = append(report.Items, managedRoutesReport.Items...)
 	if settings.ProxyCoreDisabled {
 		add("透明网关", "ok", "已关闭（纯路由模式）")
-	} else if settings.GatewayEnabled {
+	} else {
 		if eng := activeGatewayEngine(dataRoot); eng != nil && eng.Running() {
 			st := eng.Stats()
 			detail := fmt.Sprintf("运行中 · 上游 %s · NRPT %t · 活动会话 TCP=%d UDP=%d",
@@ -155,19 +141,9 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 		} else {
 			add("透明网关", "warn", "已开启但当前未运行，请确认已以管理员权限运行并应用方案")
 		}
-	} else {
-		if controllerErr != nil {
-			add("代理内核控制器", "warn", controllerErr.Error())
-		} else {
-			add("代理内核控制器", "ok", "控制器可访问")
-		}
-		checkFakeIPFromConfig(&report, ctrlConfig, controllerErr)
 	}
 	for _, conflict := range conflicts {
 		add("VPN / TUN 冲突", conflict.Severity, conflict.Adapter+"："+conflict.Detail)
-	}
-	if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
-		add("TUN MTU", "info", fmt.Sprintf("配置 MTU=%s，栈=%s；请结合下方路径 MTU 探测判断是否过大", tunMTUText(settings), tunStackText(settings)))
 	}
 	return report
 }
@@ -540,118 +516,6 @@ func probePathMTU(ctx context.Context, host string, min, max int, probe func(con
 	return best, nil
 }
 
-func controllerConfig(dataRoot string) (flClashController, map[string]json.RawMessage, error) {
-	controller, err := configuredFlClashController(dataRoot)
-	if err != nil {
-		return controller, nil, err
-	}
-	config := map[string]json.RawMessage{}
-	err = getFlClashControllerJSON(newFlClashHTTPClient(4*time.Second), controller, "/configs", &config)
-	return controller, config, err
-}
-
-func checkFakeIP(report *DiagnosticReport, dataRoot string) {
-	_, config, err := controllerConfig(dataRoot)
-	checkFakeIPFromConfig(report, config, err)
-}
-
-func checkFakeIPFromConfig(report *DiagnosticReport, config map[string]json.RawMessage, err error) {
-	item := DiagnosticItem{Name: "fake-ip", Status: "info", Detail: "控制器未提供可确认的运行时 DNS 模式；无法判断 fake-ip 状态"}
-	if err != nil {
-		item.Detail = "控制器不可访问，无法验证 fake-ip：" + err.Error()
-	} else if raw, ok := config["dns"]; ok {
-		var dns struct {
-			EnhancedMode string `json:"enhanced-mode"`
-		}
-		if json.Unmarshal(raw, &dns) == nil && dns.EnhancedMode != "" {
-			item.Detail = "控制器报告 DNS 模式：" + dns.EnhancedMode
-			if dns.EnhancedMode == "redir-host" {
-				item.Status = "ok"
-				item.Detail = "控制器报告 DNS 模式：redir-host（真实 IP 模式，避免私网/VPN 域名被 fake-ip 劫持）"
-			} else if dns.EnhancedMode == "fake-ip" {
-				item.Status = "ok"
-			}
-		}
-	}
-	report.Items = append(report.Items, item)
-}
-
-func proxyProbeConfig(dataRoot string) (*url.URL, error) {
-	_, config, err := controllerConfig(dataRoot)
-	if err != nil {
-		return nil, err
-	}
-	var port int
-	if err := json.Unmarshal(config["mixed-port"], &port); err != nil || port <= 0 || port > 65535 {
-		return nil, fmt.Errorf("控制器未提供有效 mixed-port，无法验证显式代理测速")
-	}
-	return &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}, nil
-}
-
-func probeProxyDelay(dataRoot string) DiagnosticItem {
-	item := DiagnosticItem{Name: "代理延迟", Status: "info"}
-	controller, err := configuredFlClashController(dataRoot)
-	if err != nil {
-		item.Detail = err.Error()
-		return item
-	}
-	settings, err := (AppSettingsStore{Root: dataRoot}).Load()
-	if err != nil {
-		item.Detail = err.Error()
-		return item
-	}
-	// A saved default group wins when the runtime still has it; otherwise use
-	// the first group the runtime declares, so the probe keeps a target instead
-	// of asking the controller for a group that no longer exists.
-	groups := loadProxyGroups(dataRoot)
-	group := strings.TrimSpace(settings.DefaultProxyGroup)
-	if !runtimeHasProxyGroup(dataRoot, group) {
-		group = ""
-	}
-	if group == "" && len(groups) > 0 {
-		group = groups[0]
-	}
-	if group == "" {
-		item.Detail = "运行配置中没有可用的代理组，无法指定延迟测试目标"
-		return item
-	}
-	path := "/proxies/" + url.PathEscape(group) + "/delay?timeout=4000&url=" + url.QueryEscape(diagnosticsDelayURL(settings))
-	var result struct {
-		Delay int `json:"delay"`
-	}
-	if err := getFlClashControllerJSON(newFlClashHTTPClient(5*time.Second), controller, path, &result); err != nil {
-		item.Status, item.Detail = "warn", err.Error()
-	} else if result.Delay <= 0 {
-		item.Status, item.Detail = "warn", "控制器未返回有效延迟"
-	} else {
-		item.Status, item.Detail = "ok", fmt.Sprintf("%s：%d ms（控制器测试 URL）", group, result.Delay)
-	}
-	return item
-}
-
-func tunMTUText(settings AppSettings) string {
-	if settings.TunMTU > 0 {
-		return strconv.Itoa(settings.TunMTU)
-	}
-	return "沿用源配置"
-}
-
-func tunStackText(settings AppSettings) string {
-	if settings.TunStack != "" {
-		return settings.TunStack
-	}
-	return "沿用源配置"
-}
-
-func controllerReachableInReport(report DiagnosticReport) bool {
-	for _, item := range report.Items {
-		if item.Name == "代理内核控制器" || item.Name == "FlClash 控制器" {
-			return item.Status == "ok"
-		}
-	}
-	return false
-}
-
 func (a *App) runNetworkDiagnostics() {
 	if a.diagnosticRunning {
 		return
@@ -666,13 +530,6 @@ func (a *App) runNetworkDiagnostics() {
 			report.Items = append(report.Items, DiagnosticItem{Name: "网络快照", Status: "error", Detail: snapshotErr.Error()})
 		} else {
 			report = RunNetworkDiagnostics(a.engine.Store.Root, scheme, settings, snapshot)
-			if !settings.ProxyCoreDisabled && !settings.GatewayEnabled {
-				if controllerReachableInReport(report) {
-					report.Items = append(report.Items, probeProxyDelay(a.engine.Store.Root))
-				} else {
-					report.Items = append(report.Items, DiagnosticItem{Name: "代理延迟", Status: "info", Detail: "控制器不可访问，已跳过代理延迟测试"})
-				}
-			}
 		}
 		finish := func() {
 			a.diagnosticReport = report
@@ -707,30 +564,18 @@ func (a *App) runSpeedProbe() {
 		settings, _ := a.appSettingsStore.Load()
 		direct := ProbeDownload(ctx, target, 5*1024*1024)
 		var proxy SpeedProbe
-		includeProxy := !settings.ProxyCoreDisabled
-		if includeProxy && settings.GatewayEnabled {
+		includeProxy := false
+		if !settings.ProxyCoreDisabled {
 			rawUpstream := strings.TrimSpace(settings.GatewayUpstreamProxy)
-			if rawUpstream == "" {
-				includeProxy = false
-			} else {
+			if rawUpstream != "" {
 				proxyURLStr := rawUpstream
 				if !strings.Contains(proxyURLStr, "://") {
 					proxyURLStr = "http://" + proxyURLStr
 				}
-				parsedURL, parseErr := url.Parse(proxyURLStr)
-				if parseErr != nil || parsedURL.Host == "" {
-					includeProxy = false
-				} else {
+				if parsedURL, parseErr := url.Parse(proxyURLStr); parseErr == nil && parsedURL.Host != "" {
+					includeProxy = true
 					proxy = probeDownloadWithProxy(ctx, target, 5*1024*1024, parsedURL)
 				}
-			}
-		} else if includeProxy {
-			proxyURL, proxyErr := proxyProbeConfig(a.engine.Store.Root)
-			proxy = SpeedProbe{URL: target}
-			if proxyErr != nil {
-				proxy.Error = proxyErr.Error()
-			} else {
-				proxy = probeDownloadWithProxy(ctx, target, 5*1024*1024, proxyURL)
 			}
 		}
 		finish := func() {

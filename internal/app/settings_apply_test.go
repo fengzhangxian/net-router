@@ -17,32 +17,6 @@ func TestApplyResultDoesNotReportSuccessForFailedRuntime(t *testing.T) {
 	}
 }
 
-func TestModeSpecificProfilesDoNotShareWirelessDNS(t *testing.T) {
-	snapshot := fixture()
-	snapshot.Adapters[0].DNS = []string{"192.168.30.1"}
-	snapshot.Adapters[1].DNS = []string{"192.168.43.1"}
-	d := defaultDNSSettings()
-	d.Enabled = true
-	settings := AppSettings{DNS: &d}
-	scheme := DesktopScheme{Mode: "split", WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
-	split, err := profileOptionsForMode(settings, scheme, snapshot, ProfileOptions{}, "split")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wired, err := profileOptionsForMode(settings, scheme, snapshot, ProfileOptions{}, "wired")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wifiBind := "#" + proxyBindInterfaceName("wifi", "WLAN")
-	if !strings.Contains(split.ProfileOverrides, wifiBind) || strings.Contains(wired.ProfileOverrides, wifiBind) {
-		t.Fatalf("split=%s wired=%s", split.ProfileOverrides, wired.ProfileOverrides)
-	}
-	snapshot.Adapters[1].Up = false
-	if _, err = profileOptionsForMode(settings, scheme, snapshot, ProfileOptions{}, "wired"); err != nil {
-		t.Fatal("wired fallback depends on offline WiFi", err)
-	}
-}
-
 func TestManagedDNSToleratesEmptyYAMLDocument(t *testing.T) {
 	snapshot := fixture()
 	snapshot.Adapters[0].DNS = []string{"192.168.30.1"}

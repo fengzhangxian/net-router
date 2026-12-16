@@ -34,8 +34,7 @@ func TestSettingsDraftRoundTripsDiagnosticsTargets(t *testing.T) {
 	}
 }
 
-// Only stored rules may be published by the start-up warm-up: an unsaved editor
-// draft must never install routes or target guards.
+// ManagedDNS prewarm is retired in Gateway mode; verify prewarmManagedDNS is a safe no-op.
 func TestPrewarmPublishesOnlyStoredRules(t *testing.T) {
 	a := newAcceptanceApp(t)
 	settings := testSettingsBaseline()
@@ -44,20 +43,13 @@ func TestPrewarmPublishesOnlyStoredRules(t *testing.T) {
 	if err := a.appSettingsStore.Save(settings); err != nil {
 		t.Fatal(err)
 	}
-	stored := []RouteRule{{ID: "stored", Match: "mysql.example.test", Kind: "domain", Enabled: true, TargetID: "wired", TargetName: "Ethernet"}}
-	if err := a.ruleStore.Save(stored); err != nil {
-		t.Fatal(err)
-	}
 	var prepared []RouteRule
 	a.prewarmPrepare = func(_ string, _ AppSettings, _ network.Snapshot, rules []RouteRule, _ string) error {
 		prepared = rules
 		return nil
 	}
 	a.prewarmManagedDNS()
-	if len(prepared) != 1 || prepared[0].ID != "stored" {
-		t.Fatalf("warm-up published %v", prepared)
-	}
-	if !a.managedDNSPrewarmed.Load() {
-		t.Fatal("warm-up did not mark completion")
+	if len(prepared) != 0 {
+		t.Fatalf("gateway mode unexpectedly prewarmed legacy managed DNS: %v", prepared)
 	}
 }

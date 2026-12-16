@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"net-router/internal/gateway"
 	"net-router/internal/network"
 
 	"github.com/egoist/mygo/ui"
@@ -321,7 +322,7 @@ func TestInterfaceTrafficTrackerAndEdgeFlowAttribution(t *testing.T) {
 	a := newAcceptanceApp(t)
 	a.snapshot.Adapters = append(a.snapshot.Adapters,
 		network.Adapter{
-			ID: "tun-proxy", Name: "FlClash", Kind: "Tunnel", Tunnel: true, Up: true,
+			ID: "tun-proxy", Name: "ProxyTUN", Kind: "Tunnel", Tunnel: true, Up: true,
 			Addresses: []string{"198.18.0.1/30"},
 		},
 		network.Adapter{
@@ -335,7 +336,11 @@ func TestInterfaceTrafficTrackerAndEdgeFlowAttribution(t *testing.T) {
 	a.routeRules = append(a.routeRules, RouteRule{
 		ID: "rr-ovpn-live", Match: "10.80.0.18", TargetID: "vpn-ovpn", TargetName: "OpenVPN Data Channel Offload", Enabled: true,
 	})
-	a.envProbe = ProxyEnvironmentProbe{ExecutablePath: `C:\FlClash.exe`, ControllerOK: true, ProbedAt: time.Now()}
+	prevHook := activeGatewayStatsTestHook
+	activeGatewayStatsTestHook = func(string) (gateway.Stats, bool) {
+		return gateway.Stats{Running: true, UpstreamProxy: "TUN:ProxyTUN"}, true
+	}
+	defer func() { activeGatewayStatsTestHook = prevHook }()
 
 	now := time.Now()
 	wiredID := a.snapshot.Adapters[0].ID
