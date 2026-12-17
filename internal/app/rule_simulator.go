@@ -55,11 +55,11 @@ func SimulateRouting(dataRoot string, scheme DesktopScheme, snapshot network.Sna
 	switch kind {
 	case "process", "程序":
 		if settings.ProxyCoreDisabled {
-			result.Matched = "未启用代理内核"
+			result.Matched = "未启用透明网关"
 			result.Line = "直连"
-			result.Note = "当前未启用本地代理内核联动（纯路由模式），进程分流不会生效；流量按 Windows 路由表直连。"
+			result.Note = "当前处于纯路由模式，进程分流不会生效；流量按系统路由表直连。"
 		} else {
-			simulateProcess(&result, dataRoot, input)
+			simulateProcess(&result, dataRoot, snapshot, input)
 		}
 	case "ip":
 		simulateIP(&result, dataRoot, scheme, snapshot, settings, input)
@@ -130,7 +130,7 @@ func simulationKind(input string) string {
 	return "domain"
 }
 
-func simulateProcess(result *SimulationResult, dataRoot, input string) {
+func simulateProcess(result *SimulationResult, dataRoot string, snapshot network.Snapshot, input string) {
 	policy, err := (RoutingPolicyStore{Root: dataRoot}).Load()
 	if err != nil {
 		result.Steps = append(result.Steps, "读取程序规则失败："+err.Error())
@@ -153,17 +153,24 @@ func simulateProcess(result *SimulationResult, dataRoot, input string) {
 			matchValue = program.Path
 		}
 		result.Matched = "PROCESS-" + map[bool]string{true: "PATH", false: "NAME"}[program.Path != ""] + "," + matchValue
-		if program.SHA256 != "" || program.Publisher != "" {
-			result.Note = "此处模拟路径匹配；哈希与签名身份在生成运行配置时校验。"
-		}
 		result.Line = "直连"
 		result.Adapter = "主线路"
 		if program.Mode == "proxy" {
-			result.Line = "代理内核"
+			result.Line = "代理"
 			result.ProxyGroup = program.ProxyGroup
 			result.Adapter = "无线线路"
-			if !runtimeHasProxyGroup(dataRoot, program.ProxyGroup) {
-				result.Note = "代理组 " + program.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
+		} else if strings.TrimSpace(program.TargetID) != "" || strings.TrimSpace(program.TargetName) != "" {
+			adapter, online := resolveRouteRuleAdapter(snapshot, RouteRule{
+				TargetID:   program.TargetID,
+				TargetName: program.TargetName,
+			})
+			if online {
+				result.Line = "直连"
+				result.Adapter = adapter.Name
+			} else {
+				result.Line = "目标离线"
+				result.Adapter = fallbackText(program.TargetName, program.TargetID)
+				result.Note = fmt.Sprintf("程序规则绑定的网卡/隧道 %s 当前未在线", result.Adapter)
 			}
 		}
 		return
@@ -231,7 +238,7 @@ func simulateDomain(result *SimulationResult, dataRoot string, scheme DesktopSch
 	// specific (aligned with gateway/decision.go).
 	if matchedDomainRule != nil && matchedDomainRule.Mode == "proxy" && (matchedRouteRule == nil || matchedDomainLen > matchedRouteLen) {
 		result.Matched = "DOMAIN-SUFFIX," + matchedDomainRule.Target
-		result.Line = "代理内核"
+		result.Line = "代理"
 		result.ProxyGroup = matchedDomainRule.ProxyGroup
 		if matchedRouteRule != nil {
 			result.DuplicateRule = fmt.Sprintf("同时存在「%s」访问规则，当前被更具体的代理规则覆盖", fallbackText(matchedRouteRule.TargetName, matchedRouteRule.TargetID))
@@ -362,11 +369,8 @@ func simulateIP(result *SimulationResult, dataRoot string, scheme DesktopScheme,
 		result.Matched = "IP-CIDR," + matchedDomainRule.Target
 		result.Line = "直连"
 		if matchedDomainRule.Mode == "proxy" {
-			result.Line = "代理内核"
+			result.Line = "代理"
 			result.ProxyGroup = matchedDomainRule.ProxyGroup
-			if !runtimeHasProxyGroup(dataRoot, matchedDomainRule.ProxyGroup) {
-				result.Note = "代理组 " + matchedDomainRule.ProxyGroup + " 不在当前运行配置中，生成时会回落到订阅默认"
-			}
 		}
 		return
 	}

@@ -3,8 +3,10 @@ package app
 import (
 	"fmt"
 	"net-router/internal/gateway"
+	"net/netip"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -556,5 +558,76 @@ func TestPagesLayoutAndTopologyAll4GatewayStates(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestModeCardStatusOceanSkinAndFailover verifies UI P1 #3:
+// switching to the "ocean" skin (where Accent == Blue) must never mislabel
+// healthy split/routing modes as "直连中", and split->wired failover or
+// gateway startup errors must report accurate badges.
+func TestModeCardStatusOceanSkinAndFailover(t *testing.T) {
+	defer applySkin(skinByID("nebula"))
+	applySkin(skinByID("ocean"))
+
+	a := acceptanceLayoutApp(t)
+	a.uiTheme = "ocean"
+	a.proxyCoreDisabled = false
+	a.gatewayEnabled = true
+	a.scheme = &DesktopScheme{Mode: "split", Enabled: true, WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
+
+	prevHook := activeGatewayStatsTestHook
+	defer func() { activeGatewayStatsTestHook = prevHook }()
+
+	// 1. Healthy split with active upstream -> "运行中" (not "直连中" under ocean skin)
+	activeGatewayStatsTestHook = func(string) (gateway.Stats, bool) {
+		return gateway.Stats{Running: true, UpstreamProxy: "127.0.0.1:7890"}, true
+	}
+	a.effectiveMode = "split"
+	if mode, badge, _ := a.modeCardStatus(); mode != "智能分流" || badge != "运行中" {
+		t.Fatalf("ocean healthy split = (%q, %q), want (智能分流, 运行中)", mode, badge)
+	}
+
+	// 2. Split failed over to wired -> "已切回"
+	a.effectiveMode = "wired"
+	if mode, badge, _ := a.modeCardStatus(); mode != "智能分流" || badge != "已切回" {
+		t.Fatalf("split->wired failover = (%q, %q), want (智能分流, 已切回)", mode, badge)
+	}
+
+	// 3. Gateway startup error -> "异常"
+	activeGatewayStatsTestHook = func(string) (gateway.Stats, bool) {
+		return gateway.Stats{Running: false, LastError: "wintun init failed"}, true
+	}
+	if mode, badge, _ := a.modeCardStatus(); mode != "透明网关异常" || badge != "异常" {
+		t.Fatalf("gateway fault = (%q, %q), want (透明网关异常, 异常)", mode, badge)
+	}
+
+	// 4. Intentional wired mode -> "直连中"
+	a.scheme.Mode = "wired"
+	a.effectiveMode = "wired"
+	if mode, badge, _ := a.modeCardStatus(); mode != "主线路直连" || badge != "直连中" {
+		t.Fatalf("intentional wired = (%q, %q), want (主线路直连, 直连中)", mode, badge)
+	}
+}
+
+// TestNetMonitorNoHorizontalOverflowAcrossSizes verifies UI P0 #2:
+// Network Monitor must stay within window width with zero horizontal overflow
+// across compact (800), mid (960, 1080), and desktop (1180, 1440) widths.
+func TestNetMonitorNoHorizontalOverflowAcrossSizes(t *testing.T) {
+	a := acceptanceLayoutApp(t)
+	a.page = pageMonitor
+	mon := a.ensureNetMonitor()
+	mon.ObserveConnection(1234, "TCP", netip.MustParseAddr("192.168.30.10"), 51000, netip.MustParseAddr("142.250.190.4"), 443, time.Now())
+	mon.ObserveDNS(1234, "www.google.com", []netip.Addr{netip.MustParseAddr("142.250.190.4")}, "DNS", time.Now())
+	mon.ObserveConnection(1234, "TCP", netip.MustParseAddr("192.168.30.10"), 51001, netip.MustParseAddr("142.250.190.4"), 443, time.Now())
+
+	widths := []struct{ W, H int }{{800, 560}, {960, 700}, {1080, 760}, {1180, 800}, {1440, 900}}
+	for _, sz := range widths {
+		for _, mode := range []int{netMonViewByProgram, netMonViewDetails} {
+			a.netMonUI.Tab = netMonTabLive
+			a.netMonUI.ViewMode = mode
+			tester := ui.NewTester(a.view, sz.W, sz.H)
+			nodes := readLayoutNodes(t, tester)
+			assertNoHorizontalOverflow(t, nodes, sz.W)
+		}
 	}
 }

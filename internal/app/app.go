@@ -924,6 +924,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	a.proxyCoreDisabled = settings.ProxyCoreDisabled
 	a.gatewayEnabled = settings.GatewayEnabled
 	a.gatewayUpstreamProxy = settings.GatewayUpstreamProxy
+	a.topo.DrawerUpstreamInput = settings.GatewayUpstreamProxy
 	if a.tray != nil && a.trayMenuProxyDisabled != a.proxyCoreDisabled {
 		a.syncStartupMenu()
 	}
@@ -1968,16 +1969,15 @@ func (a *App) cachedProxyTunnel() ProxyTunnelResolution {
 	if a.proxyCoreDisabled {
 		return ProxyTunnelResolution{State: ProxyTunnelUnknown}
 	}
-	if a.proxyTunnelCacheKey != "" &&
+	snapKey := strconv.FormatUint(a.snapshotCacheKey(), 16)
+	if a.proxyTunnelCacheKey == snapKey &&
 		a.proxyTunnelCacheAdapters == len(a.snapshot.Adapters) &&
-		a.proxyTunnelCacheRefresh == a.lastRefresh &&
 		a.proxyTunnelCacheIface == a.appSettings.ProxyTunnelInterface &&
-		stringSlicesEqual(a.proxyTunnelCacheFakeIPs, a.appSettings.FakeIPRanges) &&
-		time.Since(a.proxyTunnelCacheAt) < 500*time.Millisecond {
+		stringSlicesEqual(a.proxyTunnelCacheFakeIPs, a.appSettings.FakeIPRanges) {
 		return a.proxyTunnelCache
 	}
 	resolved := ResolveProxyTunnel(a.engine.Store.Root, a.snapshot, a.appSettings)
-	a.proxyTunnelCacheKey = "ok"
+	a.proxyTunnelCacheKey = snapKey
 	a.proxyTunnelCacheAdapters = len(a.snapshot.Adapters)
 	a.proxyTunnelCacheRefresh = a.lastRefresh
 	a.proxyTunnelCacheIface = a.appSettings.ProxyTunnelInterface
@@ -1992,8 +1992,7 @@ func (a *App) cachedProxyTUNCandidates() []network.Adapter {
 	if a.proxyTUNCandCacheValid &&
 		a.proxyTUNCandCacheSnapKey == snapKey &&
 		a.proxyTUNCandCacheIface == a.appSettings.ProxyTunnelInterface &&
-		stringSlicesEqual(a.proxyTUNCandCacheFakeIPs, a.appSettings.FakeIPRanges) &&
-		time.Since(a.proxyTUNCandCacheAt) < 500*time.Millisecond {
+		stringSlicesEqual(a.proxyTUNCandCacheFakeIPs, a.appSettings.FakeIPRanges) {
 		return a.proxyTUNCandCache
 	}
 	candidates := listGatewayProxyTUNCandidates(a.engine.Store.Root, a.snapshot, a.appSettings)
@@ -2264,6 +2263,7 @@ func (a *App) saveGatewayUpstreamProxy(raw string) {
 	}
 	a.appSettings.GatewayUpstreamProxy = saved.GatewayUpstreamProxy
 	a.gatewayUpstreamProxy = saved.GatewayUpstreamProxy
+	a.topo.DrawerUpstreamInput = saved.GatewayUpstreamProxy
 	a.customUpstreamInput = false
 	if a.settingsBaselineSet {
 		a.settingsBaseline.GatewayUpstreamProxy = saved.GatewayUpstreamProxy
@@ -3016,28 +3016,40 @@ func (a *App) startRouteWatch() {
 				nextProxyAttempt = time.Time{}
 				nextProxyListenerScan = time.Time{}
 			}
-			// Periodically refresh local SOCKS5/HTTP proxy listener discovery
-			// outside networkRunner so newly started proxy apps appear in
-			// Settings dropdowns without restarting Net Router.
-			if a.win != nil && now.After(nextProxyListenerScan) {
+			// Only probe local SOCKS5/HTTP listeners when the Settings page is
+			// actually visible (and reuse the shared cache) so we never spam local
+			// databases or dev services while idle/hidden in the tray.
+			if a.win != nil && !a.windowHidden.Load() && a.activePage.Load() == pageSettings && now.After(nextProxyListenerScan) {
 				nextProxyListenerScan = now.Add(15 * time.Second)
-				discovered := gateway.DiscoverLocalProxyListeners(nil)
-				a.postUI(func() {
-					if !localProxyListenersEqual(a.detectedProxyListeners, discovered) {
-						a.detectedProxyListeners = discovered
-					}
-				})
+				if preSettings, sErr := a.appSettingsStore.Load(); sErr == nil && !preSettings.ProxyCoreDisabled {
+					discovered := discoverCachedLocalProxyListeners()
+					a.postUI(func() {
+						if !localProxyListenersEqual(a.detectedProxyListeners, discovered) {
+							a.detectedProxyListeners = discovered
+						}
+					})
+				}
 			}
 			// Run slow ARP and upstream probes outside networkRunner so user
 			// actions and route updates are never stalled behind probe timeouts.
+			// On 10s gatewayOnly ticks, skip expensive Net.Snapshot() when not
+			// elevated or when no enabled scheme exists.
 			gatewayChanged := false
 			var preSnapshot network.Snapshot
 			var preSnapshotAt time.Time
-			if snap, snapErr := a.engine.Net.Snapshot(); snapErr == nil {
-				preSnapshot = snap
-				preSnapshotAt = time.Now()
-				if preSnapshot.Elevated {
-					if preScheme, schemeErr := a.schemeStore.Load(); schemeErr == nil && preScheme != nil && preScheme.Enabled {
+			needGatewayProbe := !gatewayOnly || woke
+			var preScheme *DesktopScheme
+			if isElevated() {
+				if loaded, schemeErr := a.schemeStore.Load(); schemeErr == nil && loaded != nil && loaded.Enabled {
+					preScheme = loaded
+					needGatewayProbe = true
+				}
+			}
+			if needGatewayProbe {
+				if snap, snapErr := a.engine.Net.Snapshot(); snapErr == nil {
+					preSnapshot = snap
+					preSnapshotAt = time.Now()
+					if preSnapshot.Elevated && preScheme != nil {
 						preSettings, _ := a.appSettingsStore.Load()
 						gatewayChanged = a.lineGateways.observe(now, preSnapshot, resolveSchemeAdapters(*preScheme, preSnapshot), preSettings)
 					}
@@ -3277,6 +3289,11 @@ func (a *App) startRouteWatch() {
 								a.networkRecovery.failFor(time.Now(), fingerprint, "恢复网络配置失败："+err.Error())
 							}
 						} else {
+							if settings.GatewayEnabled && !settings.ProxyCoreDisabled && snapshot.Elevated {
+								if eng := activeGatewayEngine(a.engine.Store.Root); eng != nil && eng.Running() && !eng.Stats().NRPTActive {
+									eng.RetryNRPT()
+								}
+							}
 							var repaired int
 							err = withHealthPublication(a.engine.Store.Root, snapshot, publicationState, validateHealthAdapterIdentities, func() error {
 								var repairErr error
@@ -3549,7 +3566,7 @@ func (a *App) detectCompanyDNS() string {
 func modeName(mode string) string {
 	switch mode {
 	case "wired":
-		return "主线路优先"
+		return "主线路直连"
 	case "wifi":
 		return "仅无线"
 	default:

@@ -101,12 +101,27 @@ type LocalProxyListener struct {
 	PID         uint32
 }
 
+type nonProxyPortKey struct {
+	port uint16
+	pid  uint32
+}
+
+var (
+	nonProxyPortCacheMu sync.Mutex
+	nonProxyPortCache   = make(map[nonProxyPortKey]time.Time, 32)
+)
+
+const nonProxyPortCacheTTL = 5 * time.Minute
+
 // DiscoverLocalProxyListeners inspects active local TCP listeners (optionally
 // filtered by knownProxyExeNames when non-empty) and probes each non-system
 // listening port purely by wire protocol (SOCKS5 / HTTP CONNECT handshake) so
 // any local proxy software is discovered generically without vendor lists.
+// Known non-proxy listeners keyed by (port, pid) are cached so databases and
+// local dev servers are not repeatedly probed.
 func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProxyListener {
-	snap := refreshTCPTableSnapshot(time.Now().UnixNano())
+	now := time.Now()
+	snap := refreshTCPTableSnapshot(now.UnixNano())
 	listenPorts := make(map[uint16]uint32, 32)
 	if snap != nil {
 		for port, pid := range snap.byListenPort {
@@ -127,9 +142,20 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 		port uint16
 		proc ProcessInfo
 	}
+	nonProxyPortCacheMu.Lock()
+	if len(nonProxyPortCache) > 256 {
+		for k, exp := range nonProxyPortCache {
+			if now.After(exp) {
+				delete(nonProxyPortCache, k)
+			}
+		}
+	}
 	var cands []cand
 	for port, pid := range listenPorts {
 		if port < 1024 || port > 49151 || pid <= 4 || pid == selfPID {
+			continue
+		}
+		if exp, ok := nonProxyPortCache[nonProxyPortKey{port: port, pid: pid}]; ok && now.Before(exp) {
 			continue
 		}
 		proc := resolveProcessInfo(pid)
@@ -142,6 +168,7 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 		}
 		cands = append(cands, cand{port: port, proc: proc})
 	}
+	nonProxyPortCacheMu.Unlock()
 	if len(cands) == 0 {
 		return nil
 	}
@@ -159,6 +186,9 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(c.port)))
 			proto := probeLocalProxyProtocol(addr)
 			if proto == "" {
+				nonProxyPortCacheMu.Lock()
+				nonProxyPortCache[nonProxyPortKey{port: c.port, pid: c.proc.PID}] = time.Now().Add(nonProxyPortCacheTTL)
+				nonProxyPortCacheMu.Unlock()
 				return
 			}
 			results[i] = LocalProxyListener{

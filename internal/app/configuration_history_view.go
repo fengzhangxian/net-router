@@ -50,7 +50,7 @@ func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []setting
 			return
 		}
 		entries := a.configurationHistory.CachedList()
-		hasPendingRules := a.RulePendingChanges() > 0
+		hasPendingRules := a.topo.Draft.Dirty()
 		if len(entries) == 0 {
 			emptyState(c, "暂无历史快照", "")
 		}
@@ -70,7 +70,7 @@ func (a *App) configurationHistoryCardWithIssues(c *ui.Context, issues []setting
 			})
 		}
 		if hasPendingRules {
-			ui.Text(c, "请先处理规则草稿").TextColor(warning)
+			ui.Text(c, "请先在网络拓扑中应用或放弃未保存草稿").TextColor(warning)
 		}
 		if a.networkApplyPaused() {
 			ui.Text(c, "已恢复，待确认应用").TextColor(warning)

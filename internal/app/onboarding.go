@@ -135,7 +135,7 @@ func (a *App) openOnboardingWizard(manual bool) {
 		SilentStart:  a.silentStart,
 	}
 	if !manual {
-		// Fresh install always recommends pure universal routing (proxy optional).
+		// Fresh install defaults to pure universal routing (transparent gateway optional).
 		a.onboarding.UseProxy = false
 		a.onboarding.AutoApply = true
 	}
@@ -678,7 +678,12 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 		}
 	}
 	rowCard.Children(func() {
-		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+		w, _ := c.Size()
+		row := ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center)
+		if w > 0 && w < 920 {
+			row.Wrap()
+		}
+		row.Children(func() {
 			if total > 1 {
 				handle := dragGripHandle(c, "拖拽调整优先级", a.busy)
 				if !a.busy {
@@ -698,11 +703,11 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 			if found && strings.TrimSpace(ad.Description) != "" {
 				nameTip = name + "\n系统网卡：" + osName + "\n" + ad.Description
 			}
-			ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(160).Gap(4).Children(func() {
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Tooltip(nameTip).Children(func() {
-					ui.Text(c, name).FontSize(fontBody).Bold().SingleLine()
+					ui.Text(c, name).FontSize(fontBody).Bold().Shrink(1).MinWidth(0).SingleLine()
 					if name != osName {
-						ui.Text(c, "("+osName+")").FontSize(fontCaption).TextColor(muted).SingleLine()
+						ui.Text(c, "("+osName+")").FontSize(fontCaption).TextColor(muted).Shrink(1).MinWidth(0).SingleLine()
 					}
 					iconButtonState(c, iconEdit, "自定义网卡名称", a.busy).Width(24).Height(24).Label("自定义网卡名称 · " + name).OnClick(func() {
 						if a.renamingAdapterID == pref.ID {
@@ -782,17 +787,17 @@ func (a *App) onboardingNICRow(c *ui.Context, idx int, pref EgressPreference, to
 }
 
 func (a *App) onboardingStepModeBody(c *ui.Context) {
-	cardIcon(c, iconSliders, "选择适合你的工作模式", "Net Router 不修改外部代理软件配置，支持纯路由模式或高优先级透明网关分流。", func() {
+	cardIcon(c, iconSliders, "选择工作模式", "", func() {
 		a.onboardingModeOptionCard(
 			c,
 			!a.onboarding.UseProxy,
 			"通用网络路由",
-			"不依赖代理软件",
+			"默认 · 无需代理软件",
 			teal,
-			"专注管理本机多网卡主备优先级、故障自动切换、按域名/IP/网段指定出口以及与 VPN 共存。",
+			"管理多网卡主备优先级、故障自动切换、按域名/IP/网段指定出口及与 VPN 共存。",
 			func() { a.onboarding.UseProxy = false },
 		)
-		proxyHint := "推荐 · 允许代理软件保持 TUN 开启"
+		proxyHint := "支持与代理 TUN 共存"
 		proxyColor := blue
 		if len(a.detectedProxyListeners) > 0 || len(a.cachedProxyTUNCandidates()) > 0 {
 			proxyHint = "检测到本机代理 · 透明网关自动接管"
@@ -803,7 +808,7 @@ func (a *App) onboardingStepModeBody(c *ui.Context) {
 			"通用路由 + 高优先级透明网关分流",
 			proxyHint,
 			proxyColor,
-			"独立虚拟网卡与内置真实 IP DNS（NRPT）优先于代理 TUN 接管流量，按程序/域名/VPN 分流后将代理流量转给本机代理软件，无需修改代理配置。",
+			"独立虚拟网卡与真实 IP DNS（NRPT）优先接管流量，按程序/域名/VPN 分流后转给本机代理，无需修改代理配置。",
 			func() { a.onboarding.UseProxy = true },
 		)
 	})

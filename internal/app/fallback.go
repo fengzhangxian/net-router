@@ -624,7 +624,7 @@ func resolveEffectiveModeInMemory(resolved DesktopScheme, snapshot network.Snaps
 		return resolved.Mode, "未识别到代理隧道，保持当前模式"
 	}
 	if !controllerOK {
-		return "wired", "代理内核控制服务不可用"
+		return "wired", "代理服务不可用"
 	}
 	return resolved.Mode, wifiSplitFailoverReason
 }

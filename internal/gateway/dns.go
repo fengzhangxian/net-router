@@ -561,11 +561,14 @@ func (r *DNSResolver) HandleQuery(ctx context.Context, wire []byte, caller Proce
 	queryProxyDNS := func() ([]byte, error) {
 		var pResp []byte
 		var pErr error
-		if snap.UpstreamProxyAddr != "" {
+		if snap.UpstreamProxyAddr != "" && !r.isProxyDialBackedOff(snap.UpstreamProxyAddr) {
 			proxyServers := chooseProxyDNSServers(snap.ProxyDNSServers)
 			socksCtx, socksCancel := context.WithTimeout(resolveCtx, 3*time.Second)
 			pResp, pErr = r.queryViaSOCKS5TCP(socksCtx, snap.UpstreamProxyAddr, snap.ProxyUplinkNIC, proxyServers, wire)
 			socksCancel()
+			if errors.Is(pErr, errProxyDialFailed) {
+				r.markProxyDialBackedOff(snap.UpstreamProxyAddr, 5*time.Second)
+			}
 		}
 		if (pErr != nil || len(pResp) == 0) && snap.ProxyTUNAdapter.Valid() {
 			// Portless proxy fallback: query real-IP DoH directly bound to the
@@ -1074,6 +1077,21 @@ func exchangeBoundDoT(ctx context.Context, adapter AdapterBinding, endpoint stri
 	stopCancel()
 	defer tlsConn.Close()
 	return exchangeTCPDNSConn(ctx, tlsConn, wire)
+}
+
+func (r *DNSResolver) isProxyDialBackedOff(proxyAddr string) bool {
+	key := "proxy:" + strings.TrimSpace(proxyAddr)
+	r.deadMu.RLock()
+	until, ok := r.deadServers[key]
+	r.deadMu.RUnlock()
+	return ok && time.Now().Before(until)
+}
+
+func (r *DNSResolver) markProxyDialBackedOff(proxyAddr string, dur time.Duration) {
+	key := "proxy:" + strings.TrimSpace(proxyAddr)
+	r.deadMu.Lock()
+	r.deadServers[key] = time.Now().Add(dur)
+	r.deadMu.Unlock()
 }
 
 func (r *DNSResolver) queryViaSOCKS5TCP(ctx context.Context, proxyAddr string, uplink AdapterBinding, servers []string, wire []byte) ([]byte, error) {

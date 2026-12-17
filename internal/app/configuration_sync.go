@@ -84,8 +84,23 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 	if repair {
 		previousRoutes = loadProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes
 	}
-	prepareDomainRouteRetention(snapshot, rules, previousRoutes, ruleFakeRanges)
-	ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, rules, nil, RouteResolutionOptions{FakeIPRanges: ruleFakeRanges})
+	gatewayMode := settings.GatewayEnabled && !settings.ProxyCoreDisabled && snapshot.Elevated
+	rulesForOS := rules
+	if gatewayMode {
+		// In transparent-gateway mode, Gateway DNS (127.0.0.53) + IPDomainCache +
+		// WinTUN /1 route domain RouteRules dynamically with real IPs. Skipping OS
+		// DNS resolution and /32 route generation here eliminates startup Fake-IP
+		// pollution from external proxy TUNs and prevents stale /32 routes from
+		// bypassing Gateway SNI/process/domain precedence.
+		rulesForOS = make([]RouteRule, 0, len(rules))
+		for _, r := range rules {
+			if r.Kind != "domain" {
+				rulesForOS = append(rulesForOS, r)
+			}
+		}
+	}
+	prepareDomainRouteRetention(snapshot, rulesForOS, previousRoutes, ruleFakeRanges)
+	ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, rulesForOS, nil, RouteResolutionOptions{FakeIPRanges: ruleFakeRanges})
 	policy, err := (RoutingPolicyStore{Root: dataRoot}).Load()
 	if err != nil {
 		return ctx, fmt.Errorf("网络直连策略读取失败：%w", err)

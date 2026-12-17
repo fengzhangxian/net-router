@@ -164,21 +164,6 @@ func (a *App) renderApplyPlan(c *ui.Context) {
 		for _, guard := range plan.Guards {
 			ui.Text(c, fmt.Sprintf("保护 %s：%s %s", guard.Name, guard.Action, guard.Detail)).FontSize(fontSmall)
 		}
-		if !a.proxyCoreDisabled {
-			profileStatus := "未变化"
-			if plan.Profile.Changed {
-				profileStatus = "有更新"
-			}
-			if !plan.Profile.Available {
-				profileStatus = "本地无缓存"
-			}
-			profileTitle := "配置"
-			if plan.EffectiveMode == "wifi" {
-				profileTitle = "仅无线配置"
-			}
-			ui.Text(c, fmt.Sprintf("%s %s · 节点 %d · %s", profileTitle, plan.Profile.Runtime, plan.Profile.Nodes, profileStatus)).
-				FontSize(fontSmall).Tooltip("SHA-256：" + fallbackText(plan.Profile.SHA256, "无"))
-		}
 		for _, conflict := range plan.Conflicts {
 			secondaryPoint(c, iconWarning, "冲突 ["+conflict.Severity+"] "+conflict.Adapter+"："+conflict.Detail, warning)
 		}

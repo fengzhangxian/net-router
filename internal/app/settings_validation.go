@@ -299,6 +299,7 @@ func (a *App) settingsDraft() AppSettings {
 		draft.ProfileOverrides = base.ProfileOverrides
 		draft.AdditionalDirectExclusions = base.AdditionalDirectExclusions
 		draft.ProxyTunnelInterface = base.ProxyTunnelInterface
+		draft.GatewayUpstreamProxy = base.GatewayUpstreamProxy
 		draft.ProxyExecutablePath = base.ProxyExecutablePath
 		draft.ProxyExecutableName = base.ProxyExecutableName
 		draft.ProxyDataDirectory = base.ProxyDataDirectory
@@ -322,6 +323,7 @@ type settingsValidationCacheKey struct {
 	proxyDataDirectory         string
 	wiredDisplayName           string
 	wifiDisplayName            string
+	autoConnectWifi            bool
 	wifiAutoConnectSSID        string
 	controllerURL              string
 	defaultProxyGroup          string
@@ -500,6 +502,7 @@ func (a *App) settingsValidation() []settingsIssue {
 		proxyDataDirectory:         a.proxyDataDirectory,
 		wiredDisplayName:           a.wiredDisplayName,
 		wifiDisplayName:            a.wifiDisplayName,
+		autoConnectWifi:            a.autoConnectWifi,
 		wifiAutoConnectSSID:        a.wifiAutoConnectSSID,
 		controllerURL:              a.controllerURL,
 		defaultProxyGroup:          a.defaultProxyGroup,
@@ -549,7 +552,9 @@ func (a *App) settingsValidation() []settingsIssue {
 	}
 	checkName("wiredName", "主线路显示名称", a.wiredDisplayName)
 	checkName("wifiName", "备用线路显示名称", a.wifiDisplayName)
-	checkName("wifiSSID", "自动连接 SSID", a.wifiAutoConnectSSID)
+	if a.autoConnectWifi {
+		checkName("wifiSSID", "自动连接 SSID", a.wifiAutoConnectSSID)
+	}
 	if !a.proxyCoreDisabled {
 		if _, _, err := normalizeGatewayUpstreamProxy(a.gatewayUpstreamProxy); err != nil {
 			add("gatewayUpstreamProxy", "上游代理地址", err.Error())
@@ -712,7 +717,7 @@ func settingsInput(c *ui.Context, value *string, label, example string, width fl
 	if width > 0 {
 		column.Width(width)
 	} else {
-		column.Grow(1).MinWidth(100)
+		column.FillWidth().MinWidth(100)
 	}
 	var input ui.Element
 	column.Children(func() {
@@ -738,7 +743,7 @@ func settingsSelect(c *ui.Context, value *string, label string, options []string
 	if width > 0 {
 		column.Width(width)
 	} else {
-		column.Grow(1).MinWidth(100)
+		column.FillWidth().MinWidth(100)
 	}
 	var selectElement ui.Element
 	column.Children(func() {
@@ -783,6 +788,9 @@ func (a *App) settingsSummary(c *ui.Context, issues []settingsIssue) {
 		AlignItems(ui.Center).Cursor(ui.CursorPointer).
 		OnClick(func() {
 			a.settingsTab = targetTab
+			if offTab.Key == "proxyExecutableName" {
+				a.showCustomProxyParams = true
+			}
 			a.pageScroll.Y = 0
 		}).Children(func() {
 		ui.Icon(c, iconWarning).Size(14, 14).TextColor(danger).Shrink(0)

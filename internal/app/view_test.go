@@ -80,10 +80,13 @@ func TestApplyPlanPreviewShowsWifiRuntimeAndRouteCleanup(t *testing.T) {
 	tester := ui.NewTester(a.dualNetwork, 1180, 820)
 	tester.Frame()
 	joined := strings.Join(tester.Texts(), "\n")
-	for _, want := range []string{"仅无线", "flclash-wifi-runtime.yaml", "清除旧专用路由", "IPv6 出口保护"} {
+	for _, want := range []string{"仅无线", "清除旧专用路由", "IPv6 出口保护"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("wifi-only preview missing %q:\n%s", want, joined)
 		}
+	}
+	if strings.Contains(strings.ToLower(joined), "flclash") {
+		t.Fatalf("wifi-only preview still renders obsolete flclash string:\n%s", joined)
 	}
 }
 

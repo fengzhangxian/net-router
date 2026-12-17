@@ -22,6 +22,7 @@ func (a *App) netMonitorPage(c *ui.Context) {
 	st := mon.Status()
 	width, _ := c.Size()
 	compact := width < 960
+	hideMetaCols := width < 1240
 
 	if a.netMonUI.Tab < 0 || a.netMonUI.Tab >= len(netMonTabTitles) {
 		a.netMonUI.Tab = netMonTabLive
@@ -57,9 +58,9 @@ func (a *App) netMonitorPage(c *ui.Context) {
 			snap := a.cachedLiveSnapshot(mon)
 			a.netMonitorFilterBar(c, false, len(snap.Programs), len(snap.Events), len(snap.Records), compact)
 			if a.netMonUI.ViewMode == netMonViewByProgram {
-				a.netMonitorProgramSplit(c, snap.Programs, compact, true)
+				a.netMonitorProgramSplit(c, snap.Programs, compact, hideMetaCols, true)
 			} else {
-				a.netMonitorLiveDetailPanel(c, snap.Events, compact)
+				a.netMonitorLiveDetailPanel(c, snap.Events, compact, hideMetaCols)
 			}
 		} else {
 			a.reloadNetMonHistory(false)
@@ -70,10 +71,14 @@ func (a *App) netMonitorPage(c *ui.Context) {
 				a.netMonitorEmptyCard(c, "加载历史记录失败", a.netMonUI.HistoryError)
 				return
 			}
+			if a.netMonUI.HistoryLoading && !a.netMonUI.HistoryLoaded {
+				a.netMonitorEmptyCard(c, "正在加载历史记录…", "正在读取本地持久化的访问汇总。")
+				return
+			}
 			if a.netMonUI.ViewMode == netMonViewByProgram {
-				a.netMonitorProgramSplit(c, snap.Programs, compact, false)
+				a.netMonitorProgramSplit(c, snap.Programs, compact, hideMetaCols, false)
 			} else {
-				a.netMonitorHistoryDetailPanel(c, snap.Records, compact)
+				a.netMonitorHistoryDetailPanel(c, snap.Records, compact, hideMetaCols)
 			}
 		}
 	})
@@ -181,7 +186,7 @@ func (a *App) netMonitorFilterBar(c *ui.Context, isHistory bool, progCount, rowC
 			a.netMonUI.liveDetailListState.ScrollTo(0, ui.Start)
 			a.netMonUI.histDetailListState.ScrollTo(0, ui.Start)
 			if isHistory {
-				a.reloadNetMonHistory(true)
+				a.scheduleNetMonHistoryReload()
 			}
 		}
 
@@ -228,7 +233,7 @@ func (a *App) netMonitorEmptyCard(c *ui.Context, title, detail string) {
 	})
 }
 
-func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSummary, compact bool, isLive bool) {
+func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSummary, compact bool, hideMetaCols bool, isLive bool) {
 	if len(programs) == 0 {
 		msg := "点击「开始监控」或等待本机程序发起网络请求后，这里会按程序归类显示域名与 IP。"
 		if !isLive {
@@ -412,11 +417,15 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 			})
 			ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.7))
 
-			// Column header (aligned with virtual list's right scrollbar clearance)
+			ipColW := float32(156)
+			if hideMetaCols {
+				ipColW = 136
+			}
+			// Column header (aligned with virtual list's right scrollbar clearance and draggable cell padding)
 			ui.Row(c).FillWidth().Shrink(0).Padding(2, 6+netMonScrollRightPad, 2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-				ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(156).Shrink(0).SingleLine()
-				if !compact {
+				ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Grow(1).MinWidth(0).SingleLine()
+				ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Width(ipColW).Shrink(0).SingleLine()
+				if !hideMetaCols {
 					ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(38).Shrink(0).SingleLine()
 					ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(54).Shrink(0).SingleLine()
 				}
@@ -461,7 +470,7 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 					itemViews[idx] = formatAggRowView(item, isLive)
 				}
 				ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Children(func() {
-					a.netMonitorAggRowCached(c, item, &itemViews[idx], compact, false, timeW, rowPadY)
+					a.netMonitorAggRowCached(c, item, &itemViews[idx], compact, hideMetaCols, false, ipColW, timeW, rowPadY)
 					if idx < len(items)-1 {
 						ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.35))
 					}
@@ -476,14 +485,18 @@ func (a *App) netMonitorProgramSplit(c *ui.Context, programs []netmon.ProgramSum
 			renderDetail()
 		})
 	} else {
+		panelW := float32(netMonProgPanelWidth)
+		if hideMetaCols {
+			panelW = 220
+		}
 		ui.Row(c).FillWidth().Grow(1).MinHeight(0).Gap(12).AlignItems(ui.Stretch).Children(func() {
-			renderList(netMonProgPanelWidth, 0)
+			renderList(panelW, 0)
 			renderDetail()
 		})
 	}
 }
 
-func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, compact bool) {
+func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, compact bool, hideMetaCols bool) {
 	if len(events) == 0 {
 		a.netMonitorEmptyCard(c, "暂无实时请求明细", "程序发起新的 TCP/UDP 请求后会实时出现在这里。")
 		return
@@ -496,15 +509,19 @@ func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, co
 	}
 	evViews := a.netMonUI.liveEventViews
 
+	ipColW := float32(156)
+	if hideMetaCols {
+		ipColW = 136
+	}
 	rowPadY := a.netMonitorRowPadY()
 	ui.Column(c).FillWidth().Grow(1).MinHeight(0).Radius(14).
 		Background(panel).Border(1, line).Padding(12, 14).Gap(8).Label("实时请求明细面板").Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Padding(2, 6+netMonScrollRightPad, 2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "时间").FontSize(fontCaption).TextColor(muted).Width(62).Shrink(0).SingleLine()
-			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(136).Shrink(0).SingleLine()
-			ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(156).Shrink(0).SingleLine()
-			if !compact {
+			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Width(136).Shrink(0).SingleLine()
+			ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Grow(1).MinWidth(0).SingleLine()
+			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Width(ipColW).Shrink(0).SingleLine()
+			if !hideMetaCols {
 				ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(38).Shrink(0).SingleLine()
 				ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(54).Shrink(0).SingleLine()
 			}
@@ -542,11 +559,11 @@ func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, co
 						Kind:  topoDragNetMonDomain,
 						Label: ev.Domain,
 					}, vw.HasDomain)
-					a.netMonDraggableCell(c, vw.Target, 156, false, false, muted, vw.Target, topoDragPayload{
+					a.netMonDraggableCell(c, vw.Target, ipColW, false, false, muted, vw.Target, topoDragPayload{
 						Kind:  topoDragNetMonIP,
 						Label: vw.DragIP,
 					}, vw.CanDragIP)
-					if !compact {
+					if !hideMetaCols {
 						ui.Text(c, ev.Protocol).FontSize(fontCaption).TextColor(protoColor(ev.Protocol)).Width(38).Shrink(0).SingleLine()
 						ui.Text(c, sourceLabel(ev.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(ev.DomainSource)).Width(54).Shrink(0).SingleLine()
 					}
@@ -562,7 +579,7 @@ func (a *App) netMonitorLiveDetailPanel(c *ui.Context, events []netmon.Event, co
 	})
 }
 
-func (a *App) netMonitorHistoryDetailPanel(c *ui.Context, records []netmon.AggregatedRecord, compact bool) {
+func (a *App) netMonitorHistoryDetailPanel(c *ui.Context, records []netmon.AggregatedRecord, compact bool, hideMetaCols bool) {
 	if len(records) == 0 {
 		a.netMonitorEmptyCard(c, "暂无历史记录", "开启监控后，访问记录会自动按天持久化保存到本地。")
 		return
@@ -582,17 +599,22 @@ func (a *App) netMonitorHistoryDetailPanel(c *ui.Context, records []netmon.Aggre
 		procColW = 104
 		ipColW = 128
 		timeColW = 72
+	} else if hideMetaCols {
+		procColW = 120
+		ipColW = 136
 	}
 	rowPadY := a.netMonitorRowPadY()
 	ui.Column(c).FillWidth().Grow(1).MinHeight(0).Radius(14).
 		Background(panel).Border(1, line).Padding(12, 14).Gap(8).Label("历史请求明细面板").Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Padding(2, 6+netMonScrollRightPad, 2, 6).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Width(procColW).Shrink(0).SingleLine()
-			ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
-			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Width(ipColW).Shrink(0).SingleLine()
-			if !compact {
+			ui.Text(c, "程序").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Width(procColW).Shrink(0).SingleLine()
+			ui.Text(c, "域名").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Grow(1).MinWidth(0).SingleLine()
+			ui.Text(c, "目标 IP:端口").FontSize(fontCaption).TextColor(muted).Padding(0, 5).Width(ipColW).Shrink(0).SingleLine()
+			if !hideMetaCols {
 				ui.Text(c, "协议").FontSize(fontCaption).TextColor(muted).Width(38).Shrink(0).SingleLine()
 				ui.Text(c, "来源").FontSize(fontCaption).TextColor(muted).Width(54).Shrink(0).SingleLine()
+			}
+			if !compact {
 				ui.Text(c, "次数").FontSize(fontCaption).TextColor(muted).Width(44).Shrink(0).SingleLine()
 			}
 			ui.Text(c, "最近访问").FontSize(fontCaption).TextColor(muted).Width(timeColW).Shrink(0).SingleLine()
@@ -613,7 +635,7 @@ func (a *App) netMonitorHistoryDetailPanel(c *ui.Context, records []netmon.Aggre
 				histViews[i] = formatAggRowView(rec, false)
 			}
 			ui.Column(c).FillWidth().Padding(0, netMonScrollRightPad, 0, 0).Children(func() {
-				a.netMonitorAggRowCached(c, rec, &histViews[i], compact, true, timeColW, rowPadY)
+				a.netMonitorAggRowCached(c, rec, &histViews[i], compact, hideMetaCols, true, ipColW, timeColW, rowPadY)
 				if i < len(records)-1 {
 					ui.Box(c).FillWidth().Height(1).Background(line.Alpha(0.35))
 				}
@@ -638,7 +660,7 @@ func (a *App) netMonitorRowPadY() float32 {
 	return 5
 }
 
-func (a *App) netMonitorAggRowCached(c *ui.Context, item netmon.AggregatedRecord, vw *netMonAggRowView, compact bool, showProcess bool, timeW float32, rowPadY float32) {
+func (a *App) netMonitorAggRowCached(c *ui.Context, item netmon.AggregatedRecord, vw *netMonAggRowView, compact bool, hideMetaCols bool, showProcess bool, ipColW float32, timeW float32, rowPadY float32) {
 	domainCol := muted
 	if vw.HasDomain {
 		domainCol = ink
@@ -647,10 +669,10 @@ func (a *App) netMonitorAggRowCached(c *ui.Context, item netmon.AggregatedRecord
 	copyVal := vw.CopyVal
 
 	procColW := float32(132)
-	ipColW := float32(156)
 	if compact && showProcess {
 		procColW = 104
-		ipColW = 128
+	} else if hideMetaCols && showProcess {
+		procColW = 120
 	}
 	ui.Row(c).FillWidth().Shrink(0).Padding(rowPadY, 6).Gap(8).AlignItems(ui.Center).Children(func() {
 		if showProcess {
@@ -668,7 +690,7 @@ func (a *App) netMonitorAggRowCached(c *ui.Context, item netmon.AggregatedRecord
 			Kind:  topoDragNetMonIP,
 			Label: vw.DragIP,
 		}, vw.CanDragIP)
-		if !compact {
+		if !hideMetaCols {
 			ui.Text(c, item.Protocol).FontSize(fontCaption).TextColor(protoColor(item.Protocol)).Width(38).Shrink(0).SingleLine()
 			ui.Text(c, sourceLabel(item.DomainSource)).FontSize(fontCaption).TextColor(sourceColor(item.DomainSource)).Width(54).Shrink(0).SingleLine()
 		}

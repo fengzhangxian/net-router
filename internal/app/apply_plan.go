@@ -130,7 +130,7 @@ func applyPlanModeLabel(mode string) string {
 	case "wifi":
 		return "仅无线"
 	case "wired":
-		return "主线路优先"
+		return "主线路直连"
 	default:
 		return "智能分流"
 	}

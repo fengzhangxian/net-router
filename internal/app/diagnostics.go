@@ -81,7 +81,7 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	} else {
 		resolved := resolveSchemeAdapters(*scheme, snapshot)
 		resolvedScheme = &resolved
-		schemeSummary := fmt.Sprintf("%s · %s", resolved.Name, resolved.Mode)
+		schemeSummary := fmt.Sprintf("%s · %s", fallbackText(resolved.Name, modeName(resolved.Mode)), modeName(resolved.Mode))
 		if settings.ProxyCoreDisabled {
 			schemeSummary = fmt.Sprintf("%s · 系统路由", fallbackText(resolved.Name, "通用网络路由"))
 		}
@@ -136,9 +136,22 @@ func RunNetworkDiagnostics(dataRoot string, scheme *DesktopScheme, settings AppS
 	} else {
 		if eng := activeGatewayEngine(dataRoot); eng != nil && eng.Running() {
 			st := eng.Stats()
-			detail := fmt.Sprintf("运行中 · 上游 %s · NRPT %t · 活动会话 TCP=%d UDP=%d",
-				fallbackText(st.UpstreamProxy, "自动"), st.NRPTActive, st.ActiveTCP, st.ActiveUDP)
-			add("透明网关", "ok", detail)
+			nrptText := "未启用"
+			if st.NRPTActive {
+				nrptText = "已生效"
+			}
+			upstream := strings.TrimSpace(st.UpstreamProxy)
+			gwStatus := "ok"
+			upstreamText := upstream
+			if strings.HasPrefix(upstream, "TUN:") {
+				upstreamText = strings.TrimPrefix(upstream, "TUN:") + " TUN"
+			} else if upstream == "" {
+				gwStatus = "warn"
+				upstreamText = "未检测到上游代理"
+			}
+			detail := fmt.Sprintf("运行中 · 上游 %s · NRPT %s · 活动会话 TCP=%d UDP=%d",
+				upstreamText, nrptText, st.ActiveTCP, st.ActiveUDP)
+			add("透明网关", gwStatus, detail)
 		} else {
 			add("透明网关", "warn", "已开启但当前未运行，请确认已以管理员权限运行并应用方案")
 		}
@@ -570,7 +583,13 @@ func (a *App) runSpeedProbe() {
 			rawUpstream := strings.TrimSpace(settings.GatewayUpstreamProxy)
 			if rawUpstream != "" {
 				includeProxy = true
-				proxy = probeDownloadViaUpstreamProxy(ctx, target, 5*1024*1024, rawUpstream)
+				var uplink gateway.AdapterBinding
+				if eng := activeGatewayEngine(a.engine.Store.Root); eng != nil && eng.Running() {
+					if pol := eng.Policy(); pol != nil {
+						uplink = pol.ProxyUplinkNIC
+					}
+				}
+				proxy = probeDownloadViaUpstreamProxy(ctx, target, 5*1024*1024, rawUpstream, uplink)
 			}
 		}
 		finish := func() {
@@ -589,6 +608,9 @@ func (a *App) runSpeedProbe() {
 			} else {
 				a.status = "系统路由测速完成（结果见网络诊断）"
 			}
+			if a.diagnosticReport.GeneratedAt == "" {
+				a.diagnosticReport.GeneratedAt = time.Now().Format("15:04:05")
+			}
 			a.diagnosticReport.Items = items
 		}
 		if a.win != nil {
@@ -599,7 +621,7 @@ func (a *App) runSpeedProbe() {
 	}()
 }
 
-func probeDownloadViaUpstreamProxy(ctx context.Context, rawURL string, maxBytes int64, upstreamAddr string) SpeedProbe {
+func probeDownloadViaUpstreamProxy(ctx context.Context, rawURL string, maxBytes int64, upstreamAddr string, uplink gateway.AdapterBinding) SpeedProbe {
 	probe := SpeedProbe{URL: rawURL}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Host == "" {
@@ -616,7 +638,7 @@ func probeDownloadViaUpstreamProxy(ctx context.Context, rawURL string, maxBytes 
 			if pErr != nil || port <= 0 || port > 65535 {
 				return nil, fmt.Errorf("invalid port %q", portStr)
 			}
-			return gateway.DialUpstreamProxyTCPBound(dCtx, upstreamAddr, gateway.AdapterBinding{}, host, uint16(port))
+			return gateway.DialUpstreamProxyTCPBound(dCtx, upstreamAddr, uplink, host, uint16(port))
 		},
 		ForceAttemptHTTP2: false,
 	}
@@ -665,7 +687,7 @@ func speedProbeItem(name string, probe SpeedProbe, proxyDisabled bool) Diagnosti
 		if proxyDisabled {
 			detail += "（系统路由直连）"
 		} else {
-			detail += "（经透明网关/系统路由）"
+			detail += "（本机直连出站，已避开回环）"
 		}
 	} else {
 		detail += "（直连已配置上游代理）"

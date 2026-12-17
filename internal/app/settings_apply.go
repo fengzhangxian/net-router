@@ -36,6 +36,8 @@ func (a *App) saveDNSSettings() {
 			a.appSettings.DNS = &dns
 			a.settingsBaseline.DNS = &dns
 			a.profileOverrides = settings.ProfileOverrides
+			a.customDirectDNSInput = false
+			a.customProxyDNSInput = false
 		}
 		if a.win != nil {
 			a.win.Update(finish)

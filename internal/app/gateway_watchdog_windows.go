@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net-router/internal/gateway"
 	"net-router/internal/logging"
+	"net-router/internal/netmon"
 	"net-router/internal/network"
 	"os"
 	"os/exec"
@@ -166,6 +167,13 @@ func runGatewayCrashWatchdog(parentPID int, stopEventName, dataRoot string) {
 				return
 			}
 		}
+		if strings.TrimSpace(dataRoot) != "" {
+			if guard, acquired, _ := acquireInstanceGuard(dataRoot); !acquired {
+				return
+			} else if guard != nil {
+				defer guard.Close()
+			}
+		}
 		watchdogCrashCleanupHook(dataRoot, fmt.Sprintf("主进程(PID=%d)已提前退出", parentPID))
 		return
 	}
@@ -218,6 +226,7 @@ func runGatewayCrashWatchdog(parentPID int, stopEventName, dataRoot string) {
 // Windows DNS cache, and restores IPv6 & IPv4 forwarding guards if present.
 func restoreNetworkAfterGatewayCrash(dataRoot, reason string) {
 	var errs []string
+	netmon.StopOrphanSession()
 	if err := gateway.CleanupNRPT(); err != nil {
 		errs = append(errs, "NRPT:"+err.Error())
 	}

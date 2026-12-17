@@ -756,23 +756,7 @@ func connectionPillWithHealth(c *ui.Context, label string, up, gatewayDown bool)
 
 // modeCard 是侧边栏底部的磨砂玻璃当前模式卡片。
 func (a *App) modeCard(c *ui.Context) {
-	mode, modeColor := a.modeStatus()
-	ledColor := healthyGreen
-	statusLabel := "运行中"
-	switch modeColor {
-	case muted:
-		ledColor = muted
-		statusLabel = "待配置"
-	case danger:
-		ledColor = danger
-		statusLabel = "未联网"
-	case warning:
-		ledColor = warning
-		statusLabel = "已切回"
-	case blue:
-		ledColor = blue
-		statusLabel = "直连中"
-	}
+	mode, statusLabel, ledColor := a.modeCardStatus()
 	cardEl := ui.Column(c).FillWidth().Shrink(0).Padding(12, 13).Gap(5).Radius(14).
 		Border(1, line).BorderLinearGradient(glassBorderGradient()).
 		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.15)).
@@ -790,7 +774,7 @@ func (a *App) modeCard(c *ui.Context) {
 			ui.Text(c, statusLabel).FontSize(fontCaption).TextColor(ledColor).SingleLine().Shrink(0)
 		})
 		ui.Text(c, mode).FontSize(fontHeading).Bold().TextColor(ink).SingleLine()
-		ui.Text(c, "最后同步 "+formatShortSyncTime(a.lastSync)).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted).SingleLine().Tooltip(fallbackText(a.lastSync, "尚未同步"))
+		ui.Text(c, "最近应用 "+formatShortSyncTime(a.lastSync)).FontSize(fontCaption).Font(activeMonoFontStack()).TextColor(muted).SingleLine().Tooltip(fallbackText(a.lastSync, "尚未应用"))
 	})
 }
 

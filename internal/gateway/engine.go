@@ -221,7 +221,11 @@ func (e *Engine) RepairRoutes() error {
 
 // RetryNRPT attempts to enable NRPT when the gateway is running but NRPT was
 // skipped at startup (e.g. a temporary port-53 conflict cleared later).
+// Serializes on lifecycleMu so Stop() cannot race and leave an orphan NRPT rule.
 func (e *Engine) RetryNRPT() {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+
 	e.mu.Lock()
 	running := e.running
 	cfg := e.cfg
@@ -235,6 +239,11 @@ func (e *Engine) RetryNRPT() {
 	}
 	if err := InstallNRPT(cfg.NRPTDNSIP); err == nil {
 		e.mu.Lock()
+		if !e.running {
+			e.mu.Unlock()
+			_ = CleanupNRPT()
+			return
+		}
 		e.nrptActive = true
 		e.lastError = ""
 		e.mu.Unlock()

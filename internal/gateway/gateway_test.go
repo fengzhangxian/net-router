@@ -483,6 +483,24 @@ func TestDialUpstreamProxyHTTPConnectAndAutoFallback(t *testing.T) {
 	}
 }
 
+func TestGatewayIPDomainCacheStickyCollision(t *testing.T) {
+	cache := NewIPDomainCache()
+	ip := netip.MustParseAddr("104.18.1.1")
+	cache.Put(ip, "direct.example.com", 10*time.Minute)
+	if _, collided := cache.LookupWithCollision(ip); collided {
+		t.Fatal("single domain should not be marked collided")
+	}
+	cache.Put(ip, "proxy.example.com", 10*time.Minute)
+	if _, collided := cache.LookupWithCollision(ip); !collided {
+		t.Fatal("distinct domain on same CDN IP must set collided=true")
+	}
+	// Repeat refresh of the same domain must NOT clear collided while unexpired.
+	cache.Put(ip, "proxy.example.com", 10*time.Minute)
+	if _, collided := cache.LookupWithCollision(ip); !collided {
+		t.Fatal("repeat lookup of same domain cleared sticky collided flag")
+	}
+}
+
 func BenchmarkDecide(b *testing.B) {
 	snap := testPolicy()
 	req := FlowRequest{

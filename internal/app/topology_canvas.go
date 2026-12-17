@@ -187,7 +187,11 @@ func (a *App) topologyToolbar(c *ui.Context, graph FlowGraph) {
 			}
 			envLabel := fallbackText(graph.Environment.TopologyLabel, graph.Environment.StrategyTitle)
 			if graph.ProxyFeatureEnabled {
-				envLabel = graph.Environment.StrategyTitle
+				if graph.EffectiveMode == "wired" {
+					envLabel = fallbackText(graph.Environment.TopologyLabel, "网络") + " · 主线路直连"
+				} else {
+					envLabel = graph.Environment.StrategyTitle
+				}
 			}
 			ui.Row(c).Shrink(0).Gap(6).Padding(6, 11).Radius(10).
 				Background(envBg).Border(1, envBorder).AlignItems(ui.Center).Children(func() {
@@ -587,6 +591,7 @@ func (a *App) isQuickRouteTargetNode(nodeID string) bool {
 
 func (a *App) selectTopoNode(nodeID string) {
 	a.quickRoute.pendingPick = nil
+	a.ruleFormError = ""
 	if a.topo.DrawerOpen && a.topo.SelectedNodeID == nodeID && a.topo.SelectedGroupKey == "" {
 		a.topo.DrawerOpen = false
 		return
@@ -597,10 +602,14 @@ func (a *App) selectTopoNode(nodeID string) {
 	a.topo.DrawerGroupLabel = ""
 	a.topo.DrawerOpen = true
 	a.topo.DrawerFilter = ""
+	if nodeID == topoNodeProxy {
+		a.topo.DrawerUpstreamInput = a.appSettings.GatewayUpstreamProxy
+	}
 }
 
 func (a *App) selectTopoRuleGroup(parentNodeID string, grp FlowRuleGroup) {
 	a.quickRoute.pendingPick = nil
+	a.ruleFormError = ""
 	if a.topo.DrawerOpen && a.topo.SelectedGroupKey == grp.Key {
 		a.topo.SelectedGroupKey = ""
 		a.topo.DrawerGroupTarget = ""
@@ -887,7 +896,7 @@ func (a *App) topoDraggableChip(c *ui.Context, chip FlowChip, dotColor ui.Color)
 
 func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 	accent := topoFlowColor("proxy")
-	if !graph.ProxyEnabled {
+	if !graph.ProxyEnabled || graph.EffectiveMode == "wired" {
 		accent = muted
 	} else if graph.GatewayEnabled && !graph.GatewayRunning && graph.GatewayStats.LastError != "" {
 		accent = danger
@@ -973,7 +982,11 @@ func (a *App) topoProxyHandlerCard(c *ui.Context, graph FlowGraph) {
 		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Grow(1).MinWidth(0).Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Row(c).Shrink(0).Padding(2, 7).Radius(6).Background(accent.Alpha(0.18)).Border(1, accent.Alpha(0.32)).Children(func() {
-					ui.Text(c, fallbackText(graph.ProxyStatusLabel, "自动识别")).FontSize(fontCaption).TextColor(accent).SingleLine()
+					statusBadge := fallbackText(graph.ProxyStatusLabel, "自动识别")
+					if graph.EffectiveMode == "wired" && graph.ProxyEnabled {
+						statusBadge = "已暂停（主线路直连）"
+					}
+					ui.Text(c, statusBadge).FontSize(fontCaption).TextColor(accent).SingleLine()
 				})
 				if graph.ProxyEnabled && graph.EffectiveMode != "wired" {
 					if graph.GatewayRunning {
@@ -1315,7 +1328,11 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 						}
 					}
 					if draggedIsPrimary {
-						// Dragging #1 onto another NIC promotes that target NIC to #1.
+						if !nic.Up {
+							a.status = nic.DisplayName + " 已断开，请选择在线网卡设为主出口"
+							break
+						}
+						// Dragging #1 onto another online NIC promotes that target NIC to #1.
 						a.topo.Draft.SetPrimaryNIC(nic.ID)
 						a.status = fmt.Sprintf("草稿：将 %s 设为主出口，点击「应用变更」生效", nic.DisplayName)
 					} else {
@@ -1355,8 +1372,17 @@ func (a *App) topoNICCard(c *ui.Context, graph FlowGraph, nic FlowNICNode, compa
 				}
 			case payload.Kind == topoDragNIC:
 				if payload.ID != nic.ID {
-					dropOver = true
-					dropHint = "松手设为优先主出口"
+					draggedIsPrimary := false
+					for _, item := range graph.NICs {
+						if item.ID == payload.ID && item.Priority == 1 {
+							draggedIsPrimary = true
+							break
+						}
+					}
+					if !draggedIsPrimary || nic.Up {
+						dropOver = true
+						dropHint = "松手设为优先主出口"
+					}
 				}
 			case payload.Kind == topoDragProxy:
 				if nic.Up {
@@ -1741,6 +1767,11 @@ func (a *App) drawTopologyPulses(p *ui.Painter, canvasRect ui.Rect, graph FlowGr
 	for i := range curves {
 		ce := &curves[i]
 		if ce.trafficBPS <= 0 || ce.dimmed {
+			continue
+		}
+		yMin := min(oy+ce.sy, oy+ce.ey)
+		yMax := max(oy+ce.sy, oy+ce.ey)
+		if yMax < canvasRect.Y-24 || yMin > canvasRect.Y+canvasRect.H+24 {
 			continue
 		}
 		anyPulse = true

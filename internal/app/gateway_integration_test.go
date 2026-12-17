@@ -550,3 +550,79 @@ func TestGatewayToggleAndUpstreamSavePreserveDirtySettings(t *testing.T) {
 		t.Fatalf("gatewayUpstreamProxy = %q, want 127.0.0.1:7890", a.gatewayUpstreamProxy)
 	}
 }
+
+// TestTopologyQuickAddProxyDomainWithEmptyDefaultProxyGroup verifies UI P0 #1:
+// adding a proxy domain rule from the Topology drawer on a fresh install
+// (defaultProxyGroup == "") must succeed without an obsolete "必须选择代理组" error.
+func TestTopologyQuickAddProxyDomainWithEmptyDefaultProxyGroup(t *testing.T) {
+	root := t.TempDir()
+	a := newApp(Engine{Net: &fakeNetwork{State: fixture()}, Store: Store{Root: root}})
+	a.snapshot = fixture()
+	a.proxyCoreDisabled = false
+	a.gatewayEnabled = true
+	a.defaultProxyGroup = ""
+	a.topo.QuickRuleInput = "github.com"
+	a.topo.QuickRuleMode = "代理"
+
+	g := a.BuildFlowGraph()
+	a.addQuickTopologyRule(g)
+	if a.ruleFormError != "" {
+		t.Fatalf("addQuickTopologyRule failed on fresh config: %q", a.ruleFormError)
+	}
+	if a.topo.QuickRuleInput != "" {
+		t.Fatalf("QuickRuleInput was not cleared after add: %q", a.topo.QuickRuleInput)
+	}
+	policy, err := a.routingPolicyStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.DomainRules) != 1 || policy.DomainRules[0].Target != "github.com" || policy.DomainRules[0].Mode != "proxy" {
+		t.Fatalf("persisted domain rules = %+v, want [github.com proxy]", policy.DomainRules)
+	}
+}
+
+// TestGatewayModeSkipsOSDomainRouteResolution verifies Backend P0 #1:
+// when transparent gateway is enabled on an elevated snapshot, loadConfigurationContext
+// must NOT resolve domain RouteRules via OS DNS (avoiding startup Fake-IP warnings
+// and stale /32 bypass routes), while preserving all domain rules in ctx.Rules.
+func TestGatewayModeSkipsOSDomainRouteResolution(t *testing.T) {
+	root := t.TempDir()
+	settings := defaultAppSettings()
+	settings.GatewayEnabled = true
+	settings.ProxyCoreDisabled = false
+	if err := (AppSettingsStore{Root: root}).Save(settings); err != nil {
+		t.Fatal(err)
+	}
+	rules := []RouteRule{
+		{ID: "dom-1", Match: "nonexistent.invalid.example", Kind: "domain", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+		{ID: "ip-1", Match: "10.80.0.0/16", Kind: "ip", TargetID: "wired", TargetName: "Ethernet", Enabled: true},
+	}
+	if err := (RouteRuleStore{Root: root}).Save(rules); err != nil {
+		t.Fatal(err)
+	}
+	snap := fixture()
+	snap.Elevated = true
+	scheme := DesktopScheme{Mode: "split", Enabled: true, WiredID: "wired", WiredName: "Ethernet", WifiID: "wifi", WifiName: "WLAN"}
+
+	ctx, err := loadConfigurationContext(root, scheme, snap, "split", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ctx.Warnings) != 0 {
+		t.Fatalf("expected zero OS DNS warnings in gateway mode, got %v", ctx.Warnings)
+	}
+	for _, rr := range ctx.Resolved {
+		if rr.Rule.Kind == "domain" {
+			t.Fatalf("gateway mode unexpectedly resolved domain RouteRule into OS /32 routes: %+v", rr)
+		}
+	}
+	foundDomainRule := false
+	for _, r := range ctx.Rules {
+		if r.ID == "dom-1" {
+			foundDomainRule = true
+		}
+	}
+	if !foundDomainRule {
+		t.Fatal("ctx.Rules dropped domain RouteRule needed by transparent gateway DNS")
+	}
+}

@@ -168,7 +168,7 @@ func (a *App) drawerDefaultNode(c *ui.Context, graph FlowGraph) {
 			drawerKV(c, "代理出口", fallbackText(graph.ProxyUplinkName, "—"))
 		}
 		drawerKV(c, "活动路由", fmt.Sprintf("%d 条 IPv4", len(a.snapshot.Routes)))
-		drawerKV(c, "最近同步", formatShortSyncTime(a.lastSync))
+		drawerKV(c, "最近应用", formatShortSyncTime(a.lastSync))
 	})
 }
 
@@ -237,6 +237,9 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 			captureLabel = "3 秒内请切到目标窗口…"
 		}
 		ui.Button(c, captureLabel).FillWidth().Height(30).Radius(8).Disabled(a.busy || a.capturingWindow).OnClick(a.captureForegroundProgram)
+		if a.ruleFormError != "" {
+			ui.Text(c, a.ruleFormError).FontSize(fontCaption).TextColor(danger).FillWidth()
+		}
 	})
 
 	drawerSectionLabel(c, "已有程序规则")
@@ -262,6 +265,13 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 	}
 	for _, nic := range graph.NICs {
 		rowTargets = append(rowTargets, "网卡:"+nic.DisplayName)
+	}
+
+	// Map each program chip to its exact canvas TargetNode so filtering matches
+	// the canvas 1:1 (including rules pinned to the current Primary NIC -> Direct).
+	progChipTarget := make(map[string]string, len(graph.ProgramChips))
+	for _, ch := range graph.ProgramChips {
+		progChipTarget[ch.ID] = ch.TargetNode
 	}
 
 	filter := strings.ToLower(strings.TrimSpace(a.topo.DrawerFilter))
@@ -309,13 +319,20 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 					if !matchedTarget {
 						for _, nic := range graph.NICs {
 							if (effectiveTargetID != "" && nic.ID == effectiveTargetID) || (effectiveTargetName != "" && strings.EqualFold(nic.Name, effectiveTargetName)) {
-								currentNode = nic.NodeID
+								if nic.ID == graph.DirectNICID {
+									currentNode = topoNodeDirect
+								} else {
+									currentNode = nic.NodeID
+								}
 								dotColor = topoFlowColor("direct")
 								currentChoice = "网卡:" + nic.DisplayName
 								break
 							}
 						}
 					}
+				}
+				if canvasTarget, ok := progChipTarget[prog.ID]; ok {
+					currentNode = canvasTarget
 				}
 				if a.topo.DrawerGroupTarget != "" && currentNode != a.topo.DrawerGroupTarget {
 					continue
@@ -405,6 +422,9 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 				a.addQuickTopologyRule(graph)
 			})
 		})
+		if a.ruleFormError != "" {
+			ui.Text(c, a.ruleFormError).FontSize(fontCaption).TextColor(danger).FillWidth()
+		}
 	})
 
 	drawerSectionLabel(c, "域名与网段规则")
@@ -455,7 +475,17 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 				ui.Row(c).FillWidth().Padding(7, 10).Gap(6).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
 					dotColor := blue
 					if hasTargetDraft {
-						dotColor = topoFlowColor("vpn")
+						dotColor = topoFlowColor("direct")
+						for _, vpn := range graph.VPNs {
+							if (targetDraft.ID != "" && vpn.ID == targetDraft.ID) || (targetDraft.Name != "" && strings.EqualFold(vpn.Name, targetDraft.Name)) {
+								if vpn.IsProxyTUN {
+									dotColor = teal
+								} else {
+									dotColor = topoFlowColor("vpn")
+								}
+								break
+							}
+						}
 					} else if isProxy {
 						dotColor = teal
 					}
@@ -468,7 +498,7 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 					}
 					if hasTargetDraft {
 						targetLbl := a.topologyAdapterLabelByID(targetDraft.ID, fallbackText(targetDraft.Name, "定向出口"))
-						btn := ui.Button(c, targetLbl).Height(24).Radius(6).Shrink(0).Disabled(a.busy).
+						btn := ui.Button(c, targetLbl).Height(24).MaxWidth(124).Radius(6).Shrink(0).Disabled(a.busy).
 							Background(dotColor.Alpha(0.16)).Border(1, dotColor.Alpha(0.4)).TextColor(dotColor).
 							Tooltip("已草稿定向至 " + targetLbl + "，点击改回直连")
 						btn.OnClick(func() {
@@ -544,15 +574,15 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 	}
 	if gwOn || graph.GatewayRunning {
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.End).Children(func() {
-			inp := ui.TextInput(c, &a.gatewayUpstreamProxy).
+			inp := ui.TextInput(c, &a.topo.DrawerUpstreamInput).
 				Label("上游代理地址").
 				Placeholder("留空自动走代理 TUN 网卡，如 127.0.0.1:7890 或 http://127.0.0.1:10809").
 				Grow(1).MinWidth(0)
 			if inp.Submitted() && !a.busy {
-				a.saveGatewayUpstreamProxy(a.gatewayUpstreamProxy)
+				a.saveGatewayUpstreamProxy(a.topo.DrawerUpstreamInput)
 			}
 			ui.Button(c, "保存").Height(32).Padding(0, 12).Radius(8).Shrink(0).Disabled(a.busy).OnClick(func() {
-				a.saveGatewayUpstreamProxy(a.gatewayUpstreamProxy)
+				a.saveGatewayUpstreamProxy(a.topo.DrawerUpstreamInput)
 			})
 		})
 	}
@@ -579,18 +609,22 @@ func (a *App) drawerProxyNode(c *ui.Context, graph FlowGraph) {
 			drawerKV(c, "上游代理", fallbackText(upstreamDisplay, "未检测到（当前直连/VPN）"))
 			drawerKV(c, "实时统计", fmt.Sprintf("直连 %d · VPN %d · 代理 %d · DNS %d", st.TotalDirect, st.TotalVPN, st.TotalProxy, st.TotalDNS))
 		})
+	} else if graph.GatewayEnabled && strings.TrimSpace(graph.GatewayStats.LastError) != "" {
+		drawerSectionLabel(c, "透明网关异常")
+		ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Radius(10).Background(danger.Alpha(0.10)).Border(1, danger.Alpha(0.35)).Children(func() {
+			ui.Text(c, graph.GatewayStats.LastError).FontSize(fontCaption).TextColor(danger).FillWidth()
+			ui.Button(c, "重试启动").Height(28).Padding(0, 12).Radius(7).Disabled(a.busy).OnClick(func() {
+				a.setGatewayEnabled(true)
+			})
+		})
 	}
 
 	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-		hint := "未检测到在线上游代理"
-		if up := strings.TrimSpace(graph.GatewayStats.UpstreamProxy); up != "" {
-			if strings.HasPrefix(up, "TUN:") {
-				hint = "当前上游：" + strings.TrimPrefix(up, "TUN:") + " TUN"
-			} else {
-				hint = "当前上游：" + up
-			}
+		if !graph.GatewayRunning {
+			ui.Text(c, "透明网关未运行").FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
+		} else {
+			ui.Box(c).Grow(1)
 		}
-		ui.Text(c, hint).FontSize(fontCaption).TextColor(muted).Grow(1).MinWidth(0).SingleLine()
 		ui.Button(c, "透明网关设置").Height(26).Padding(0, 10).Radius(7).Shrink(0).OnClick(func() {
 			a.topo.DrawerOpen = false
 			a.settingsTab = settingsTabProxy
@@ -961,7 +995,7 @@ func (a *App) addQuickTopologyRule(graph FlowGraph) {
 		group := ""
 		if target == "代理" {
 			mode = "proxy"
-			group = a.defaultProxyGroup
+			group = fallbackText(a.defaultProxyGroup, "PROXY")
 		}
 		rule := DomainRule{Target: raw, Mode: mode, ProxyGroup: group, Enabled: true}
 		normalized, err := normalizeDomainRules([]DomainRule{rule})

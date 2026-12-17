@@ -302,8 +302,7 @@ func TestAuditTopologyDrawerAddDeleteAndDraftRollback(t *testing.T) {
 	}
 
 	// applyTopologyDraft must validate & persist BEFORE resetting draft or mutating in-memory rules.
-	a.domainRules = []DomainRule{{ID: "d1", Target: "example.com", Kind: "domain", Mode: "direct", Enabled: true}}
-	a.defaultProxyGroup = "" // invalid empty proxy group for proxy mode!
+	a.domainRules = []DomainRule{{ID: "d1", Target: "bad host!!", Kind: "domain", Mode: "direct", Enabled: true}}
 	a.topo.Draft.SetDomainMode("d1", "proxy")
 	a.applyTopologyDraft()
 	if !a.topo.Draft.Dirty() {

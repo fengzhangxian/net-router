@@ -56,7 +56,13 @@ func renderDNSPresetOrArea(c *ui.Context, value *string, customFlag *bool, label
 	case matchedLabel != "":
 		sel = matchedLabel
 	}
-	if settingsSelect(c, &sel, label, opts, 0, "").Disabled(disabled).Changed() {
+	errMsg := ""
+	if strings.TrimSpace(*value) != "" {
+		if _, err := parseDNSServers(*value); err != nil {
+			errMsg = err.Error()
+		}
+	}
+	if settingsSelect(c, &sel, label, opts, 0, errMsg).Disabled(disabled).Changed() {
 		if sel == settingsCustomChoiceLabel {
 			*customFlag = true
 		} else {
@@ -70,6 +76,9 @@ func renderDNSPresetOrArea(c *ui.Context, value *string, customFlag *bool, label
 			Height(68).FillWidth().Disabled(disabled)
 		if ta.Changed() || ta.Focused() {
 			*customFlag = true
+		}
+		if errMsg != "" {
+			ui.Text(c, errMsg).FontSize(fontCaption).TextColor(danger).FillWidth()
 		}
 	}
 }

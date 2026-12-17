@@ -64,6 +64,11 @@ func splitUpstreamProxyScheme(raw string) (scheme, hostPort string) {
 // unreachable or protocol mismatch).
 var errProxyRemoteConnect = errors.New("upstream proxy remote connect failed")
 
+// errProxyDialFailed marks TCP connect failures to the upstream proxy itself
+// (e.g. proxy stopped / connection refused) so bare host:port auto-detection
+// and DNS failover do not waste a second full TCP dial timeout.
+var errProxyDialFailed = errors.New("upstream proxy tcp dial failed")
+
 // DialUpstreamProxyTCPBound dials an upstream proxy supporting SOCKS5
 // ("socks5://host:port"), HTTP CONNECT ("http://host:port"), or bare
 // "host:port" (auto-detects SOCKS5 vs HTTP CONNECT using a fast 350ms greeting
@@ -83,13 +88,13 @@ func DialUpstreamProxyTCPBound(ctx context.Context, proxyAddr string, uplink Ada
 			switch cached {
 			case "socks5":
 				conn, err := DialSOCKS5TCPBound(ctx, hostPort, uplink, targetHost, targetPort)
-				if err == nil || errors.Is(err, errProxyRemoteConnect) {
+				if err == nil || errors.Is(err, errProxyRemoteConnect) || errors.Is(err, errProxyDialFailed) {
 					return conn, err
 				}
 				bareProxyProtoCache.Delete(hostPort)
 			case "http":
 				conn, err := dialHTTPConnectTCPBound(ctx, hostPort, uplink, targetHost, targetPort)
-				if err == nil || errors.Is(err, errProxyRemoteConnect) {
+				if err == nil || errors.Is(err, errProxyRemoteConnect) || errors.Is(err, errProxyDialFailed) {
 					return conn, err
 				}
 				bareProxyProtoCache.Delete(hostPort)
@@ -102,6 +107,9 @@ func DialUpstreamProxyTCPBound(ctx context.Context, proxyAddr string, uplink Ada
 		if err == nil {
 			bareProxyProtoCache.Store(hostPort, "socks5")
 			return conn, nil
+		}
+		if errors.Is(err, errProxyDialFailed) {
+			return nil, err
 		}
 		if errors.Is(err, errProxyRemoteConnect) {
 			bareProxyProtoCache.Store(hostPort, "socks5")
@@ -121,7 +129,7 @@ func DialUpstreamProxyTCPBound(ctx context.Context, proxyAddr string, uplink Ada
 func dialSOCKS5TCPBoundWithGreetingTimeout(ctx context.Context, hostPort string, uplink AdapterBinding, targetHost string, targetPort uint16, greetingTimeout time.Duration) (net.Conn, error) {
 	conn, err := dialUpstreamProxyTCP(ctx, hostPort, uplink)
 	if err != nil {
-		return nil, fmt.Errorf("dial upstream proxy %s: %w", hostPort, err)
+		return nil, fmt.Errorf("%w: dial upstream proxy %s: %w", errProxyDialFailed, hostPort, err)
 	}
 	greetDeadline := time.Now().Add(greetingTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(greetDeadline) {
@@ -152,7 +160,7 @@ func dialSOCKS5TCPBoundWithGreetingTimeout(ctx context.Context, hostPort string,
 func dialHTTPConnectTCPBound(ctx context.Context, hostPort string, uplink AdapterBinding, targetHost string, targetPort uint16) (net.Conn, error) {
 	conn, err := dialUpstreamProxyTCP(ctx, hostPort, uplink)
 	if err != nil {
-		return nil, fmt.Errorf("dial upstream http proxy %s: %w", hostPort, err)
+		return nil, fmt.Errorf("%w: dial upstream http proxy %s: %w", errProxyDialFailed, hostPort, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)

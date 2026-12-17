@@ -515,7 +515,6 @@ func Run() {
 		app.startInstanceSignalMonitor()
 		app.startTrafficMonitor()
 		app.startNetMonitor()
-		app.startRouteWatch()
 		app.refresh()
 		// The login task is only one way to open the application. A manual
 		// launch must also reconcile an enabled scheme and keep its network
@@ -526,7 +525,11 @@ func Run() {
 			logging.AppendRuntimeLog(*dataDir, "启动读取网络方案失败："+schemeErr.Error())
 		}
 		if shouldReconcileOnLaunch(*forceApply || (*autoApply && !*trayOnly), savedSettings, scheme) {
+			// waitAndApplyScheme starts startRouteWatch() once initial apply finishes,
+			// avoiding a duplicate startup sync race between routeWatch and waitAndApplyScheme.
 			go app.waitAndApplyScheme()
+		} else {
+			app.startRouteWatch()
 		}
 	})
 	// Guarantee network cleanup on SIGINT/SIGTERM or unhandled Go panic.

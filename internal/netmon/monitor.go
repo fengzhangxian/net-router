@@ -1087,6 +1087,22 @@ func (m *Monitor) gcCaches(now time.Time) {
 			}
 		}
 	}
+	if len(m.pidDNS) > maxTrackedDNS {
+		for k := range m.pidDNS {
+			delete(m.pidDNS, k)
+			if len(m.pidDNS) <= maxTrackedDNS/2 {
+				break
+			}
+		}
+	}
+	if len(m.flowHost) > maxTrackedFlows {
+		for k := range m.flowHost {
+			delete(m.flowHost, k)
+			if len(m.flowHost) <= maxTrackedFlows/2 {
+				break
+			}
+		}
+	}
 	if len(m.globalDNS) > maxTrackedDNS {
 		for k := range m.globalDNS {
 			delete(m.globalDNS, k)
@@ -1102,6 +1118,23 @@ func (m *Monitor) gcCaches(now time.Time) {
 			}
 			if len(m.liveAgg) <= maxLiveAgg/2 {
 				break
+			}
+		}
+		// Hard-cap fallback when >maxLiveAgg distinct tuples occur within 2h:
+		// evict the oldest entries by LastSeen so memory stays bounded.
+		if len(m.liveAgg) > maxLiveAgg {
+			type keyAge struct {
+				k  string
+				at time.Time
+			}
+			aged := make([]keyAge, 0, len(m.liveAgg))
+			for k, r := range m.liveAgg {
+				aged = append(aged, keyAge{k: k, at: r.LastSeen})
+			}
+			slices.SortFunc(aged, func(a, b keyAge) int { return a.at.Compare(b.at) })
+			dropN := len(m.liveAgg) - maxLiveAgg/2
+			for i := 0; i < dropN && i < len(aged); i++ {
+				delete(m.liveAgg, aged[i].k)
 			}
 		}
 		m.liveUniqueCount.Store(int32(len(m.liveAgg)))

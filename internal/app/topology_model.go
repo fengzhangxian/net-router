@@ -174,10 +174,11 @@ type TopologyWorkbenchState struct {
 	TraceLastInput     string
 	TracePendingInput  string
 	TraceResult        *SimulationResult
-	DrawerFilter       string
-	DrawerRenameID     string
-	DrawerRenameText   string
-	QuickRuleInput     string
+	DrawerFilter        string
+	DrawerRenameID      string
+	DrawerRenameText    string
+	DrawerUpstreamInput string
+	QuickRuleInput      string
 	QuickRuleMode      string // "proxy", "direct", or adapter label
 	QuickProgTarget    string // target label for adding program rule in drawer
 	Draft              TopologyDraft
@@ -230,6 +231,7 @@ type topoGraphCacheKey struct {
 	gatewayNRPT        bool
 	gatewayLastError   string
 	autoFallback       bool
+	proxyTunnelIface   string
 	proxyClientID      string
 	proxyExeName       string
 	proxyExePath       string
@@ -503,6 +505,7 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		gatewayNRPT:          gwStats.NRPTActive,
 		gatewayLastError:     gwStats.LastError,
 		autoFallback:         settings.AutoFallback,
+		proxyTunnelIface:     settings.ProxyTunnelInterface,
 		proxyClientID:        settings.ProxyClientID,
 		proxyExeName:         settings.ProxyExecutableName,
 		proxyExePath:         settings.ProxyExecutablePath,
@@ -1232,14 +1235,18 @@ func (a *App) BuildFlowGraph() FlowGraph {
 		})
 	}
 	for _, vpn := range g.VPNs {
-		if g.DirectNICID != "" {
-			edgeKind := "vpn"
-			if vpn.IsProxyTUN {
-				edgeKind = "proxy"
+		outNICID := g.DirectNICID
+		edgeKind := "vpn"
+		if vpn.IsProxyTUN {
+			edgeKind = "proxy"
+			if g.ProxyUplinkNICID != "" {
+				outNICID = g.ProxyUplinkNICID
 			}
+		}
+		if outNICID != "" {
 			g.Edges = append(g.Edges, FlowEdge{
 				FromID:     vpn.NodeID,
-				ToID:       topoNodeNICPref + g.DirectNICID,
+				ToID:       topoNodeNICPref + outNICID,
 				Kind:       edgeKind,
 				Dashed:     false,
 				TrafficBPS: vpn.TrafficBPS,
@@ -1882,11 +1889,7 @@ func (a *App) applyTopologyDraft() {
 				nextPrograms[i].TargetID = ""
 				nextPrograms[i].TargetName = ""
 				if newMode == "proxy" && nextPrograms[i].ProxyGroup == "" {
-					if a.gatewayEnabled {
-						nextPrograms[i].ProxyGroup = fallbackText(a.defaultProxyGroup, "PROXY")
-					} else {
-						nextPrograms[i].ProxyGroup = a.defaultProxyGroup
-					}
+					nextPrograms[i].ProxyGroup = fallbackText(a.defaultProxyGroup, "PROXY")
 				}
 				policyChanged = true
 			}
@@ -1908,11 +1911,7 @@ func (a *App) applyTopologyDraft() {
 			if newMode, ok := draft.DomainModes[nextDomains[i].ID]; ok {
 				nextDomains[i].Mode = newMode
 				if newMode == "proxy" && nextDomains[i].ProxyGroup == "" {
-					if a.gatewayEnabled {
-						nextDomains[i].ProxyGroup = fallbackText(a.defaultProxyGroup, "PROXY")
-					} else {
-						nextDomains[i].ProxyGroup = a.defaultProxyGroup
-					}
+					nextDomains[i].ProxyGroup = fallbackText(a.defaultProxyGroup, "PROXY")
 				}
 				policyChanged = true
 			}

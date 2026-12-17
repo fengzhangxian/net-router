@@ -820,7 +820,7 @@ func compactTraceError(raw string) string {
 func revealFileInFileManager(filePath string) error {
 	target := strings.TrimSpace(filePath)
 	if target == "" {
-		return fmt.Errorf("未找到运行配置文件路径")
+		return fmt.Errorf("文件路径为空")
 	}
 	absPath, err := filepath.Abs(target)
 	if err == nil {

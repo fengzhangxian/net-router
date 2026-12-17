@@ -264,6 +264,14 @@ type deviceMapping struct {
 	dosPrefix     string // e.g. "C:"
 }
 
+type recentTCPSendSlot struct {
+	pid     uint32
+	srcPort uint16
+	dstPort uint16
+	dstIP   netip.Addr
+	unixSec int64
+}
+
 type windowsETWBackend struct {
 	lifecycleMu   sync.Mutex
 	mu            sync.Mutex
@@ -273,6 +281,25 @@ type windowsETWBackend struct {
 	wg            sync.WaitGroup
 	running       bool
 	deviceMap     []deviceMapping
+	recentTCPSend [256]recentTCPSendSlot
+}
+
+// skipHotTCPSend returns true on the single-threaded ETW consumer goroutine
+// when an already-observed TCP flow emits repeat Send events within 2s,
+// avoiding per-packet mutex/process-table contention under high throughput.
+func (b *windowsETWBackend) skipHotTCPSend(pid uint32, srcPort, dstPort uint16, dstIP netip.Addr, nowUnix int64) bool {
+	h := pid ^ (uint32(srcPort) << 16) ^ uint32(dstPort)
+	if dstIP.Is4() {
+		a4 := dstIP.As4()
+		h ^= uint32(a4[2])<<8 | uint32(a4[3])
+	}
+	idx := (h ^ (h >> 8) ^ (h >> 16)) & 255
+	slot := &b.recentTCPSend[idx]
+	if slot.pid == pid && slot.srcPort == srcPort && slot.dstPort == dstPort && slot.dstIP == dstIP && nowUnix-slot.unixSec < 2 {
+		return true
+	}
+	*slot = recentTCPSendSlot{pid: pid, srcPort: srcPort, dstPort: dstPort, dstIP: dstIP, unixSec: nowUnix}
+	return false
 }
 
 func newPlatformBackend() captureBackend {
@@ -507,7 +534,7 @@ func onETWEventRecord(rec *eventRecord) uintptr {
 		switch id {
 		case 10, 12, 26, 28, 42, 58:
 			data := unsafe.Slice(rec.UserData, int(rec.UserDataLength))
-			handleKernelNetworkEvent(mon, id, data, time.Now())
+			handleKernelNetworkEvent(b, mon, id, data, time.Now())
 		}
 	case guidNDISCapture:
 		mon.evPacket.Add(1)
@@ -530,7 +557,7 @@ func onETWEventRecord(rec *eventRecord) uintptr {
 	return 0
 }
 
-func handleKernelNetworkEvent(m *Monitor, id uint16, b []byte, now time.Time) {
+func handleKernelNetworkEvent(eb *windowsETWBackend, m *Monitor, id uint16, b []byte, now time.Time) {
 	switch id {
 	case 10, 12: // TCPv4 Send / Connect
 		if len(b) < 20 {
@@ -541,6 +568,9 @@ func handleKernelNetworkEvent(m *Monitor, id uint16, b []byte, now time.Time) {
 		srcIP := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		dstPort := binary.BigEndian.Uint16(b[16:18])
 		srcPort := binary.BigEndian.Uint16(b[18:20])
+		if id == 10 && eb != nil && eb.skipHotTCPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+			return
+		}
 		m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
 	case 26, 28: // TCPv6 Send / Connect
 		if len(b) < 44 {
@@ -551,6 +581,9 @@ func handleKernelNetworkEvent(m *Monitor, id uint16, b []byte, now time.Time) {
 		srcIP := netip.AddrFrom16([16]byte(b[24:40]))
 		dstPort := binary.BigEndian.Uint16(b[40:42])
 		srcPort := binary.BigEndian.Uint16(b[42:44])
+		if id == 26 && eb != nil && eb.skipHotTCPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+			return
+		}
 		m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
 	case 42: // UDPv4 Send
 		if len(b) < 20 {

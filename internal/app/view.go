@@ -209,7 +209,7 @@ func (a *App) unifiedDiagnosticsPage(c *ui.Context) {
 		a.diagTab = diagTabCheck
 	}
 	ui.Column(c).Fill().Gap(12).Children(func() {
-		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Shrink(0).Padding(3).Gap(3).Radius(11).Background(glassPillBg).Border(1, glassPillBorder).
 				InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.10)).AlignItems(ui.Center).Children(func() {
 				for idx, title := range diagTabTitles {
@@ -226,6 +226,15 @@ func (a *App) unifiedDiagnosticsPage(c *ui.Context) {
 					})
 				}
 			})
+			ui.Box(c).Grow(1)
+			ui.Button(c, "查看运行日志").Height(30).Padding(0, 12).Radius(8).Shrink(0).
+				Tooltip("在文件管理器中定位 net-router.log").
+				OnClick(func() {
+					logPath := filepath.Join(a.engine.Store.Root, "net-router.log")
+					if err := revealFileInFileManager(logPath); err != nil {
+						a.status = "打开运行日志失败：" + err.Error()
+					}
+				})
 		})
 		switch a.diagTab {
 		case diagTabCheck:
@@ -1658,6 +1667,9 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 		}
 
 		// 3. Optional extra anti-loop process selector under collapsed Advanced.
+		if settingsIssueFor(issues, "proxyExecutableName") != "" {
+			a.showCustomProxyParams = true
+		}
 		ui.Collapsible(c, "高级", &a.showCustomProxyParams, func() {
 			const autoExeLabel = "自动识别"
 			curExe := strings.TrimSpace(a.proxyExecutableName)
@@ -1707,9 +1719,20 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 func (a *App) settingsGatewayDNSCard(c *ui.Context) {
 	cardIcon(c, iconGlobe, "透明网关 DNS", "", func() {
 		a.dnsPage(c)
+		dnsInvalid := false
+		if strings.TrimSpace(a.dnsSettings.DirectServers) != "" {
+			if _, err := parseDNSServers(a.dnsSettings.DirectServers); err != nil {
+				dnsInvalid = true
+			}
+		}
+		if strings.TrimSpace(a.dnsSettings.NodeServers) != "" {
+			if _, err := parseDNSServers(a.dnsSettings.NodeServers); err != nil {
+				dnsInvalid = true
+			}
+		}
 		ui.Row(c).FillWidth().Children(func() {
 			ui.Box(c).Grow(1)
-			primaryButtonState(c, "保存并应用 DNS", a.busy).OnClick(a.saveDNSSettings)
+			primaryButtonState(c, "保存并应用 DNS", a.busy || dnsInvalid).OnClick(a.saveDNSSettings)
 		})
 	})
 }
@@ -2017,6 +2040,8 @@ func diagnosticStatusLabel(status string) (string, ui.Color) {
 	switch status {
 	case "ok":
 		return "正常", teal
+	case "info":
+		return "提示", blue
 	case "warn":
 		return "警告", warning
 	case "error":
@@ -2041,11 +2066,13 @@ func (a *App) networkDiagnostics(c *ui.Context) {
 
 func (a *App) diagnosticOverviewCard(c *ui.Context) {
 	cardIcon(c, iconPulse, "一键网络诊断", "", func() {
-		okCount, warnCount, errCount := 0, 0, 0
+		okCount, infoCount, warnCount, errCount := 0, 0, 0, 0
 		for _, item := range a.diagnosticReport.Items {
 			switch item.Status {
 			case "ok":
 				okCount++
+			case "info":
+				infoCount++
 			case "warn":
 				warnCount++
 			case "error":
@@ -2056,6 +2083,9 @@ func (a *App) diagnosticOverviewCard(c *ui.Context) {
 			ui.Row(c).Grow(1).MinWidth(200).Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
 				if len(a.diagnosticReport.Items) > 0 {
 					diagStatPill(c, fmt.Sprintf("正常 %d", okCount), teal)
+					if infoCount > 0 {
+						diagStatPill(c, fmt.Sprintf("提示 %d", infoCount), blue)
+					}
 					if warnCount > 0 {
 						diagStatPill(c, fmt.Sprintf("警告 %d", warnCount), warning)
 					}
@@ -2095,8 +2125,8 @@ func (a *App) diagnosticOverviewCard(c *ui.Context) {
 				}
 			})
 			ui.Row(c).Shrink(0).Gap(8).AlignItems(ui.Center).Children(func() {
-				if a.diagnosticReport.GeneratedAt != "" {
-					iconButton(c, iconCollapse, "关闭诊断结果").Disabled(a.diagnosticRunning).OnClick(func() { a.diagnosticReport = DiagnosticReport{} })
+				if len(a.diagnosticReport.Items) > 0 {
+					iconButtonState(c, iconClose, "关闭诊断结果", a.diagnosticRunning).OnClick(func() { a.diagnosticReport = DiagnosticReport{} })
 				}
 				btnLabel := "运行诊断"
 				if a.diagnosticRunning {
@@ -2174,7 +2204,7 @@ func (a *App) ruleSimulatorCard(c *ui.Context) {
 			ui.Column(c).FillWidth().Gap(6).Padding(10, 12).Radius(9).Background(raised).Border(1, borderCol).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, simulationSummary(res)).FontSize(fontSmall).Bold().TextColor(summaryCol).Grow(1).MinWidth(0)
-					iconButton(c, iconCollapse, "关闭实测结果").Disabled(a.simulationRunning).OnClick(func() { a.simulationResult = SimulationResult{} })
+					iconButtonState(c, iconClose, "关闭实测结果", a.simulationRunning).OnClick(func() { a.simulationResult = SimulationResult{} })
 				})
 				ui.Text(c, "实际出口："+fallbackText(a.displayAdapterName(res.Adapter), "默认线路")).FontSize(fontCaption).TextColor(muted)
 				if res.LiveChecked && res.Diverged && res.ExpectedAdapter != "" {
@@ -2193,7 +2223,7 @@ func (a *App) ruleSimulatorCard(c *ui.Context) {
 					ui.Text(c, fmt.Sprintf("系统路由：%s → %s（%s）", res.OSRoutePrefix, a.displayAdapterName(res.OSRouteAdapter), fallbackText(res.OSRouteNextHop, "直连"))).FontSize(fontCaption).TextColor(muted)
 				}
 				if res.ProxyLiveMatched != "" {
-					ui.Text(c, "代理内核实测："+res.ProxyLiveMatched).FontSize(fontCaption).TextColor(muted)
+					ui.Text(c, "透明网关实测："+res.ProxyLiveMatched).FontSize(fontCaption).TextColor(muted)
 				}
 				if res.DuplicateRule != "" {
 					ui.Text(c, "重复规则："+res.DuplicateRule).FontSize(fontCaption).TextColor(warning)
@@ -2226,7 +2256,7 @@ func (a *App) speedProbeCard(c *ui.Context) {
 				} else {
 					ui.Text(c, fmt.Sprintf("%.2f MB/s · %s · %s", a.speedProbe.BytesPerS/1024/1024, formatByteSize(a.speedProbe.Bytes), a.speedProbe.Elapsed)).FontSize(fontSmall).Bold().TextColor(teal).Grow(1).MinWidth(0)
 				}
-				iconButton(c, iconCollapse, "关闭测速结果").Disabled(a.diagnosticRunning).OnClick(func() { a.speedProbe = SpeedProbe{} })
+				iconButtonState(c, iconClose, "关闭测速结果", a.diagnosticRunning).OnClick(func() { a.speedProbe = SpeedProbe{} })
 			})
 		}
 	})
@@ -2244,7 +2274,7 @@ func (a *App) pathMTUCard(c *ui.Context) {
 		if a.mtuResult != "" {
 			ui.Row(c).FillWidth().Gap(8).Padding(9, 12).Radius(9).Background(raised).Border(1, line).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, a.mtuResult).FontSize(fontSmall).TextColor(ink).Grow(1).MinWidth(0)
-				iconButton(c, iconCollapse, "关闭探测结果").Disabled(a.diagnosticRunning).OnClick(func() { a.mtuResult = "" })
+				iconButtonState(c, iconClose, "关闭探测结果", a.diagnosticRunning).OnClick(func() { a.mtuResult = "" })
 			})
 		}
 	})
@@ -2336,39 +2366,62 @@ func (a *App) adapterUp(name string) bool {
 }
 
 func (a *App) modeStatus() (string, ui.Color) {
+	mode, _, color := a.modeCardStatus()
+	return mode, color
+}
+
+// modeCardStatus returns an explicit (modeTitle, statusBadge, ledColor) tuple
+// so skin palettes where Accent == Blue (such as "ocean") never conflate
+// running split/routing modes with direct-only mode.
+func (a *App) modeCardStatus() (string, string, ui.Color) {
 	if len(a.snapshot.Adapters) > 0 {
 		if env := a.cachedDetectedEnvironment(); env.Topology == EnvTopologyOffline {
-			return "未联网", danger
+			return "未联网", "未联网", danger
 		}
 	}
 	if a.scheme == nil || !a.scheme.Enabled {
-		return "未启用", muted
+		return "未启用", "待配置", muted
 	}
 	eff := a.currentEffectiveMode()
 	failover := eff != "" && eff != a.scheme.Mode
 	if a.proxyCoreDisabled {
 		if a.scheme.Mode == "wifi" || eff == "wifi" {
 			if failover {
-				return "备用线路承载", warning
+				return "备用线路承载", "已切回", warning
 			}
-			return "备用线路承载", blue
+			return "备用线路承载", "运行中", healthyGreen
 		}
-		return "通用网络路由", teal
+		return "通用网络路由", "运行中", healthyGreen
 	}
 	if a.scheme.Mode == "wifi" || eff == "wifi" {
-		col := blue
 		if failover {
-			col = warning
+			if effectiveModeDirect(a.scheme.Mode, "wifi") {
+				return "仅无线（直连）", "已切回", warning
+			}
+			return "仅无线", "已切回", warning
 		}
 		if effectiveModeDirect(a.scheme.Mode, "wifi") {
-			return "仅无线（直连）", col
+			return "仅无线（直连）", "直连中", blue
 		}
-		return "仅无线", col
+		return "仅无线", "运行中", healthyGreen
 	}
 	if a.scheme.Mode == "wired" {
-		return "主线路直连", blue
+		return "主线路直连", "直连中", blue
 	}
-	return "智能分流", teal
+	// Configured split mode: distinguish temporary fallback and gateway faults.
+	if a.gatewayEnabled {
+		gw := activeGatewayStats(a.engine.Store.Root)
+		if !gw.Running && strings.TrimSpace(gw.LastError) != "" {
+			return "透明网关异常", "异常", danger
+		}
+		if gw.Running && strings.TrimSpace(gw.UpstreamProxy) == "" {
+			return "智能分流", "待接管", warning
+		}
+	}
+	if failover {
+		return "智能分流", "已切回", warning
+	}
+	return "智能分流", "运行中", healthyGreen
 }
 
 func (a *App) effectiveModeLabel() string {

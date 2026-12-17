@@ -202,7 +202,7 @@ func normalizeDomainRules(values []DomainRule) ([]DomainRule, error) {
 		}
 		value.ProxyGroup = strings.TrimSpace(value.ProxyGroup)
 		if value.Mode == "proxy" && value.ProxyGroup == "" {
-			return nil, fmt.Errorf("目标 %s 使用代理时必须选择代理组", value.Target)
+			value.ProxyGroup = "PROXY"
 		}
 		if value.Mode == "direct" {
 			value.ProxyGroup = ""
@@ -321,7 +321,7 @@ func normalizeProgramRules(values []ProgramRule) ([]ProgramRule, error) {
 		value.TargetID = strings.TrimSpace(value.TargetID)
 		value.TargetName = strings.TrimSpace(value.TargetName)
 		if value.Mode == "proxy" && value.ProxyGroup == "" {
-			return nil, fmt.Errorf("程序 %s 使用代理时必须选择代理组", value.Process)
+			value.ProxyGroup = "PROXY"
 		}
 		if value.Mode == "proxy" {
 			value.TargetID = ""

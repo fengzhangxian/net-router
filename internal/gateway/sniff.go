@@ -68,8 +68,8 @@ func (c *IPDomainCache) Put(ip netip.Addr, domain string, ttl time.Duration) {
 		}
 	}
 	collided := false
-	if existing, ok := c.entries[ip]; ok && !now.After(existing.expires) && existing.domain != d {
-		collided = true
+	if existing, ok := c.entries[ip]; ok && !now.After(existing.expires) {
+		collided = existing.collided || existing.domain != d
 	}
 	c.entries[ip] = ipDomainEntry{domain: d, collided: collided, expires: now.Add(ttl)}
 	c.mu.Unlock()

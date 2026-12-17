@@ -338,9 +338,9 @@ type recoveryEvent struct {
 func recoveryEventReason(event recoveryEvent) string {
 	switch {
 	case event.woke:
-		return "休眠唤醒后校验网络与代理运行配置"
+		return "休眠唤醒后校验网络与透明网关状态"
 	case event.previousMode == "":
-		return "开始巡检并校验网络与代理运行配置"
+		return "开始巡检并校验网络与透明网关状态"
 	case event.forceApply:
 		return "用户确认应用恢复的配置"
 	case event.previousMode != event.desiredMode:

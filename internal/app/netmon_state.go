@@ -85,8 +85,9 @@ type netMonitorUIState struct {
 	HistorySnap     netmon.HistorySnapshot
 	HistoryLoadedAt time.Time
 	LastHistoryKey  string
-	HistoryGen      uint64
-	historyReqSeq   uint64
+	HistoryGen          uint64
+	historyReqSeq       uint64
+	historyFilterTimer  *time.Timer
 
 	AutoStart  bool
 	SNIEnabled bool
@@ -521,6 +522,23 @@ func (a *App) clearNetMonitorHistory() {
 	a.netMonUI.HistoryGen++
 	a.netMonUI.HistorySelectedProgram = ""
 	a.status = "已清空本地网络监控历史记录"
+}
+
+func (a *App) scheduleNetMonHistoryReload() {
+	if a.netMonUI.historyFilterTimer != nil {
+		a.netMonUI.historyFilterTimer.Stop()
+	}
+	if a.win == nil {
+		a.reloadNetMonHistory(true)
+		return
+	}
+	a.netMonUI.historyFilterTimer = time.AfterFunc(200*time.Millisecond, func() {
+		a.postUI(func() {
+			if a.netMonUI.Tab == netMonTabHistory {
+				a.reloadNetMonHistory(true)
+			}
+		})
+	})
 }
 
 func (a *App) reloadNetMonHistory(force bool) {
