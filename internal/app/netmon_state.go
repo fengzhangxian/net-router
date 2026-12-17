@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -85,9 +86,11 @@ type netMonitorUIState struct {
 	HistorySnap     netmon.HistorySnapshot
 	HistoryLoadedAt time.Time
 	LastHistoryKey  string
-	HistoryGen          uint64
-	historyReqSeq       uint64
-	historyFilterTimer  *time.Timer
+	HistoryGen           uint64
+	historyReqSeq        uint64
+	historyFilterMu      sync.Mutex
+	historyFilterTimer   *time.Timer
+	historyFilterPending bool
 
 	AutoStart  bool
 	SNIEnabled bool
@@ -416,6 +419,7 @@ func (a *App) startNetMonitor() {
 }
 
 func (a *App) stopNetMonitor() {
+	a.stopNetMonHistoryTimer()
 	if a.netMonitor != nil {
 		a.netMonitor.Stop()
 	}
@@ -512,6 +516,7 @@ func (a *App) clearNetMonitorHistory() {
 			return
 		}
 	}
+	a.stopNetMonHistoryTimer()
 	a.netMonUI.historyReqSeq++
 	a.netMonUI.HistoryLoading = false
 	a.netMonUI.HistoryDirty = false
@@ -524,24 +529,57 @@ func (a *App) clearNetMonitorHistory() {
 	a.status = "已清空本地网络监控历史记录"
 }
 
-func (a *App) scheduleNetMonHistoryReload() {
+func (a *App) stopNetMonHistoryTimer() {
+	a.netMonUI.historyFilterMu.Lock()
 	if a.netMonUI.historyFilterTimer != nil {
 		a.netMonUI.historyFilterTimer.Stop()
+		a.netMonUI.historyFilterTimer = nil
 	}
+	a.netMonUI.historyFilterPending = false
+	a.netMonUI.historyFilterMu.Unlock()
+}
+
+func (a *App) isHistoryFilterPending() bool {
+	a.netMonUI.historyFilterMu.Lock()
+	pending := a.netMonUI.historyFilterPending
+	a.netMonUI.historyFilterMu.Unlock()
+	return pending
+}
+
+func (a *App) scheduleNetMonHistoryReload() {
 	if a.win == nil {
 		a.reloadNetMonHistory(true)
 		return
 	}
+	a.netMonUI.historyFilterMu.Lock()
+	if a.netMonUI.historyFilterTimer != nil {
+		a.netMonUI.historyFilterTimer.Stop()
+	}
+	a.netMonUI.historyFilterPending = true
 	a.netMonUI.historyFilterTimer = time.AfterFunc(200*time.Millisecond, func() {
+		a.netMonUI.historyFilterMu.Lock()
+		a.netMonUI.historyFilterPending = false
+		a.netMonUI.historyFilterTimer = nil
+		a.netMonUI.historyFilterMu.Unlock()
+		if a.isQuitting() {
+			return
+		}
 		a.postUI(func() {
 			if a.netMonUI.Tab == netMonTabHistory {
 				a.reloadNetMonHistory(true)
 			}
 		})
 	})
+	a.netMonUI.historyFilterMu.Unlock()
 }
 
 func (a *App) reloadNetMonHistory(force bool) {
+	if !force && a.netMonUI.HistoryLoaded && a.isHistoryFilterPending() {
+		return
+	}
+	if force {
+		a.stopNetMonHistoryTimer()
+	}
 	filter := a.currentNetMonFilter()
 	days := historyDaysFromRange(a.netMonUI.HistoryRange)
 	key := fmt.Sprintf("%d|%s|%s|%t", days, filter.Protocol, strings.ToLower(strings.TrimSpace(filter.Query)), filter.DomainOnly)

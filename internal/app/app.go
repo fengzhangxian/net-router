@@ -406,8 +406,8 @@ func (a *App) refresh() {
 		var proxyGroups []string
 		savedWifiProfiles := listSavedWifiProfiles(s)
 		var detectedProxyListeners []gateway.LocalProxyListener
-		if settingsErr == nil {
-			detectedProxyListeners = gateway.DiscoverLocalProxyListeners(nil)
+		if settingsErr == nil && !appSettings.ProxyCoreDisabled {
+			detectedProxyListeners = discoverCachedLocalProxyListeners()
 		}
 		// Build the persisted editor base before touching the UI. A dirty draft
 		// is kept as-is; only BaseStale is updated when disk content changed.
@@ -1475,6 +1475,7 @@ func (a *App) retryPendingTargetGuardRefresh(snapshot network.Snapshot) {
 			logging.AppendRuntimeLog(a.engine.Store.Root, "目标断线保护重试读取规则失败："+err.Error())
 			return
 		}
+		rules = filterRulesForTargetGuard(rules, settings.GatewayEnabled && !settings.ProxyCoreDisabled && snapshot.Elevated)
 	}
 	err = a.applyPreparedTargetGuardRefresh(snapshot, state, settings, rules)
 	if errors.Is(err, errHealthInspectionSkipped) {
@@ -1771,6 +1772,7 @@ func (a *App) refreshTargetGuardsWith(reconcile func(network.Snapshot, []RouteRu
 			if err != nil {
 				return err
 			}
+			rules = filterRulesForTargetGuard(rules, settings.GatewayEnabled && !settings.ProxyCoreDisabled && snapshot.Elevated)
 		}
 		var apply func() error
 		var validate func(network.Snapshot) error
@@ -2662,7 +2664,17 @@ func (a *App) waitAndApplyScheme() {
 	}
 	a.autoApplying = true
 	a.startupWifiAttempted = false
-	defer func() { a.autoApplying = false }()
+	defer func() {
+		a.autoApplying = false
+		if a.stopCh != nil {
+			select {
+			case <-a.stopCh:
+				return
+			default:
+			}
+		}
+		a.startRouteWatch()
+	}()
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		if a.stopCh != nil {

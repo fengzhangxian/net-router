@@ -457,10 +457,11 @@ type ResolvedRouteRule struct {
 
 type DomainLookup func(context.Context, string, string) ([]netip.Addr, error)
 
-// RouteResolutionOptions carries deployment-specific fake-IP ranges. The
-// built-in 198.18.0.0/15 range is always applied by effectiveFakeIPRanges.
+// RouteResolutionOptions carries deployment-specific fake-IP ranges and mode
+// flags. The built-in 198.18.0.0/15 range is always applied by effectiveFakeIPRanges.
 type RouteResolutionOptions struct {
-	FakeIPRanges []string
+	FakeIPRanges    []string
+	SkipDomainRules bool
 }
 
 func ResolveRouteRules(snapshot network.Snapshot, rules []RouteRule, lookup DomainLookup) ([]ResolvedRouteRule, []string) {
@@ -494,7 +495,7 @@ func ResolveRouteRulesWithOptions(snapshot network.Snapshot, rules []RouteRule, 
 	var pending sync.WaitGroup
 	slots := make(chan struct{}, 8)
 	for _, rule := range rules {
-		if !rule.Enabled || rule.Kind == "ip" {
+		if !rule.Enabled || rule.Kind == "ip" || (options.SkipDomainRules && rule.Kind == "domain") {
 			continue
 		}
 		target, err := effectiveRuleAdapter(snapshot, rule)
@@ -530,6 +531,9 @@ func ResolveRouteRulesWithOptions(snapshot network.Snapshot, rules []RouteRule, 
 		if primary, err := adapterByIDOrName(snapshot, rule.TargetID, rule.TargetName); err == nil {
 			rule.TargetID, rule.TargetName = primary.ID, primary.Name
 			rules[index].TargetID, rules[index].TargetName = primary.ID, primary.Name
+		}
+		if options.SkipDomainRules && rule.Kind == "domain" {
+			continue
 		}
 		target, err := effectiveRuleAdapter(snapshot, rule)
 		if err != nil {

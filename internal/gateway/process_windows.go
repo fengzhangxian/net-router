@@ -111,7 +111,10 @@ var (
 	nonProxyPortCache   = make(map[nonProxyPortKey]time.Time, 32)
 )
 
-const nonProxyPortCacheTTL = 5 * time.Minute
+const (
+	nonProxyPortDefinitiveTTL = 60 * time.Second
+	nonProxyPortTimeoutTTL    = 15 * time.Second
+)
 
 // DiscoverLocalProxyListeners inspects active local TCP listeners (optionally
 // filtered by knownProxyExeNames when non-empty) and probes each non-system
@@ -138,10 +141,11 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 		return nil
 	}
 	selfPID := uint32(os.Getpid())
-	type cand struct {
+	type rawCand struct {
 		port uint16
-		proc ProcessInfo
+		pid  uint32
 	}
+	var rawCands []rawCand
 	nonProxyPortCacheMu.Lock()
 	if len(nonProxyPortCache) > 256 {
 		for k, exp := range nonProxyPortCache {
@@ -150,7 +154,6 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 			}
 		}
 	}
-	var cands []cand
 	for port, pid := range listenPorts {
 		if port < 1024 || port > 49151 || pid <= 4 || pid == selfPID {
 			continue
@@ -158,7 +161,19 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 		if exp, ok := nonProxyPortCache[nonProxyPortKey{port: port, pid: pid}]; ok && now.Before(exp) {
 			continue
 		}
-		proc := resolveProcessInfo(pid)
+		rawCands = append(rawCands, rawCand{port: port, pid: pid})
+	}
+	nonProxyPortCacheMu.Unlock()
+	if len(rawCands) == 0 {
+		return nil
+	}
+	type cand struct {
+		port uint16
+		proc ProcessInfo
+	}
+	cands := make([]cand, 0, len(rawCands))
+	for _, rc := range rawCands {
+		proc := resolveProcessInfo(rc.pid)
 		lower := strings.ToLower(strings.TrimSpace(proc.Name))
 		if lower != "" && isWindowsSystemListenerExe(lower) {
 			continue
@@ -166,9 +181,8 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 		if len(knownProxyExeNames) > 0 && (lower == "" || !knownProxyExeNames[lower]) {
 			continue
 		}
-		cands = append(cands, cand{port: port, proc: proc})
+		cands = append(cands, cand{port: rc.port, proc: proc})
 	}
-	nonProxyPortCacheMu.Unlock()
 	if len(cands) == 0 {
 		return nil
 	}
@@ -184,11 +198,13 @@ func DiscoverLocalProxyListeners(knownProxyExeNames map[string]bool) []LocalProx
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(c.port)))
-			proto := probeLocalProxyProtocol(addr)
+			proto, cacheTTL := probeLocalProxyProtocolWithTTL(addr)
 			if proto == "" {
-				nonProxyPortCacheMu.Lock()
-				nonProxyPortCache[nonProxyPortKey{port: c.port, pid: c.proc.PID}] = time.Now().Add(nonProxyPortCacheTTL)
-				nonProxyPortCacheMu.Unlock()
+				if cacheTTL > 0 {
+					nonProxyPortCacheMu.Lock()
+					nonProxyPortCache[nonProxyPortKey{port: c.port, pid: c.proc.PID}] = time.Now().Add(cacheTTL)
+					nonProxyPortCacheMu.Unlock()
+				}
 				return
 			}
 			results[i] = LocalProxyListener{
@@ -331,10 +347,15 @@ func readHTTPStatusCode(addr, request string, timeout time.Duration) string {
 }
 
 func probeLocalProxyProtocol(addr string) string {
+	proto, _ := probeLocalProxyProtocolWithTTL(addr)
+	return proto
+}
+
+func probeLocalProxyProtocolWithTTL(addr string) (string, time.Duration) {
 	const probeTimeout = 60 * time.Millisecond
 	conn, err := net.DialTimeout("tcp4", addr, probeTimeout)
 	if err != nil {
-		return ""
+		return "", 0
 	}
 	_ = conn.SetDeadline(time.Now().Add(probeTimeout))
 	// Strict RFC 1928 no-auth SOCKS5 greeting: VER=5, NMETHODS=1, NOAUTH=0.
@@ -347,7 +368,11 @@ func probeLocalProxyProtocol(addr string) string {
 	}
 	_ = conn.Close()
 	if wErr == nil && rErr == nil && n == 2 && resp[0] == 0x05 && resp[1] == 0x00 {
-		return "socks5"
+		return "socks5", 0
+	}
+	socksTimedOut := false
+	if ne, ok := rErr.(net.Error); ok && ne.Timeout() {
+		socksTimedOut = true
 	}
 	// Test HTTP CONNECT forward proxy behavior:
 	// - 200 / 407 are unambiguous HTTP proxy responses.
@@ -358,14 +383,17 @@ func probeLocalProxyProtocol(addr string) string {
 	code := readHTTPStatusCode(addr, "CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n", probeTimeout)
 	switch code {
 	case "200", "407":
-		return "http"
+		return "http", 0
 	case "502", "503":
 		getCode := readHTTPStatusCode(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", probeTimeout)
 		if getCode == "400" || getCode == "404" || getCode == "405" || getCode == "501" {
-			return "http"
+			return "http", 0
 		}
 	}
-	return ""
+	if socksTimedOut && code == "" {
+		return "", nonProxyPortTimeoutTTL
+	}
+	return "", nonProxyPortDefinitiveTTL
 }
 
 type pidCacheEntry struct {

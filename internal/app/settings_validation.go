@@ -307,6 +307,9 @@ func (a *App) settingsDraft() AppSettings {
 		draft.TunStack = base.TunStack
 		draft.ManagedDNS = base.ManagedDNS
 	}
+	if !a.autoConnectWifi && a.settingsBaselineSet {
+		draft.WifiAutoConnectSSID = a.settingsBaseline.WifiAutoConnectSSID
+	}
 	return draft
 }
 

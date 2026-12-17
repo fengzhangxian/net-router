@@ -67,6 +67,9 @@ func (e *Engine) UpdatePolicy(snap *PolicySnapshot) {
 	snap.Prepare()
 	prev := e.policy.Swap(snap)
 	if e.dns != nil {
+		if prev == nil || prev.UpstreamProxyAddr != snap.UpstreamProxyAddr {
+			ResetBareProxyProtoCache()
+		}
 		if prev == nil || prev.dnsPolicyFingerprint != snap.dnsPolicyFingerprint {
 			resetDoH := prev == nil ||
 				prev.DirectNIC.ID != snap.DirectNIC.ID || prev.DirectNIC.LocalIP != snap.DirectNIC.LocalIP ||

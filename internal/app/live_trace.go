@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -828,6 +829,9 @@ func revealFileInFileManager(filePath string) error {
 	}
 	switch runtime.GOOS {
 	case "windows":
+		if _, statErr := os.Stat(target); statErr != nil {
+			return exec.Command("explorer.exe", filepath.Dir(target)).Start()
+		}
 		return exec.Command("explorer.exe", "/select,"+target).Start()
 	case "darwin":
 		return exec.Command("open", "-R", target).Start()

@@ -1273,14 +1273,20 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) ui.Elem
 			}
 			options = append(options, settingsCustomChoiceLabel)
 
+			showCustomWifi := a.customWifiInput || (curSSID != "" && !inSaved)
 			selected := unsetLabel
 			switch {
-			case a.customWifiInput || (curSSID != "" && !inSaved):
+			case showCustomWifi:
 				selected = settingsCustomChoiceLabel
 			case curSSID != "":
 				selected = curSSID
 			}
-			if settingsSelect(c, &selected, "目标无线网络", options, 0, settingsIssueFor(issues, "wifiSSID")).Changed() {
+			wifiErr := settingsIssueFor(issues, "wifiSSID")
+			wifiSelectErr := wifiErr
+			if showCustomWifi {
+				wifiSelectErr = ""
+			}
+			if settingsSelect(c, &selected, "目标无线网络", options, 0, wifiSelectErr).Changed() {
 				switch selected {
 				case unsetLabel:
 					a.customWifiInput = false
@@ -1293,7 +1299,7 @@ func (a *App) settingsStartupCard(c *ui.Context, issues []settingsIssue) ui.Elem
 				}
 			}
 			if a.customWifiInput || (curSSID != "" && !inSaved) {
-				if inp := settingsInput(c, &a.wifiAutoConnectSSID, "无线网络名称", "输入已保存的 Wi-Fi 名称", 0, settingsIssueFor(issues, "wifiSSID")); inp.Changed() || inp.Focused() {
+				if inp := settingsInput(c, &a.wifiAutoConnectSSID, "无线网络名称", "输入已保存的 Wi-Fi 名称", 0, wifiErr); inp.Changed() || inp.Focused() {
 					a.customWifiInput = true
 				}
 			}
@@ -1583,14 +1589,20 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 		}
 		upstreamOpts = append(upstreamOpts, settingsCustomChoiceLabel)
 
+		showCustomUpstream := a.customUpstreamInput || (curUpstream != "" && matchedUpstreamLabel == "")
 		upstreamSel := autoTUNLabel
 		switch {
-		case a.customUpstreamInput || (curUpstream != "" && matchedUpstreamLabel == ""):
+		case showCustomUpstream:
 			upstreamSel = settingsCustomChoiceLabel
 		case matchedUpstreamLabel != "":
 			upstreamSel = matchedUpstreamLabel
 		}
-		if settingsSelect(c, &upstreamSel, "默认上游代理", upstreamOpts, 0, settingsIssueFor(issues, "gatewayUpstreamProxy")).Changed() {
+		upstreamErr := settingsIssueFor(issues, "gatewayUpstreamProxy")
+		upstreamSelectErr := upstreamErr
+		if showCustomUpstream {
+			upstreamSelectErr = ""
+		}
+		if settingsSelect(c, &upstreamSel, "默认上游代理", upstreamOpts, 0, upstreamSelectErr).Changed() {
 			switch upstreamSel {
 			case autoTUNLabel:
 				a.customUpstreamInput = false
@@ -1605,7 +1617,7 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 			}
 		}
 		if a.customUpstreamInput || (curUpstream != "" && matchedUpstreamLabel == "") {
-			if inp := settingsInput(c, &a.gatewayUpstreamProxy, "自定义上游地址", "127.0.0.1:7890 / socks5://... / http://...", 0, settingsIssueFor(issues, "gatewayUpstreamProxy")); inp.Changed() || inp.Focused() {
+			if inp := settingsInput(c, &a.gatewayUpstreamProxy, "自定义上游地址", "127.0.0.1:7890 / socks5://... / http://...", 0, upstreamErr); inp.Changed() || inp.Focused() {
 				a.customUpstreamInput = true
 			}
 		}
@@ -1688,14 +1700,20 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 				}
 			}
 			exeOpts = append(exeOpts, settingsCustomChoiceLabel)
+			showCustomExe := a.customProxyExeInput || (curExe != "" && matchedExe == "")
 			exeSel := autoExeLabel
 			switch {
-			case a.customProxyExeInput || (curExe != "" && matchedExe == ""):
+			case showCustomExe:
 				exeSel = settingsCustomChoiceLabel
 			case matchedExe != "":
 				exeSel = matchedExe
 			}
-			if settingsSelect(c, &exeSel, "额外防回环代理进程", exeOpts, 0, settingsIssueFor(issues, "proxyExecutableName")).Changed() {
+			exeErr := settingsIssueFor(issues, "proxyExecutableName")
+			exeSelectErr := exeErr
+			if showCustomExe {
+				exeSelectErr = ""
+			}
+			if settingsSelect(c, &exeSel, "额外防回环代理进程", exeOpts, 0, exeSelectErr).Changed() {
 				switch exeSel {
 				case autoExeLabel:
 					a.customProxyExeInput = false
@@ -1708,7 +1726,7 @@ func (a *App) settingsFlClashCard(c *ui.Context, issues []settingsIssue) {
 				}
 			}
 			if a.customProxyExeInput || (curExe != "" && matchedExe == "") {
-				if inp := settingsInput(c, &a.proxyExecutableName, "自定义进程名", "如 proxy.exe", 0, settingsIssueFor(issues, "proxyExecutableName")); inp.Changed() || inp.Focused() {
+				if inp := settingsInput(c, &a.proxyExecutableName, "自定义进程名", "如 proxy.exe", 0, exeErr); inp.Changed() || inp.Focused() {
 					a.customProxyExeInput = true
 				}
 			}
@@ -2312,14 +2330,19 @@ func renderPresetSelectOrInput(c *ui.Context, value *string, customFlag *bool, l
 	}
 	opts = append(opts, settingsCustomChoiceLabel)
 
+	showCustom := *customFlag || (cur != "" && matchedLabel == "")
 	sel := presets[0].label
 	switch {
-	case *customFlag || (cur != "" && matchedLabel == ""):
+	case showCustom:
 		sel = settingsCustomChoiceLabel
 	case matchedLabel != "":
 		sel = matchedLabel
 	}
-	if settingsSelect(c, &sel, label, opts, 0, issue).Changed() {
+	selectIssue := issue
+	if showCustom {
+		selectIssue = ""
+	}
+	if settingsSelect(c, &sel, label, opts, 0, selectIssue).Changed() {
 		if sel == settingsCustomChoiceLabel {
 			*customFlag = true
 		} else {
@@ -2393,6 +2416,21 @@ func (a *App) modeCardStatus() (string, string, ui.Color) {
 		}
 		return "通用网络路由", "运行中", healthyGreen
 	}
+	if a.scheme.Mode == "wired" {
+		return "主线路直连", "直连中", blue
+	}
+	// Check critical gateway faults before Wi-Fi failover so a broken gateway is
+	// never masked by a temporary failover badge.
+	gwRunning := false
+	gwUpstream := ""
+	if a.gatewayEnabled {
+		gwStats := activeGatewayStats(a.engine.Store.Root)
+		gwRunning = gwStats.Running
+		gwUpstream = strings.TrimSpace(gwStats.UpstreamProxy)
+		if !gwRunning && strings.TrimSpace(gwStats.LastError) != "" {
+			return "透明网关异常", "异常", danger
+		}
+	}
 	if a.scheme.Mode == "wifi" || eff == "wifi" {
 		if failover {
 			if effectiveModeDirect(a.scheme.Mode, "wifi") {
@@ -2405,21 +2443,17 @@ func (a *App) modeCardStatus() (string, string, ui.Color) {
 		}
 		return "仅无线", "运行中", healthyGreen
 	}
-	if a.scheme.Mode == "wired" {
-		return "主线路直连", "直连中", blue
-	}
-	// Configured split mode: distinguish temporary fallback and gateway faults.
-	if a.gatewayEnabled {
-		gw := activeGatewayStats(a.engine.Store.Root)
-		if !gw.Running && strings.TrimSpace(gw.LastError) != "" {
-			return "透明网关异常", "异常", danger
-		}
-		if gw.Running && strings.TrimSpace(gw.UpstreamProxy) == "" {
-			return "智能分流", "待接管", warning
-		}
-	}
+	// Configured split mode: distinguish temporary fallback and gateway status.
 	if failover {
 		return "智能分流", "已切回", warning
+	}
+	if a.gatewayEnabled {
+		if !gwRunning {
+			return "智能分流", "待启动", warning
+		}
+		if gwUpstream == "" {
+			return "智能分流", "待接管", warning
+		}
 	}
 	return "智能分流", "运行中", healthyGreen
 }

@@ -85,28 +85,36 @@ func loadConfigurationContext(dataRoot string, scheme DesktopScheme, snapshot ne
 		previousRoutes = loadProxyRouteState(filepath.Join(dataRoot, proxyRoutesFileName)).Routes
 	}
 	gatewayMode := settings.GatewayEnabled && !settings.ProxyCoreDisabled && snapshot.Elevated
-	rulesForOS := rules
-	if gatewayMode {
-		// In transparent-gateway mode, Gateway DNS (127.0.0.53) + IPDomainCache +
-		// WinTUN /1 route domain RouteRules dynamically with real IPs. Skipping OS
-		// DNS resolution and /32 route generation here eliminates startup Fake-IP
-		// pollution from external proxy TUNs and prevents stale /32 routes from
-		// bypassing Gateway SNI/process/domain precedence.
-		rulesForOS = make([]RouteRule, 0, len(rules))
-		for _, r := range rules {
-			if r.Kind != "domain" {
-				rulesForOS = append(rulesForOS, r)
-			}
-		}
+	if !gatewayMode {
+		prepareDomainRouteRetention(snapshot, rules, previousRoutes, ruleFakeRanges)
 	}
-	prepareDomainRouteRetention(snapshot, rulesForOS, previousRoutes, ruleFakeRanges)
-	ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, rulesForOS, nil, RouteResolutionOptions{FakeIPRanges: ruleFakeRanges})
+	// In transparent-gateway mode, SkipDomainRules keeps adapter-binding healing
+	// and cached fake-IP sanitization in place on ctx.Rules while skipping OS DNS
+	// lookups and /32 route generation (Gateway DNS + IPDomainCache + WinTUN /1
+	// route domain rules dynamically with real IPs).
+	ctx.Resolved, ctx.Warnings = ResolveRouteRulesWithOptions(snapshot, rules, nil, RouteResolutionOptions{
+		FakeIPRanges:    ruleFakeRanges,
+		SkipDomainRules: gatewayMode,
+	})
 	policy, err := (RoutingPolicyStore{Root: dataRoot}).Load()
 	if err != nil {
 		return ctx, fmt.Errorf("网络直连策略读取失败：%w", err)
 	}
 	ctx.Policy = policy
 	return ctx, nil
+}
+
+func filterRulesForTargetGuard(rules []RouteRule, gatewayMode bool) []RouteRule {
+	if !gatewayMode || len(rules) == 0 {
+		return rules
+	}
+	filtered := make([]RouteRule, 0, len(rules))
+	for _, r := range rules {
+		if r.Kind != "domain" {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered
 }
 
 func applyTransactionFiles() []string {
@@ -239,9 +247,14 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		result.FlClashApplied = false
 		return result, tx.Rollback(cause)
 	}
+	// In transparent-gateway mode, domain RouteRules are routed dynamically into
+	// WinTUN /1 (and offline rejection is enforced inside gateway/decision.go).
+	// Exclude domain rules from WFP TargetGuard so WFP never blocks outbound
+	// packets headed into WinTUN for cached domain LastAddresses.
+	guardRules := filterRulesForTargetGuard(ctx.Rules, gatewayMode)
 	var initialGuardUndo func() error
 	if snapshot.Elevated && (settings.TargetGuardEnabled || !targetGuardSnapshotCachedEmpty()) {
-		if capturedUndo, captureErr := captureTargetGuardUndo(snapshot, ctx.Rules, ctx.Resolved, dataRoot); captureErr == nil {
+		if capturedUndo, captureErr := captureTargetGuardUndo(snapshot, guardRules, ctx.Resolved, dataRoot); captureErr == nil {
 			initialGuardUndo = capturedUndo
 		}
 	}
@@ -269,7 +282,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 	}
 	err = applyConfigurationWithTargetGuard(tx, settings.TargetGuardEnabled, targetGuardActions{
 		Reconcile: func() (func() error, error) {
-			undo, guardErr := ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved, dataRoot)
+			undo, guardErr := ReconcileTargetGuards(snapshot, guardRules, ctx.Resolved, dataRoot)
 			if guardErr != nil {
 				return nil, guardErr
 			}
@@ -369,7 +382,7 @@ func SyncConfigurationWithOptions(dataRoot string, scheme DesktopScheme, snapsho
 		}
 		if settings.TargetGuardEnabled {
 			publication.RefreshGuard = func() error {
-				undo, guardErr := ReconcileTargetGuards(snapshot, ctx.Rules, ctx.Resolved, dataRoot)
+				undo, guardErr := ReconcileTargetGuards(snapshot, guardRules, ctx.Resolved, dataRoot)
 				if guardErr != nil {
 					return guardErr
 				}

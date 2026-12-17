@@ -295,7 +295,7 @@ func (b *windowsETWBackend) skipHotTCPSend(pid uint32, srcPort, dstPort uint16, 
 	}
 	idx := (h ^ (h >> 8) ^ (h >> 16)) & 255
 	slot := &b.recentTCPSend[idx]
-	if slot.pid == pid && slot.srcPort == srcPort && slot.dstPort == dstPort && slot.dstIP == dstIP && nowUnix-slot.unixSec < 2 {
+	if delta := nowUnix - slot.unixSec; slot.pid == pid && slot.srcPort == srcPort && slot.dstPort == dstPort && slot.dstIP == dstIP && delta >= 0 && delta < 2 {
 		return true
 	}
 	*slot = recentTCPSendSlot{pid: pid, srcPort: srcPort, dstPort: dstPort, dstIP: dstIP, unixSec: nowUnix}
@@ -324,6 +324,7 @@ func (b *windowsETWBackend) Start(m *Monitor, enableSNI bool) error {
 	}
 	b.mon = m
 	b.deviceMap = buildDosDeviceMap()
+	b.recentTCPSend = [256]recentTCPSendSlot{}
 
 	sessionHandle, err := startETWSession(etwSessionName)
 	if err != nil {

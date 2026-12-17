@@ -185,6 +185,9 @@ func (a *App) drawerProgramsNode(c *ui.Context, graph FlowGraph) {
 	drawerSectionLabel(c, "快速添加程序规则")
 	ui.Column(c).FillWidth().Shrink(0).Padding(10).Gap(8).Radius(10).Background(raised).Border(1, line).Children(func() {
 		progInput := ui.TextInput(c, &a.programProcess).Label("程序名").Placeholder("如 chrome.exe 或 DingTalk.exe").FillWidth()
+		if progInput.Changed() {
+			a.ruleFormError = ""
+		}
 		modeOptions := []string{"直连"}
 		if graph.ProxyFeatureEnabled {
 			modeOptions = []string{"直连", "代理"}
@@ -411,6 +414,9 @@ func (a *App) drawerRulesNode(c *ui.Context, graph FlowGraph) {
 		}
 		if !modeValid {
 			a.topo.QuickRuleMode = targets[0]
+		}
+		if ruleInput.Changed() {
+			a.ruleFormError = ""
 		}
 		if ruleInput.Submitted() && !a.busy && strings.TrimSpace(a.topo.QuickRuleInput) != "" {
 			a.addQuickTopologyRule(graph)

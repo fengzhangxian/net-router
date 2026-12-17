@@ -49,9 +49,10 @@ func renderDNSPresetOrArea(c *ui.Context, value *string, customFlag *bool, label
 	}
 	opts = append(opts, settingsCustomChoiceLabel)
 
+	showCustom := *customFlag || (cur != "" && matchedLabel == "")
 	sel := presets[0].label
 	switch {
-	case *customFlag || (cur != "" && matchedLabel == ""):
+	case showCustom:
 		sel = settingsCustomChoiceLabel
 	case matchedLabel != "":
 		sel = matchedLabel
@@ -62,7 +63,11 @@ func renderDNSPresetOrArea(c *ui.Context, value *string, customFlag *bool, label
 			errMsg = err.Error()
 		}
 	}
-	if settingsSelect(c, &sel, label, opts, 0, errMsg).Disabled(disabled).Changed() {
+	selectErr := errMsg
+	if showCustom {
+		selectErr = ""
+	}
+	if settingsSelect(c, &sel, label, opts, 0, selectErr).Disabled(disabled).Changed() {
 		if sel == settingsCustomChoiceLabel {
 			*customFlag = true
 		} else {

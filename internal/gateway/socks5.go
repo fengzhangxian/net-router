@@ -51,6 +51,16 @@ func isLoopbackProxyAddr(addr string) bool {
 
 var bareProxyProtoCache sync.Map // hostPort -> "http" | "socks5"
 
+// ResetBareProxyProtoCache clears cached bare host:port protocol guesses
+// (called when upstream proxy settings change so a slow first SOCKS5 greeting
+// never permanently sticks an endpoint as HTTP-only).
+func ResetBareProxyProtoCache() {
+	bareProxyProtoCache.Range(func(k, _ any) bool {
+		bareProxyProtoCache.Delete(k)
+		return true
+	})
+}
+
 func splitUpstreamProxyScheme(raw string) (scheme, hostPort string) {
 	trimmed := strings.TrimSpace(raw)
 	if idx := strings.Index(trimmed, "://"); idx > 0 {
@@ -120,6 +130,8 @@ func DialUpstreamProxyTCPBound(ctx context.Context, proxyAddr string, uplink Ada
 			return httpConn, nil
 		} else if errors.Is(httpErr, errProxyRemoteConnect) {
 			bareProxyProtoCache.Store(hostPort, "http")
+			return nil, httpErr
+		} else if errors.Is(httpErr, errProxyDialFailed) {
 			return nil, httpErr
 		}
 		return nil, err
@@ -207,7 +219,7 @@ func DialSOCKS5TCPBound(ctx context.Context, proxyAddr string, uplink AdapterBin
 	}
 	conn, err := dialUpstreamProxyTCP(ctx, hostPort, uplink)
 	if err != nil {
-		return nil, fmt.Errorf("dial upstream proxy %s: %w", proxyAddr, err)
+		return nil, fmt.Errorf("%w: dial upstream proxy %s: %w", errProxyDialFailed, proxyAddr, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
