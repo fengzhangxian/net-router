@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net-router/internal/logging"
 	"net-router/internal/netmon"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -42,6 +43,12 @@ type netMonAggRowView struct {
 	CanDragProc bool
 	DomainText  string
 	HasDomain   bool
+	RoutePath   string
+	RouteKind   string
+	RouteTip    string
+	SpeedText   string
+	SpeedActive bool
+	SpeedHigh   bool
 	Target      string
 	DragIP      string
 	CanDragIP   bool
@@ -60,6 +67,12 @@ type netMonLiveEventView struct {
 	CanDragProc bool
 	DomainText  string
 	HasDomain   bool
+	RoutePath   string
+	RouteKind   string
+	RouteTip    string
+	SpeedText   string
+	SpeedActive bool
+	SpeedHigh   bool
 	Target      string
 	DragIP      string
 	CanDragIP   bool
@@ -108,6 +121,8 @@ type netMonitorUIState struct {
 	// Revision-keyed caches so steady-state frames do zero snapshot rebuilds,
 	// zero fmt.Sprintf, and zero Time.Format calls.
 	liveCacheRev        uint64
+	liveCacheSec        int64
+	liveCacheActiveRate bool
 	liveCacheFilter     netmon.Filter
 	liveCacheSnap       netmon.LiveSnapshot
 	liveProgViews       []netMonProgRowView
@@ -151,17 +166,23 @@ func defaultNetMonitorUIState() netMonitorUIState {
 func (a *App) cachedLiveSnapshot(mon *netmon.Monitor) netmon.LiveSnapshot {
 	filter := a.currentNetMonFilter()
 	rev := mon.Revision()
+	now := time.Now()
+	nowSec := now.Unix()
+	activeTraffic := mon.HasActiveTraffic(now)
 	uiState := &a.netMonUI
 	// Freeze live row order while dragging from Network Monitor so 1Hz packet
 	// arrivals never shift rows underneath the active drag source.
 	if a.quickRoute.activeDrag != nil && uiState.liveCacheRev != 0 && uiState.liveCacheFilter == filter {
 		return uiState.liveCacheSnap
 	}
-	if uiState.liveCacheRev == rev && uiState.liveCacheFilter == filter && rev != 0 {
+	if uiState.liveCacheRev == rev && uiState.liveCacheFilter == filter && rev != 0 &&
+		((!activeTraffic && !uiState.liveCacheActiveRate) || uiState.liveCacheSec == nowSec) {
 		return uiState.liveCacheSnap
 	}
 	snap := mon.LiveSnapshot(filter)
 	uiState.liveCacheRev = snap.Revision
+	uiState.liveCacheSec = nowSec
+	uiState.liveCacheActiveRate = activeTraffic
 	uiState.liveCacheFilter = filter
 	uiState.liveCacheSnap = snap
 	uiState.liveProgViews = resetRowCache(uiState.liveProgViews, len(snap.Programs))
@@ -223,7 +244,35 @@ func formatProgRowView(p netmon.ProgramSummary, isLive bool) netMonProgRowView {
 	}
 }
 
-func formatAggRowView(item netmon.AggregatedRecord, isLive bool) netMonAggRowView {
+func resolveFallbackRouteInfo(routeCtx *netMonRouteContext, pid uint32, proc, procPath, proto, srcIPStr, dstIPStr string, dstPort uint16, domain, path, kind, detail string) (string, string, string) {
+	if path != "" {
+		return path, kind, detail
+	}
+	if routeCtx != nil {
+		var srcIP, dstIP netip.Addr
+		if srcIPStr != "" {
+			srcIP, _ = netip.ParseAddr(srcIPStr)
+		}
+		if dstIPStr != "" {
+			dstIP, _ = netip.ParseAddr(dstIPStr)
+		}
+		if info := routeCtx.resolve(netmon.RouteQuery{
+			PID:         pid,
+			Process:     proc,
+			ProcessPath: procPath,
+			Protocol:    proto,
+			SrcIP:       srcIP,
+			DstIP:       dstIP,
+			DstPort:     dstPort,
+			Domain:      domain,
+		}); info.Path != "" {
+			return info.Path, info.Kind, info.Detail
+		}
+	}
+	return "-", "", ""
+}
+
+func formatAggRowView(item netmon.AggregatedRecord, isLive bool, routeCtx *netMonRouteContext) netMonAggRowView {
 	domainText := item.Domain
 	hasDomain := domainText != ""
 	if !hasDomain {
@@ -245,12 +294,37 @@ func formatAggRowView(item netmon.AggregatedRecord, isLive bool) netMonAggRowVie
 		procTip = item.ProcessPath
 	}
 	dragIP, canDragIP := normalizeNetMonDraggableIP(item.DstIP)
+
+	routePath, routeKind, routeDetail := resolveFallbackRouteInfo(
+		routeCtx, 0, item.Process, item.ProcessPath, item.Protocol,
+		item.SrcIP, item.DstIP, item.DstPort, item.Domain,
+		item.RoutePath, item.RouteKind, item.RouteDetail,
+	)
+	speedText := ""
+	speedActive := false
+	speedHigh := false
+	if isLive {
+		totalBPS := item.SpeedUpBPS + item.SpeedDownBPS
+		speedText = formatNetMonSpeed(totalBPS)
+		speedActive = totalBPS >= 1
+		speedHigh = totalBPS >= 100*1024
+	} else if totalBytes := item.BytesUp + item.BytesDown; totalBytes > 0 {
+		speedText = formatNetMonBytes(totalBytes)
+	}
+	routeTip := buildNetMonRouteTooltip(routeDetail, routePath, isLive, item.SpeedUpBPS, item.SpeedDownBPS, item.BytesUp, item.BytesDown)
+
 	return netMonAggRowView{
 		ready:       true,
 		ProcessTip:  procTip,
 		CanDragProc: isDraggableNetMonProcess(item.Process),
 		DomainText:  domainText,
 		HasDomain:   hasDomain,
+		RoutePath:   routePath,
+		RouteKind:   routeKind,
+		RouteTip:    routeTip,
+		SpeedText:   speedText,
+		SpeedActive: speedActive,
+		SpeedHigh:   speedHigh,
 		Target:      target,
 		DragIP:      dragIP,
 		CanDragIP:   canDragIP,
@@ -263,7 +337,7 @@ func formatAggRowView(item netmon.AggregatedRecord, isLive bool) netMonAggRowVie
 	}
 }
 
-func formatLiveEventView(ev netmon.Event) netMonLiveEventView {
+func formatLiveEventView(ev netmon.Event, routeCtx *netMonRouteContext) netMonLiveEventView {
 	domainText := ev.Domain
 	hasDomain := domainText != ""
 	if !hasDomain {
@@ -281,6 +355,16 @@ func formatLiveEventView(ev netmon.Event) netMonLiveEventView {
 		procTip = ev.ProcessPath
 	}
 	dragIP, canDragIP := normalizeNetMonDraggableIP(ev.DstIP)
+
+	routePath, routeKind, routeDetail := resolveFallbackRouteInfo(
+		routeCtx, ev.PID, ev.Process, ev.ProcessPath, ev.Protocol,
+		ev.SrcIP, ev.DstIP, ev.DstPort, ev.Domain,
+		ev.RoutePath, ev.RouteKind, ev.RouteDetail,
+	)
+	totalBPS := ev.SpeedUpBPS + ev.SpeedDownBPS
+	speedText := formatNetMonSpeed(totalBPS)
+	routeTip := buildNetMonRouteTooltip(routeDetail, routePath, true, ev.SpeedUpBPS, ev.SpeedDownBPS, ev.BytesUp, ev.BytesDown)
+
 	return netMonLiveEventView{
 		ready:       true,
 		TimeText:    ev.Timestamp.Format("15:04:05"),
@@ -288,6 +372,12 @@ func formatLiveEventView(ev netmon.Event) netMonLiveEventView {
 		CanDragProc: isDraggableNetMonProcess(ev.Process),
 		DomainText:  domainText,
 		HasDomain:   hasDomain,
+		RoutePath:   routePath,
+		RouteKind:   routeKind,
+		RouteTip:    routeTip,
+		SpeedText:   speedText,
+		SpeedActive: totalBPS >= 1,
+		SpeedHigh:   totalBPS >= 100*1024,
 		Target:      target,
 		DragIP:      dragIP,
 		CanDragIP:   canDragIP,
@@ -316,6 +406,8 @@ func (a *App) ensureNetMonitor() *netmon.Monitor {
 		EnablePacketSNI: a.netMonUI.SNIEnabled,
 		FlushInterval:   netmon.DefaultFlushInterval,
 	})
+	a.refreshNetMonRouteContext()
+	a.netMonitor.SetRouteResolver(a.resolveNetMonRoute)
 	return a.netMonitor
 }
 
@@ -399,16 +491,19 @@ func (a *App) startNetMonitor() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		var lastRev uint64
+		wasActiveTraffic := false
 		for {
 			select {
 			case <-a.stopCh:
 				return
 			case <-ticker.C:
 				if a.activePage.Load() == int32(pageMonitor) && !a.windowHidden.Load() && a.win != nil {
-					if a.netMonitor != nil {
+					if a.netMonitor != nil && a.netMonitor.Status().Running {
 						rev := a.netMonitor.Revision()
-						if rev != lastRev && a.netMonitor.Status().Running {
+						activeTraffic := a.netMonitor.HasActiveTraffic(time.Now())
+						if rev != lastRev || activeTraffic || wasActiveTraffic {
 							lastRev = rev
+							wasActiveTraffic = activeTraffic
 							a.win.Invalidate()
 						}
 					}

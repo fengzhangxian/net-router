@@ -325,6 +325,8 @@ type App struct {
 	aboutMarkdownOpts       markdown.Options
 	netMonitor              *netmon.Monitor
 	netMonUI                netMonitorUIState
+	netMonRouteCtx          atomic.Pointer[netMonRouteContext]
+	netMonLabelVersion      uint64
 }
 
 const (
@@ -909,6 +911,7 @@ func (a *App) applyAppSettings(settings AppSettings) {
 	}
 	a.wiredDisplayName = settings.WiredDisplayName
 	a.wifiDisplayName = settings.WifiDisplayName
+	a.netMonLabelVersion++
 	a.controllerURL = settings.ControllerURL
 	a.controllerSecret = settings.ControllerSecret
 	a.defaultProxyGroup = settings.DefaultProxyGroup
@@ -1041,6 +1044,8 @@ func (a *App) setAdapterCustomName(id, rawName string) {
 	}
 	a.customAdapterNames = next
 	a.appSettings.AdapterDisplayNames = cloneStringMap(next)
+	a.netMonLabelVersion++
+	a.refreshNetMonRouteContext()
 	if a.settingsBaselineSet {
 		a.settingsBaseline.AdapterDisplayNames = cloneStringMap(next)
 	}
@@ -1160,6 +1165,8 @@ func (a *App) onAdapterLabelsChanged() {
 
 	a.appSettings.WiredDisplayName = strings.TrimSpace(a.wiredDisplayName)
 	a.appSettings.WifiDisplayName = strings.TrimSpace(a.wifiDisplayName)
+	a.netMonLabelVersion++
+	a.refreshNetMonRouteContext()
 	a.wiredChoice = wired
 	a.wifiChoice = wifi
 	if a.ruleTarget == "" || a.ruleTarget == oldWired || a.ruleTarget == a.wired {
@@ -1608,6 +1615,7 @@ func (a *App) stopAutoApplyRetry() {
 func (a *App) setSnapshot(s network.Snapshot) {
 	a.snapshot = s
 	a.snapshotVersion++
+	a.refreshNetMonRouteContext()
 }
 
 func (a *App) stopBackground() {

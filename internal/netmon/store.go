@@ -140,8 +140,20 @@ func (s *HistoryStore) MergeDay(date string, delta []AggregatedRecord) error {
 		k := recordKey(d)
 		if cur, ok := merged[k]; ok {
 			cur.Count += d.Count
+			cur.BytesUp += d.BytesUp
+			cur.BytesDown += d.BytesDown
 			if cur.ProcessPath == "" && d.ProcessPath != "" {
 				cur.ProcessPath = d.ProcessPath
+			}
+			if d.RoutePath != "" && (cur.RoutePath == "" || !d.LastSeen.Before(cur.LastSeen)) {
+				cur.RoutePath = d.RoutePath
+				cur.RouteKind = d.RouteKind
+				cur.RouteDetail = d.RouteDetail
+				if d.SrcIP != "" {
+					cur.SrcIP = d.SrcIP
+				}
+			} else if cur.SrcIP == "" && d.SrcIP != "" {
+				cur.SrcIP = d.SrcIP
 			}
 			if sourcePriority(d.DomainSource) > sourcePriority(cur.DomainSource) {
 				cur.DomainSource = d.DomainSource
@@ -154,6 +166,9 @@ func (s *HistoryStore) MergeDay(date string, delta []AggregatedRecord) error {
 			}
 			merged[k] = cur
 		} else {
+			if d.Count <= 0 {
+				d.Count = 1
+			}
 			merged[k] = d
 		}
 	}
@@ -338,8 +353,20 @@ func (s *HistoryStore) Load(now time.Time, days int, filter Filter) (HistorySnap
 		k := recordKey(r)
 		if cur, ok := merged[k]; ok {
 			cur.Count += r.Count
+			cur.BytesUp += r.BytesUp
+			cur.BytesDown += r.BytesDown
 			if cur.ProcessPath == "" && r.ProcessPath != "" {
 				cur.ProcessPath = r.ProcessPath
+			}
+			if r.RoutePath != "" && (cur.RoutePath == "" || !r.LastSeen.Before(cur.LastSeen)) {
+				cur.RoutePath = r.RoutePath
+				cur.RouteKind = r.RouteKind
+				cur.RouteDetail = r.RouteDetail
+				if r.SrcIP != "" {
+					cur.SrcIP = r.SrcIP
+				}
+			} else if cur.SrcIP == "" && r.SrcIP != "" {
+				cur.SrcIP = r.SrcIP
 			}
 			if sourcePriority(r.DomainSource) > sourcePriority(cur.DomainSource) {
 				cur.DomainSource = r.DomainSource
@@ -402,7 +429,7 @@ func (s *HistoryStore) Load(now time.Time, days int, filter Filter) (HistorySnap
 	cf := compileFilter(filter)
 	records := make([]AggregatedRecord, 0, len(allRecords))
 	for _, r := range allRecords {
-		if cf.matches(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.DstPort) {
+		if cf.matches(r.Process, r.ProcessPath, r.Protocol, r.Domain, r.DstIP, r.RoutePath, r.DstPort) {
 			records = append(records, r)
 		}
 	}

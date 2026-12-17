@@ -174,3 +174,20 @@ func BenchmarkNetMonHistoryLoad7DaysCached(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkNetMonObserveTrafficBatch(b *testing.B) {
+	mon := newWithBackend(Config{DataDir: b.TempDir(), MaxLiveEvents: 2000, FlushInterval: time.Hour}, &fakeBackend{supported: true})
+	now := time.Now()
+	src := netip.MustParseAddr("198.19.254.1")
+	samples := make([]TrafficSample, 32)
+	for i := range samples {
+		dst := netip.AddrFrom4([4]byte{203, 0, 113, byte(i + 1)})
+		mon.ObserveProcess(uint32(2000+i), "downloader.exe", `C:\Apps\downloader.exe`, now)
+		mon.ObserveConnection(uint32(2000+i), "TCP", src, uint16(40000+i), dst, 443, now)
+		samples[i] = TrafficSample{Proto: protoTCP, AddrA: dst, PortA: 443, AddrB: src, PortB: uint16(40000 + i), RX: 65536}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		mon.ObserveTrafficBatch(samples, now)
+	}
+}

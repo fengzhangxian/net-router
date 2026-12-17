@@ -272,6 +272,13 @@ type recentTCPSendSlot struct {
 	unixSec int64
 }
 
+type trafficBatchSlot struct {
+	sample TrafficSample
+	used   bool
+}
+
+const trafficBatchFlushInterval = int64(250 * time.Millisecond)
+
 type windowsETWBackend struct {
 	lifecycleMu   sync.Mutex
 	mu            sync.Mutex
@@ -282,24 +289,143 @@ type windowsETWBackend struct {
 	running       bool
 	deviceMap     []deviceMapping
 	recentTCPSend [256]recentTCPSendSlot
+	recentUDPSend [256]recentTCPSendSlot
+
+	trafficMu        sync.Mutex
+	trafficSlots     [128]trafficBatchSlot
+	lastTrafficFlush int64
+	pendingTraffic   atomic.Bool
 }
 
 // skipHotTCPSend returns true on the single-threaded ETW consumer goroutine
 // when an already-observed TCP flow emits repeat Send events within 2s,
 // avoiding per-packet mutex/process-table contention under high throughput.
 func (b *windowsETWBackend) skipHotTCPSend(pid uint32, srcPort, dstPort uint16, dstIP netip.Addr, nowUnix int64) bool {
+	return skipHotSendSlot(&b.recentTCPSend, pid, srcPort, dstPort, dstIP, nowUnix, 2)
+}
+
+func (b *windowsETWBackend) skipHotUDPSend(pid uint32, srcPort, dstPort uint16, dstIP netip.Addr, nowUnix int64) bool {
+	return skipHotSendSlot(&b.recentUDPSend, pid, srcPort, dstPort, dstIP, nowUnix, 1)
+}
+
+func skipHotSendSlot(table *[256]recentTCPSendSlot, pid uint32, srcPort, dstPort uint16, dstIP netip.Addr, nowUnix, windowSec int64) bool {
 	h := pid ^ (uint32(srcPort) << 16) ^ uint32(dstPort)
 	if dstIP.Is4() {
 		a4 := dstIP.As4()
 		h ^= uint32(a4[2])<<8 | uint32(a4[3])
 	}
 	idx := (h ^ (h >> 8) ^ (h >> 16)) & 255
-	slot := &b.recentTCPSend[idx]
-	if delta := nowUnix - slot.unixSec; slot.pid == pid && slot.srcPort == srcPort && slot.dstPort == dstPort && slot.dstIP == dstIP && delta >= 0 && delta < 2 {
+	slot := &table[idx]
+	if delta := nowUnix - slot.unixSec; slot.pid == pid && slot.srcPort == srcPort && slot.dstPort == dstPort && slot.dstIP == dstIP && delta >= 0 && delta < windowSec {
 		return true
 	}
 	*slot = recentTCPSendSlot{pid: pid, srcPort: srcPort, dstPort: dstPort, dstIP: dstIP, unixSec: nowUnix}
 	return false
+}
+
+func (b *windowsETWBackend) HasPendingTraffic() bool {
+	return b != nil && b.pendingTraffic.Load()
+}
+
+func (b *windowsETWBackend) FlushTraffic(m *Monitor, now time.Time) {
+	if b == nil || m == nil || !b.pendingTraffic.Load() {
+		return
+	}
+	var drained [128]TrafficSample
+	n := 0
+	b.trafficMu.Lock()
+	for i := range b.trafficSlots {
+		if b.trafficSlots[i].used {
+			drained[n] = b.trafficSlots[i].sample
+			n++
+			b.trafficSlots[i] = trafficBatchSlot{}
+		}
+	}
+	b.lastTrafficFlush = now.UnixNano()
+	b.pendingTraffic.Store(false)
+	b.trafficMu.Unlock()
+	if n > 0 {
+		m.ObserveTrafficBatch(drained[:n], now)
+	}
+}
+
+func (b *windowsETWBackend) recordTraffic(m *Monitor, proto uint8, addrA netip.Addr, portA uint16, addrB netip.Addr, portB uint16, tx, rx uint64, now time.Time) {
+	if b == nil || m == nil || (tx == 0 && rx == 0) {
+		return
+	}
+	addrA = addrA.Unmap()
+	addrB = addrB.Unmap()
+	if !addrA.IsValid() || !addrB.IsValid() || addrA.IsLoopback() || addrB.IsLoopback() {
+		return
+	}
+	// Symmetric hash so both Send (local->remote) and Recv (remote->local)
+	// land on the exact same slot and coalesce without eviction.
+	h := uint32(proto) ^ uint32(portA) ^ uint32(portB)
+	if addrA.Is4() && addrB.Is4() {
+		a4 := addrA.As4()
+		b4 := addrB.As4()
+		h ^= uint32(a4[2]^b4[2])<<8 | uint32(a4[3]^b4[3])
+	} else if addrA.Is6() && addrB.Is6() {
+		a16 := addrA.As16()
+		b16 := addrB.As16()
+		h ^= uint32(a16[14]^b16[14])<<8 | uint32(a16[15]^b16[15])
+	}
+	idx := (h ^ (h >> 7) ^ (h >> 14)) & 127
+
+	nowNano := now.UnixNano()
+	var flushBuf [128]TrafficSample
+	flushN := 0
+
+	b.trafficMu.Lock()
+	slot := &b.trafficSlots[idx]
+	sameForward := slot.used && slot.sample.Proto == proto &&
+		slot.sample.AddrA == addrA && slot.sample.PortA == portA &&
+		slot.sample.AddrB == addrB && slot.sample.PortB == portB
+	sameReverse := !sameForward && slot.used && slot.sample.Proto == proto &&
+		slot.sample.AddrA == addrB && slot.sample.PortA == portB &&
+		slot.sample.AddrB == addrA && slot.sample.PortB == portA
+	if sameForward || sameReverse {
+		slot.sample.TX += tx
+		slot.sample.RX += rx
+	} else {
+		if slot.used {
+			flushBuf[flushN] = slot.sample
+			flushN++
+		}
+		*slot = trafficBatchSlot{
+			sample: TrafficSample{
+				Proto: proto,
+				AddrA: addrA,
+				PortA: portA,
+				AddrB: addrB,
+				PortB: portB,
+				TX:    tx,
+				RX:    rx,
+			},
+			used: true,
+		}
+	}
+	if !b.pendingTraffic.Load() {
+		b.pendingTraffic.Store(true)
+	}
+	if b.lastTrafficFlush == 0 {
+		b.lastTrafficFlush = nowNano
+	} else if nowNano-b.lastTrafficFlush >= trafficBatchFlushInterval || nowNano < b.lastTrafficFlush {
+		for i := range b.trafficSlots {
+			if b.trafficSlots[i].used {
+				flushBuf[flushN] = b.trafficSlots[i].sample
+				flushN++
+				b.trafficSlots[i] = trafficBatchSlot{}
+			}
+		}
+		b.lastTrafficFlush = nowNano
+		b.pendingTraffic.Store(false)
+	}
+	b.trafficMu.Unlock()
+
+	if flushN > 0 {
+		m.ObserveTrafficBatch(flushBuf[:flushN], now)
+	}
 }
 
 func newPlatformBackend() captureBackend {
@@ -325,6 +451,12 @@ func (b *windowsETWBackend) Start(m *Monitor, enableSNI bool) error {
 	b.mon = m
 	b.deviceMap = buildDosDeviceMap()
 	b.recentTCPSend = [256]recentTCPSendSlot{}
+	b.recentUDPSend = [256]recentTCPSendSlot{}
+	b.trafficMu.Lock()
+	b.trafficSlots = [128]trafficBatchSlot{}
+	b.lastTrafficFlush = 0
+	b.pendingTraffic.Store(false)
+	b.trafficMu.Unlock()
 
 	sessionHandle, err := startETWSession(etwSessionName)
 	if err != nil {
@@ -398,6 +530,9 @@ func (b *windowsETWBackend) Stop() {
 		procCloseTrace.Call(traceHandle)
 	}
 	b.wg.Wait()
+	if b.mon != nil {
+		b.FlushTraffic(b.mon, time.Now())
+	}
 
 	activeBackendPtr.CompareAndSwap(b, nil)
 }
@@ -533,7 +668,7 @@ func onETWEventRecord(rec *eventRecord) uintptr {
 	case guidKernelNetwork:
 		mon.evKernelNet.Add(1)
 		switch id {
-		case 10, 12, 26, 28, 42, 58:
+		case 10, 11, 12, 26, 27, 28, 42, 43, 58, 59:
 			data := unsafe.Slice(rec.UserData, int(rec.UserDataLength))
 			handleKernelNetworkEvent(b, mon, id, data, time.Now())
 		}
@@ -565,47 +700,117 @@ func handleKernelNetworkEvent(eb *windowsETWBackend, m *Monitor, id uint16, b []
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
 		dstIP := netip.AddrFrom4([4]byte{b[8], b[9], b[10], b[11]})
 		srcIP := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		dstPort := binary.BigEndian.Uint16(b[16:18])
 		srcPort := binary.BigEndian.Uint16(b[18:20])
-		if id == 10 && eb != nil && eb.skipHotTCPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+		if id != 10 || eb == nil || !eb.skipHotTCPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+			m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
+		}
+		if id == 10 && size > 0 && eb != nil {
+			eb.recordTraffic(m, protoTCP, srcIP, srcPort, dstIP, dstPort, size, 0, now)
+		}
+	case 11: // TCPv4 Recv
+		if len(b) < 20 || eb == nil {
 			return
 		}
-		m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
+		if size == 0 {
+			return
+		}
+		daddr := netip.AddrFrom4([4]byte{b[8], b[9], b[10], b[11]})
+		saddr := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		dport := binary.BigEndian.Uint16(b[16:18])
+		sport := binary.BigEndian.Uint16(b[18:20])
+		eb.recordTraffic(m, protoTCP, daddr, dport, saddr, sport, 0, size, now)
 	case 26, 28: // TCPv6 Send / Connect
 		if len(b) < 44 {
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
 		dstIP := netip.AddrFrom16([16]byte(b[8:24]))
 		srcIP := netip.AddrFrom16([16]byte(b[24:40]))
 		dstPort := binary.BigEndian.Uint16(b[40:42])
 		srcPort := binary.BigEndian.Uint16(b[42:44])
-		if id == 26 && eb != nil && eb.skipHotTCPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+		if id != 26 || eb == nil || !eb.skipHotTCPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+			m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
+		}
+		if id == 26 && size > 0 && eb != nil {
+			eb.recordTraffic(m, protoTCP, srcIP, srcPort, dstIP, dstPort, size, 0, now)
+		}
+	case 27: // TCPv6 Recv
+		if len(b) < 44 || eb == nil {
 			return
 		}
-		m.ObserveConnection(pid, "TCP", srcIP, srcPort, dstIP, dstPort, now)
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
+		if size == 0 {
+			return
+		}
+		daddr := netip.AddrFrom16([16]byte(b[8:24]))
+		saddr := netip.AddrFrom16([16]byte(b[24:40]))
+		dport := binary.BigEndian.Uint16(b[40:42])
+		sport := binary.BigEndian.Uint16(b[42:44])
+		eb.recordTraffic(m, protoTCP, daddr, dport, saddr, sport, 0, size, now)
 	case 42: // UDPv4 Send
 		if len(b) < 20 {
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
 		dstIP := netip.AddrFrom4([4]byte{b[8], b[9], b[10], b[11]})
 		srcIP := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 		dstPort := binary.BigEndian.Uint16(b[16:18])
 		srcPort := binary.BigEndian.Uint16(b[18:20])
-		m.ObserveConnection(pid, "UDP", srcIP, srcPort, dstIP, dstPort, now)
+		if eb == nil || !eb.skipHotUDPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+			m.ObserveConnection(pid, "UDP", srcIP, srcPort, dstIP, dstPort, now)
+		}
+		if size > 0 && eb != nil {
+			eb.recordTraffic(m, protoUDP, srcIP, srcPort, dstIP, dstPort, size, 0, now)
+		}
+	case 43: // UDPv4 Recv
+		if len(b) < 20 || eb == nil {
+			return
+		}
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
+		if size == 0 {
+			return
+		}
+		daddr := netip.AddrFrom4([4]byte{b[8], b[9], b[10], b[11]})
+		saddr := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		dport := binary.BigEndian.Uint16(b[16:18])
+		sport := binary.BigEndian.Uint16(b[18:20])
+		eb.recordTraffic(m, protoUDP, daddr, dport, saddr, sport, 0, size, now)
 	case 58: // UDPv6 Send
 		if len(b) < 44 {
 			return
 		}
 		pid := binary.LittleEndian.Uint32(b[0:4])
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
 		dstIP := netip.AddrFrom16([16]byte(b[8:24]))
 		srcIP := netip.AddrFrom16([16]byte(b[24:40]))
 		dstPort := binary.BigEndian.Uint16(b[40:42])
 		srcPort := binary.BigEndian.Uint16(b[42:44])
-		m.ObserveConnection(pid, "UDP", srcIP, srcPort, dstIP, dstPort, now)
+		if eb == nil || !eb.skipHotUDPSend(pid, srcPort, dstPort, dstIP, now.Unix()) {
+			m.ObserveConnection(pid, "UDP", srcIP, srcPort, dstIP, dstPort, now)
+		}
+		if size > 0 && eb != nil {
+			eb.recordTraffic(m, protoUDP, srcIP, srcPort, dstIP, dstPort, size, 0, now)
+		}
+	case 59: // UDPv6 Recv
+		if len(b) < 44 || eb == nil {
+			return
+		}
+		size := uint64(binary.LittleEndian.Uint32(b[4:8]))
+		if size == 0 {
+			return
+		}
+		daddr := netip.AddrFrom16([16]byte(b[8:24]))
+		saddr := netip.AddrFrom16([16]byte(b[24:40]))
+		dport := binary.BigEndian.Uint16(b[40:42])
+		sport := binary.BigEndian.Uint16(b[42:44])
+		eb.recordTraffic(m, protoUDP, daddr, dport, saddr, sport, 0, size, now)
 	}
 }
 

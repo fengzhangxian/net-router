@@ -331,3 +331,108 @@ func TestPortFilterAndEmptyDomainConsolidation(t *testing.T) {
 		t.Fatalf("expected 3 records matching port 5055, got %d", len(portSnap.Records))
 	}
 }
+
+func TestMonitorRouteResolverTrafficSpeedAndSNIUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	fb := &fakeBackend{supported: true}
+	mon := newWithBackend(Config{
+		DataDir:         dir,
+		RetentionDays:   7,
+		MaxLiveEvents:   100,
+		EnablePacketSNI: true,
+		FlushInterval:   time.Hour,
+	}, fb)
+
+	now := time.Now()
+	srcIP := netip.MustParseAddr("198.19.254.1")
+	dstIP := netip.MustParseAddr("203.0.113.40")
+	mon.ObserveProcess(5151, "browser.exe", `C:\Apps\browser.exe`, now)
+
+	// 1. Connection observed before route resolver is attached -> initially empty route.
+	mon.ObserveConnection(5151, "TCP", srcIP, 55001, dstIP, 443, now)
+	mon.SetRouteResolver(func(q RouteQuery) RouteInfo {
+		if q.Domain == "proxy.example.invalid" {
+			return RouteInfo{Path: "代理 → WLAN", Kind: "proxy", Detail: "路由路径：透明网关 → 上游代理 → WLAN"}
+		}
+		return RouteInfo{Path: "直连 → Eth0", Kind: "direct", Detail: "路由路径：透明网关 → 直连 → Eth0"}
+	})
+	mon.BackfillEmptyRoutes()
+
+	snap := mon.LiveSnapshot(Filter{})
+	if len(snap.Events) != 1 || snap.Events[0].RoutePath != "直连 → Eth0" || snap.Events[0].RouteKind != "direct" {
+		t.Fatalf("expected backfilled direct route, got %+v", snap.Events)
+	}
+
+	// 2. Record TX (forward 5-tuple) and RX (reversed 5-tuple, matching Windows ETW Recv).
+	mon.ObserveTraffic("TCP", srcIP, 55001, dstIP, 443, 16*1024, 0, now)
+	mon.ObserveTraffic("TCP", dstIP, 443, srcIP, 55001, 0, 128*1024, now)
+
+	// 3. SNI reveals proxy.example.invalid -> route must re-resolve to proxy AND keep traffic/speed.
+	mon.ObservePacketHost("TCP", srcIP, 55001, dstIP, 443, "proxy.example.invalid", SourceSNI, now)
+
+	snap = mon.LiveSnapshot(Filter{})
+	if len(snap.Records) != 1 {
+		t.Fatalf("expected 1 upgraded record, got %d: %+v", len(snap.Records), snap.Records)
+	}
+	rec := snap.Records[0]
+	if rec.RoutePath != "代理 → WLAN" || rec.RouteKind != "proxy" {
+		t.Fatalf("expected upgraded proxy route, got %+v", rec)
+	}
+	if rec.BytesUp != 16*1024 || rec.BytesDown != 128*1024 {
+		t.Fatalf("expected preserved TX/RX bytes (16KB/128KB), got up=%d down=%d", rec.BytesUp, rec.BytesDown)
+	}
+	if rec.SpeedUpBPS <= 0 || rec.SpeedDownBPS <= 0 {
+		t.Fatalf("expected positive live speeds, got up=%.1f down=%.1f", rec.SpeedUpBPS, rec.SpeedDownBPS)
+	}
+	if len(snap.Events) != 1 || snap.Events[0].RoutePath != "代理 → WLAN" || snap.Events[0].SpeedDownBPS <= 0 {
+		t.Fatalf("expected live event route & speed, got %+v", snap.Events)
+	}
+	if len(snap.Programs) != 1 || snap.Programs[0].BytesDown != 128*1024 || snap.Programs[0].SpeedDownBPS <= 0 {
+		t.Fatalf("expected program summary traffic aggregation, got %+v", snap.Programs)
+	}
+
+	// 4. Filter by route path keyword works.
+	filtered := mon.LiveSnapshot(Filter{Query: "WLAN"})
+	if len(filtered.Records) != 1 || len(filtered.Events) != 1 {
+		t.Fatalf("expected route filter query to match WLAN, got records=%d events=%d", len(filtered.Records), len(filtered.Events))
+	}
+
+	// 5. History persistence retains RoutePath and cumulative BytesUp/BytesDown.
+	hist, err := mon.HistorySnapshot(7, Filter{Query: "代理"})
+	if err != nil {
+		t.Fatalf("HistorySnapshot: %v", err)
+	}
+	if len(hist.Records) != 1 || hist.Records[0].RoutePath != "代理 → WLAN" || hist.Records[0].BytesDown != 128*1024 {
+		t.Fatalf("unexpected persisted history record: %+v", hist.Records)
+	}
+
+	// 6. Rate meter decays to zero once outside the active window.
+	var rm rateMeter
+	t0 := time.Unix(1000, 0)
+	rm.add(1000, 1024, 4096)
+	up1, down1 := rm.rates(t0.Add(500 * time.Millisecond))
+	if up1 <= 0 || down1 <= 0 {
+		t.Fatalf("expected active rates at +500ms, got up=%.1f down=%.1f", up1, down1)
+	}
+	up2, down2 := rm.rates(t0.Add(5 * time.Second))
+	if up2 != 0 || down2 != 0 {
+		t.Fatalf("expected zero decayed rates at +5s, got up=%.1f down=%.1f", up2, down2)
+	}
+
+	// 7. Post-flush traffic on a long-lived connection must still persist to daily
+	// history without inflating connection Count.
+	mon.ObserveTraffic("TCP", dstIP, 443, srcIP, 55001, 0, 256*1024, now.Add(35*time.Second))
+	histAfter, err := mon.HistorySnapshot(7, Filter{Query: "proxy.example.invalid"})
+	if err != nil {
+		t.Fatalf("HistorySnapshot after post-flush traffic: %v", err)
+	}
+	if len(histAfter.Records) != 1 {
+		t.Fatalf("expected 1 record after post-flush traffic, got %d", len(histAfter.Records))
+	}
+	if histAfter.Records[0].Count != 1 {
+		t.Fatalf("expected Count to remain 1 (no double counting), got %d", histAfter.Records[0].Count)
+	}
+	if histAfter.Records[0].BytesDown != 384*1024 {
+		t.Fatalf("expected cumulative BytesDown=384KB after post-flush traffic, got %d", histAfter.Records[0].BytesDown)
+	}
+}

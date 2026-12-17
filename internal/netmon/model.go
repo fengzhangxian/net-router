@@ -1,6 +1,7 @@
 package netmon
 
 import (
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -60,6 +61,30 @@ func (c Config) normalized() Config {
 	return c
 }
 
+// RouteInfo describes the resolved routing path for an observed network request.
+type RouteInfo struct {
+	Path   string // Concise path for table display, e.g. "代理 → WLAN" or "直连 → 以太网"
+	Kind   string // Semantic route category: "proxy", "direct", "vpn", "reject", ""
+	Detail string // Full hop chain, matched rule, and reason for hover tooltips
+}
+
+// RouteQuery carries flow metadata needed to resolve how a request is routed.
+type RouteQuery struct {
+	PID         uint32
+	Process     string
+	ProcessPath string
+	Protocol    string
+	SrcIP       netip.Addr
+	SrcPort     uint16
+	DstIP       netip.Addr
+	DstPort     uint16
+	Domain      string
+}
+
+// RouteResolver resolves the routing path for an observed flow.
+// Implementations must be fast, lock-free/non-blocking, and must not call back into Monitor.
+type RouteResolver func(RouteQuery) RouteInfo
+
 // Event represents one observed outbound network request in the live stream.
 type Event struct {
 	ID           uint64    `json:"id"`
@@ -68,10 +93,18 @@ type Event struct {
 	Process      string    `json:"process"`
 	ProcessPath  string    `json:"processPath,omitempty"`
 	Protocol     string    `json:"protocol"`
+	SrcIP        string    `json:"srcIP,omitempty"`
 	DstIP        string    `json:"dstIP"`
 	DstPort      uint16    `json:"dstPort"`
 	Domain       string    `json:"domain,omitempty"`
 	DomainSource string    `json:"domainSource,omitempty"`
+	RoutePath    string    `json:"routePath,omitempty"`
+	RouteKind    string    `json:"routeKind,omitempty"`
+	RouteDetail  string    `json:"routeDetail,omitempty"`
+	SpeedUpBPS   float64   `json:"speedUpBPS,omitempty"`
+	SpeedDownBPS float64   `json:"speedDownBPS,omitempty"`
+	BytesUp      uint64    `json:"bytesUp,omitempty"`
+	BytesDown    uint64    `json:"bytesDown,omitempty"`
 }
 
 // AggregatedRecord summarizes repeated requests to the same target by one program.
@@ -80,9 +113,17 @@ type AggregatedRecord struct {
 	ProcessPath  string    `json:"processPath,omitempty"`
 	Protocol     string    `json:"protocol"`
 	Domain       string    `json:"domain,omitempty"`
+	SrcIP        string    `json:"srcIP,omitempty"`
 	DstIP        string    `json:"dstIP"`
 	DstPort      uint16    `json:"dstPort"`
 	DomainSource string    `json:"domainSource,omitempty"`
+	RoutePath    string    `json:"routePath,omitempty"`
+	RouteKind    string    `json:"routeKind,omitempty"`
+	RouteDetail  string    `json:"routeDetail,omitempty"`
+	SpeedUpBPS   float64   `json:"-"`
+	SpeedDownBPS float64   `json:"-"`
+	BytesUp      uint64    `json:"bytesUp,omitempty"`
+	BytesDown    uint64    `json:"bytesDown,omitempty"`
 	Count        int64     `json:"count"`
 	FirstSeen    time.Time `json:"firstSeen"`
 	LastSeen     time.Time `json:"lastSeen"`
@@ -95,6 +136,10 @@ type ProgramSummary struct {
 	RequestCount  int64
 	UniqueDomains int
 	UniqueIPs     int
+	SpeedUpBPS    float64
+	SpeedDownBPS  float64
+	BytesUp       uint64
+	BytesDown     uint64
 	LastSeen      time.Time
 	Items         []AggregatedRecord
 }
@@ -136,7 +181,7 @@ func compileFilter(f Filter) compiledFilter {
 	}
 }
 
-func (cf compiledFilter) matches(process, processPath, proto, domain, dstIP string, dstPort uint16) bool {
+func (cf compiledFilter) matches(process, processPath, proto, domain, dstIP, routePath string, dstPort uint16) bool {
 	if cf.proto != "" && !strings.EqualFold(proto, cf.proto) {
 		return false
 	}
@@ -150,6 +195,7 @@ func (cf compiledFilter) matches(process, processPath, proto, domain, dstIP stri
 		if containsLowerASCII(process, cf.queryLower) ||
 			containsLowerASCII(domain, cf.queryLower) ||
 			containsLowerASCII(dstIP, cf.queryLower) ||
+			containsLowerASCII(routePath, cf.queryLower) ||
 			containsLowerASCII(processPath, cf.queryLower) {
 			return true
 		}
@@ -169,7 +215,8 @@ func (cf compiledFilter) matches(process, processPath, proto, domain, dstIP stri
 	if strings.Contains(strings.ToLower(process), cf.queryLower) ||
 		strings.Contains(strings.ToLower(processPath), cf.queryLower) ||
 		strings.Contains(strings.ToLower(domain), cf.queryLower) ||
-		strings.Contains(strings.ToLower(dstIP), cf.queryLower) {
+		strings.Contains(strings.ToLower(dstIP), cf.queryLower) ||
+		strings.Contains(strings.ToLower(routePath), cf.queryLower) {
 		return true
 	}
 	return false
@@ -300,7 +347,7 @@ type HistorySnapshot struct {
 }
 
 func matchesFilter(process, processPath, proto, domain, dstIP string, dstPort uint16, f Filter) bool {
-	return compileFilter(f).matches(process, processPath, proto, domain, dstIP, dstPort)
+	return compileFilter(f).matches(process, processPath, proto, domain, dstIP, "", dstPort)
 }
 
 // consolidateEmptyDomainRecords merges a domainless ("仅 IP") row into a named
@@ -355,8 +402,22 @@ func consolidateEmptyDomainRecords(records []AggregatedRecord) []AggregatedRecor
 		if dstIdx, ok := namedIdx[k]; ok && dstIdx >= 0 {
 			dst := &records[dstIdx]
 			dst.Count += r.Count
+			dst.BytesUp += r.BytesUp
+			dst.BytesDown += r.BytesDown
+			dst.SpeedUpBPS += r.SpeedUpBPS
+			dst.SpeedDownBPS += r.SpeedDownBPS
 			if dst.ProcessPath == "" && r.ProcessPath != "" {
 				dst.ProcessPath = r.ProcessPath
+			}
+			if r.RoutePath != "" && (dst.RoutePath == "" || r.LastSeen.After(dst.LastSeen)) {
+				dst.RoutePath = r.RoutePath
+				dst.RouteKind = r.RouteKind
+				dst.RouteDetail = r.RouteDetail
+				if r.SrcIP != "" {
+					dst.SrcIP = r.SrcIP
+				}
+			} else if dst.SrcIP == "" && r.SrcIP != "" {
+				dst.SrcIP = r.SrcIP
 			}
 			if !r.FirstSeen.IsZero() && (dst.FirstSeen.IsZero() || r.FirstSeen.Before(dst.FirstSeen)) {
 				dst.FirstSeen = r.FirstSeen
@@ -457,6 +518,10 @@ func buildProgramSummaries(records []AggregatedRecord) []ProgramSummary {
 			g.summary.ProcessPath = r.ProcessPath
 		}
 		g.summary.RequestCount += r.Count
+		g.summary.SpeedUpBPS += r.SpeedUpBPS
+		g.summary.SpeedDownBPS += r.SpeedDownBPS
+		g.summary.BytesUp += r.BytesUp
+		g.summary.BytesDown += r.BytesDown
 		if r.LastSeen.After(g.summary.LastSeen) {
 			g.summary.LastSeen = r.LastSeen
 		}
