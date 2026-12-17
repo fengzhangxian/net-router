@@ -2,6 +2,7 @@ package app
 
 import (
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -86,7 +87,7 @@ func TestQuickRouteApplyAndUndoProgramDomainIP(t *testing.T) {
 	ok := a.applyQuickRouteFromNetMon(topoDragPayload{
 		Kind:        topoDragNetMonProgram,
 		Label:       "chrome.exe",
-		ProcessPath: `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		ProcessPath: filepath.Join(t.TempDir(), "chrome.exe"),
 	}, quickRouteTarget{Kind: quickTargetProxy, DisplayName: "代理内核"}, graph)
 	if !ok {
 		t.Fatalf("expected program->proxy apply to succeed, status=%q", a.status)

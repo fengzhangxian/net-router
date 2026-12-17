@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.18.6
+
+- **修复 macOS 跨平台构建与单元测试失败**：
+  - [dialer_other.go](internal/gateway/dialer_other.go)：补齐非 Windows 平台 `DialBoundTCP` / `DialBoundUDP` / `ListenBoundUDP` 对无效出站网卡（非回环目标）的拒绝保护，与 Windows 反回环语义保持一致。
+  - [netmon_quick_route_test.go](internal/app/netmon_quick_route_test.go)：移除硬编码 Windows 盘符路径，改用 `filepath.Join(t.TempDir(), ...)` 适配 macOS 绝对路径校验。
+
 ## 0.18.5
 
 - **第四轮零缺陷门禁验证与最终收口**：
