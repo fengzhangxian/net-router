@@ -601,11 +601,15 @@ func TestModeCardStatusOceanSkinAndFailover(t *testing.T) {
 		t.Fatalf("gateway fault = (%q, %q), want (透明网关异常, 异常)", mode, badge)
 	}
 
-	// 4. Intentional wired mode -> "直连中"
+	// 4. Intentional wired mode -> "直连中", wired->wifi failover -> "已切回"
 	a.scheme.Mode = "wired"
 	a.effectiveMode = "wired"
 	if mode, badge, _ := a.modeCardStatus(); mode != "主线路直连" || badge != "直连中" {
 		t.Fatalf("intentional wired = (%q, %q), want (主线路直连, 直连中)", mode, badge)
+	}
+	a.effectiveMode = "wifi"
+	if mode, badge, _ := a.modeCardStatus(); mode != "仅无线（直连）" || badge != "已切回" {
+		t.Fatalf("wired->wifi failover = (%q, %q), want (仅无线（直连）, 已切回)", mode, badge)
 	}
 }
 

@@ -2417,6 +2417,9 @@ func (a *App) modeCardStatus() (string, string, ui.Color) {
 		return "通用网络路由", "运行中", healthyGreen
 	}
 	if a.scheme.Mode == "wired" {
+		if eff == "wifi" {
+			return "仅无线（直连）", "已切回", warning
+		}
 		return "主线路直连", "直连中", blue
 	}
 	// Check critical gateway faults before Wi-Fi failover so a broken gateway is
@@ -2433,13 +2436,7 @@ func (a *App) modeCardStatus() (string, string, ui.Color) {
 	}
 	if a.scheme.Mode == "wifi" || eff == "wifi" {
 		if failover {
-			if effectiveModeDirect(a.scheme.Mode, "wifi") {
-				return "仅无线（直连）", "已切回", warning
-			}
 			return "仅无线", "已切回", warning
-		}
-		if effectiveModeDirect(a.scheme.Mode, "wifi") {
-			return "仅无线（直连）", "直连中", blue
 		}
 		return "仅无线", "运行中", healthyGreen
 	}
