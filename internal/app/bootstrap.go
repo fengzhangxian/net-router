@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -415,6 +416,9 @@ func Run() {
 		time.Sleep(100 * time.Millisecond)
 	}
 	defer guard.Close()
+	if crashErr := installCrashOutput(*dataDir); crashErr != nil {
+		logging.AppendRuntimeLog(*dataDir, "崩溃日志初始化失败："+crashErr.Error())
+	}
 	// Holding the instance guard, no other sync can be running: an unfinished
 	// journal means the previous process died mid-apply.
 	if recovered, recoverErr := recoverInterruptedApply(*dataDir); recoverErr != nil {
@@ -544,6 +548,7 @@ func Run() {
 	}()
 	defer func() {
 		if r := recover(); r != nil {
+			appendCrashStack(*dataDir, fmt.Sprintf("主进程未捕获异常(%v)", r), debug.Stack())
 			logging.AppendRuntimeLog(*dataDir, fmt.Sprintf("主进程发生未捕获异常(%v)，正在紧急还原网络", r))
 			app.stopBackground()
 			app.restoreTempFailoverMetric()

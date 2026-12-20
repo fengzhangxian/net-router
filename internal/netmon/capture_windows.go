@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"net-router/internal/logging"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,6 +251,7 @@ var (
 	activeBackendPtr atomic.Pointer[windowsETWBackend]
 	etwCallbackOnce  sync.Once
 	etwCallbackPtr   uintptr
+	etwLastPanicSec  atomic.Int64
 )
 
 func getETWCallback() uintptr {
@@ -373,7 +376,9 @@ func (b *windowsETWBackend) recordTraffic(m *Monitor, proto uint8, addrA netip.A
 	idx := (h ^ (h >> 7) ^ (h >> 14)) & 127
 
 	nowNano := now.UnixNano()
-	var flushBuf [128]TrafficSample
+	// Capacity must hold 1 evicted slot on collision plus all 128 drained slots
+	// when a hash collision coincides with a 250ms full-table flush.
+	var flushBuf [len(b.trafficSlots) + 1]TrafficSample
 	flushN := 0
 
 	b.trafficMu.Lock()
@@ -388,7 +393,7 @@ func (b *windowsETWBackend) recordTraffic(m *Monitor, proto uint8, addrA netip.A
 		slot.sample.TX += tx
 		slot.sample.RX += rx
 	} else {
-		if slot.used {
+		if slot.used && flushN < len(flushBuf) {
 			flushBuf[flushN] = slot.sample
 			flushN++
 		}
@@ -412,7 +417,7 @@ func (b *windowsETWBackend) recordTraffic(m *Monitor, proto uint8, addrA netip.A
 		b.lastTrafficFlush = nowNano
 	} else if nowNano-b.lastTrafficFlush >= trafficBatchFlushInterval || nowNano < b.lastTrafficFlush {
 		for i := range b.trafficSlots {
-			if b.trafficSlots[i].used {
+			if b.trafficSlots[i].used && flushN < len(flushBuf) {
 				flushBuf[flushN] = b.trafficSlots[i].sample
 				flushN++
 				b.trafficSlots[i] = trafficBatchSlot{}
@@ -661,6 +666,19 @@ func onETWEventRecord(rec *eventRecord) uintptr {
 	}
 
 	mon := b.mon
+	defer func() {
+		if r := recover(); r != nil {
+			nowSec := time.Now().Unix()
+			prev := etwLastPanicSec.Load()
+			if nowSec-prev >= 60 && etwLastPanicSec.CompareAndSwap(prev, nowSec) {
+				root := mon.cfg.DataDir
+				if root != "" {
+					root = filepath.Dir(root)
+					logging.AppendRuntimeLog(root, fmt.Sprintf("网络监控 ETW 回调发生异常（已拦截保护）：%v\n%s", r, string(debug.Stack())))
+				}
+			}
+		}
+	}()
 	prov := rec.EventHeader.ProviderId
 	id := rec.EventHeader.EventDescriptor.Id
 
