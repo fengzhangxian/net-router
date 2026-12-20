@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.18.9
+
+- **全库崩溃与并发安全专项审查修复**：
+  - **修复 Windows 上游连通性探测 `GetBestRoute2` 悬空栈指针崩溃**：`ipForwardRouteStaysOnInterface` 原先先将栈上结构体 `&srcSA` 转为中间变量 `srcPtr` 再传入 `.Call(...)`，在后台协程栈扩容搬移时可能触发 `0xC0000005` 非法内存访问；现改为直接在 `.Call(...)` 参数列表内联传入 `uintptr(unsafe.Pointer(&srcSA))`，经编译器逃逸分析确认 `srcSA` 稳定分配至堆内存。
+  - **修复更新下载并发退出时的空函数指针崩溃**：新增 `updateCancelMu` 保护 `a.updateCancel` 的读写与取消调用，防止系统退出信号协程与 UI 线程并发清零时触发 `nil pointer dereference` 并跳过退出清理。
+  - **加固 ETW 路径映射与 DNS 并发读写**：`ntPathToDosPath` 改用 `strings.EqualFold` 按原始字节长度匹配，消除特殊 Unicode 字符大小写长度变化引发的切片越界风险；透明网关多上游 DNS 竞速前克隆请求报文避免复用缓冲区数据竞争；托管 DNS `prepareRoots` 写回 `LastAddress` 时补齐互斥锁与边界检查。
+
 ## 0.18.8
 
 - **修复网络监控高并发流量刷盘越界闪退并补齐后台崩溃日志**：

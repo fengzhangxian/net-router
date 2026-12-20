@@ -138,7 +138,9 @@ func (a *App) startOneClickUpdate() {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	a.updateCancelMu.Lock()
 	a.updateCancel = cancel
+	a.updateCancelMu.Unlock()
 	a.updateState.Downloading = true
 	a.updateState.ErrorText = ""
 	a.updateState.Downloaded = 0
@@ -165,7 +167,9 @@ func (a *App) startOneClickUpdate() {
 		})
 		a.postUI(func() {
 			a.updateState.Downloading = false
+			a.updateCancelMu.Lock()
 			a.updateCancel = nil
+			a.updateCancelMu.Unlock()
 			if err != nil {
 				a.updateState.ErrorText = err.Error()
 				a.updateState.StatusText = "下载未完成"
@@ -200,9 +204,12 @@ func (a *App) startOneClickUpdate() {
 }
 
 func (a *App) cancelUpdateDownload() {
-	if a.updateCancel != nil {
-		a.updateCancel()
-		a.updateCancel = nil
+	a.updateCancelMu.Lock()
+	cancel := a.updateCancel
+	a.updateCancel = nil
+	a.updateCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 

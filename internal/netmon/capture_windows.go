@@ -262,9 +262,8 @@ func getETWCallback() uintptr {
 }
 
 type deviceMapping struct {
-	ntPrefix      string // e.g. "\Device\HarddiskVolume3"
-	ntPrefixLower string // pre-lowercased for zero-alloc matching
-	dosPrefix     string // e.g. "C:"
+	ntPrefix  string // e.g. "\Device\HarddiskVolume3"
+	dosPrefix string // e.g. "C:"
 }
 
 type recentTCPSendSlot struct {
@@ -1001,9 +1000,8 @@ func buildDosDeviceMap() []deviceMapping {
 		nt := syscall.UTF16ToString(buf[:n])
 		if nt != "" {
 			out = append(out, deviceMapping{
-				ntPrefix:      nt,
-				ntPrefixLower: strings.ToLower(nt),
-				dosPrefix:     dos,
+				ntPrefix:  nt,
+				dosPrefix: dos,
 			})
 		}
 	}
@@ -1018,11 +1016,13 @@ func (b *windowsETWBackend) ntPathToDosPath(p string) string {
 	if strings.HasPrefix(p, `\??\`) {
 		return strings.TrimPrefix(p, `\??\`)
 	}
-	lower := strings.ToLower(p)
 	for _, dm := range b.deviceMap {
-		pref := dm.ntPrefixLower
-		if len(lower) >= len(pref) && lower[:len(pref)] == pref && (len(lower) == len(pref) || lower[len(pref)] == '\\') {
-			return dm.dosPrefix + p[len(dm.ntPrefix):]
+		n := len(dm.ntPrefix)
+		if n == 0 || len(p) < n {
+			continue
+		}
+		if (len(p) == n || p[n] == '\\') && strings.EqualFold(p[:n], dm.ntPrefix) {
+			return dm.dosPrefix + p[n:]
 		}
 	}
 	return p

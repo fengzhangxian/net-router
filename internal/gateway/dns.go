@@ -847,6 +847,11 @@ func (r *DNSResolver) queryDirectServers(ctx context.Context, adapter AdapterBin
 		return resp, nil
 	}
 
+	// Clone wire before launching hedged goroutines: callers (e.g. TUN UDP
+	// forwarder) may reuse their receive buffer once the winning attempt returns
+	// while a losing goroutine is still reading wire.
+	wireCopy := append([]byte(nil), wire...)
+
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -860,7 +865,7 @@ func (r *DNSResolver) queryDirectServers(ctx context.Context, adapter AdapterBin
 	launch := func(srv string) {
 		go func() {
 			aCtx, aCancel := context.WithTimeout(raceCtx, perServerDNSTimeout)
-			resp, err := r.queryOneDirectServer(aCtx, adapter, srv, wire)
+			resp, err := r.queryOneDirectServer(aCtx, adapter, srv, wireCopy)
 			aCancel()
 			var rcode dnsmessage.RCode
 			if err == nil && len(resp) > 0 {

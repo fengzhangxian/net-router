@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -216,5 +218,41 @@ func TestBuildNSISSilentCmdLine(t *testing.T) {
 	want := `"C:\Users\Admin\AppData\Roaming\Net Router\updates\net-router-setup-0.11.2-amd64.exe" /S /D=D:\software\Net Router`
 	if got != want {
 		t.Fatalf("cmdLine = %q, want %q", got, want)
+	}
+}
+
+func TestCancelUpdateDownloadConcurrentNoPanic(t *testing.T) {
+	a := &App{}
+	var called atomic.Int64
+	var wg sync.WaitGroup
+	const iterations = 2000
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			a.updateCancelMu.Lock()
+			a.updateCancel = func() { called.Add(1) }
+			a.updateCancelMu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			a.updateCancelMu.Lock()
+			a.updateCancel = nil
+			a.updateCancelMu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			a.cancelUpdateDownload()
+		}
+	}()
+	wg.Wait()
+	a.cancelUpdateDownload()
+	if called.Load() == 0 {
+		t.Fatalf("expected cancelUpdateDownload to invoke cancel at least once")
 	}
 }

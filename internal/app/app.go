@@ -314,9 +314,10 @@ type App struct {
 	// means use synchronizeSavedSchemeLocked.
 	ruleEditSync func(forceFetch, forceReload bool) (ConfigurationSyncResult, error)
 	// applyStatus covers every apply/save operation, not only rule drafts.
-	applyStatus          ApplyStatusState
-	updateState          UpdateUIState
-	updateCancel         context.CancelFunc
+	applyStatus             ApplyStatusState
+	updateState             UpdateUIState
+	updateCancelMu          sync.Mutex
+	updateCancel            context.CancelFunc
 	updateAPIURL            string
 	startupUpdateChecked    bool
 	aboutReleaseNotesScroll ui.ScrollState

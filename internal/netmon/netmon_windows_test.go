@@ -62,6 +62,30 @@ func TestRecordTrafficFull128SlotsEvictAndFlushNoPanic(t *testing.T) {
 	}
 }
 
+func TestNtPathToDosPathUnicodeLengthChangeNoPanic(t *testing.T) {
+	b := &windowsETWBackend{
+		deviceMap: []deviceMapping{
+			// U+212A (Kelvin sign, 3 UTF-8 bytes) lowercases to "k" (1 byte),
+			// which previously caused p[len(dm.ntPrefix):] to panic out of bounds.
+			{ntPrefix: `\Device\K`, dosPrefix: "Z:"},
+			{ntPrefix: `\Device\HarddiskVolume3`, dosPrefix: "C:"},
+		},
+	}
+
+	// Shorter byte-length input matching lowercase prefix must not panic.
+	if got := b.ntPathToDosPath(`\Device\k`); got != `\Device\k` {
+		t.Fatalf("ntPathToDosPath(shorter kelvin match) = %q, want %q", got, `\Device\k`)
+	}
+	// Input containing U+0130 (2 bytes -> 3 bytes on ToLower) must not panic.
+	if got := b.ntPathToDosPath(`\Device\İ\app.exe`); got != `\Device\İ\app.exe` {
+		t.Fatalf("ntPathToDosPath(dotted I) = %q, want %q", got, `\Device\İ\app.exe`)
+	}
+	// Normal ASCII case-insensitive volume prefix mapping still works.
+	if got := b.ntPathToDosPath(`\device\harddiskvolume3\Windows\explorer.exe`); got != `C:\Windows\explorer.exe` {
+		t.Fatalf("ntPathToDosPath(normal) = %q, want %q", got, `C:\Windows\explorer.exe`)
+	}
+}
+
 func TestWindowsLiveMonitorOptimizations(t *testing.T) {
 	if os.Getenv("NETMON_LIVE_TEST") != "1" {
 		t.Skip("set NETMON_LIVE_TEST=1 to run live Windows ETW smoke test")

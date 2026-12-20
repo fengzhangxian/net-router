@@ -126,19 +126,30 @@ func ipForwardRouteStaysOnInterface(index uint32, source, dst netip.Addr) bool {
 	}
 	var route winipcfg.MibIPforwardRow2
 	var bestSrc winipcfg.RawSockaddrInet
-	var srcPtr uintptr
+	var status uintptr
 	if source.IsValid() {
-		srcPtr = uintptr(unsafe.Pointer(&srcSA))
+		// Pass &srcSA inline to .Call so //go:uintptrescapes heap-allocates and
+		// pins it across any goroutine stack growth during the syscall.
+		status, _, _ = gatewayProbeGetBestRoute2.Call(
+			0,
+			uintptr(index),
+			uintptr(unsafe.Pointer(&srcSA)),
+			uintptr(unsafe.Pointer(&dstSA)),
+			0,
+			uintptr(unsafe.Pointer(&route)),
+			uintptr(unsafe.Pointer(&bestSrc)),
+		)
+	} else {
+		status, _, _ = gatewayProbeGetBestRoute2.Call(
+			0,
+			uintptr(index),
+			0,
+			uintptr(unsafe.Pointer(&dstSA)),
+			0,
+			uintptr(unsafe.Pointer(&route)),
+			uintptr(unsafe.Pointer(&bestSrc)),
+		)
 	}
-	status, _, _ := gatewayProbeGetBestRoute2.Call(
-		0,
-		uintptr(index),
-		srcPtr,
-		uintptr(unsafe.Pointer(&dstSA)),
-		0,
-		uintptr(unsafe.Pointer(&route)),
-		uintptr(unsafe.Pointer(&bestSrc)),
-	)
 	return windows.Errno(status) == 0 && route.InterfaceIndex == index
 }
 

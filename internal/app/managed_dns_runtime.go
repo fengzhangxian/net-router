@@ -737,10 +737,11 @@ collect:
 		r.logFailure("<roots>", "prepare-root", err)
 		return fmt.Errorf("prepare managed DNS batch: %w", err)
 	}
+	r.mu.Lock()
 	for i, item := range resolved {
 		// 目标网卡离线而跳过发布的域名没有新地址，保留原有最近地址缓存供
 		// 离线回退与保护推导使用，不写入本次解析结果。
-		if len(item.ips) == 0 || batchResult.skipped(r.rules[i].Match) {
+		if i >= len(r.rules) || len(item.ips) == 0 || batchResult.skipped(r.rules[i].Match) {
 			continue
 		}
 		r.rules[i].LastAddress = nil
@@ -748,5 +749,6 @@ collect:
 			r.rules[i].LastAddress = append(r.rules[i].LastAddress, netip.PrefixFrom(ip, 32).String())
 		}
 	}
+	r.mu.Unlock()
 	return nil
 }
