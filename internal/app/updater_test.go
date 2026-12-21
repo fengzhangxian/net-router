@@ -224,12 +224,14 @@ func TestBuildNSISSilentCmdLine(t *testing.T) {
 func TestCancelUpdateDownloadConcurrentNoPanic(t *testing.T) {
 	a := &App{}
 	var called atomic.Int64
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	const iterations = 2000
 
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
+		<-start
 		for i := 0; i < iterations; i++ {
 			a.updateCancelMu.Lock()
 			a.updateCancel = func() { called.Add(1) }
@@ -238,6 +240,7 @@ func TestCancelUpdateDownloadConcurrentNoPanic(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
+		<-start
 		for i := 0; i < iterations; i++ {
 			a.updateCancelMu.Lock()
 			a.updateCancel = nil
@@ -246,13 +249,24 @@ func TestCancelUpdateDownloadConcurrentNoPanic(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
+		<-start
 		for i := 0; i < iterations; i++ {
 			a.cancelUpdateDownload()
 		}
 	}()
+	close(start)
 	wg.Wait()
 	a.cancelUpdateDownload()
-	if called.Load() == 0 {
-		t.Fatalf("expected cancelUpdateDownload to invoke cancel at least once")
+
+	// Deterministically verify cancelUpdateDownload invokes cancel exactly once
+	// and clears the stored callback so subsequent calls are safe no-ops.
+	before := called.Load()
+	a.updateCancelMu.Lock()
+	a.updateCancel = func() { called.Add(1) }
+	a.updateCancelMu.Unlock()
+	a.cancelUpdateDownload()
+	a.cancelUpdateDownload()
+	if got := called.Load() - before; got != 1 {
+		t.Fatalf("cancelUpdateDownload invoked cancel %d times, want 1", got)
 	}
 }
