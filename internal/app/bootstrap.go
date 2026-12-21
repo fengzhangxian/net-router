@@ -484,6 +484,8 @@ func Run() {
 		if restored && bounds.X == 0 && bounds.Y == 0 {
 			app.win.SetBounds(bounds)
 		}
+		app.win.SetActiveAppearance(true)
+		installPersistentWindowVibrancy(app.win)
 		installDisplayAdaptation(app.win)
 		installWindowStatePersistence(app.win, app.saveWindowState, bounds)
 		app.win.SetWindowButtonsTheme(mygo.ThemeDark)
